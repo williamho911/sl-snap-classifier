@@ -62,6 +62,10 @@ ENV PATH="/app/.venv/bin:$PATH"
 # Copy application code
 COPY . .
 
+# Make scripts executable
+RUN chmod +x /app/entrypoint.sh && \
+    chmod +x /app/start_api.py
+
 # Create necessary directories
 RUN mkdir -p /app/logs && \
     mkdir -p /app/temp && \
@@ -75,7 +79,9 @@ HEALTHCHECK --interval=30s --timeout=30s --start-period=5s --retries=3 \
     CMD curl -f http://localhost:8000/classifier/health || exit 1
 
 # Default command (can be overridden)
-CMD ["/app/.venv/bin/python", "main.py"]
+# Use bash entrypoint for better debugging, fallback to Python starter
+CMD ["/app/entrypoint.sh"]
+# Alternative for environments without bash: CMD ["/app/.venv/bin/python", "/app/start_api.py"]
 
 # Stage 3: Development image
 FROM base as development
