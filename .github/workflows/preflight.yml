@@ -1,0 +1,54 @@
+on:
+  release:
+    types: [prereleased, released]
+  pull_request:
+    types:
+      - labeled
+  push:
+    branches:
+      - main
+      - dev
+      - stg
+jobs:
+  # Deploy if push to main branch
+  deploy-by-branch-main-th:
+    if: ${{ (github.ref == 'refs/heads/main') }}
+    uses: ./.github/workflows/deployment-classifier-dev.yml
+    secrets: inherit
+    with:
+      ENVIRONMENT: dev-th
+      ECR_REPOSITORY_CLASSIFIER_DEV: cmrs-dev-th-cmrs-classifier-ecr
+      IAM_OIDC_ROLE_DEV: arn:aws:iam::140023376669:role/cmrs-DEV-TH-custom-GithubOIDCRole
+      REGION: ap-southeast-7
+
+  # Deploy if push to dev branch
+  deploy-by-branch-dev-th:
+    if: ${{ (github.ref == 'refs/heads/dev') }}
+    uses: ./.github/workflows/deployment-classifier-dev.yml
+    secrets: inherit
+    with:
+      ENVIRONMENT: dev-th
+      ECR_REPOSITORY_CLASSIFIER_DEV: cmrs-dev-th-cmrs-classifier-ecr
+      IAM_OIDC_ROLE_DEV: arn:aws:iam::140023376669:role/cmrs-DEV-TH-custom-GithubOIDCRole
+      REGION: ap-southeast-7
+
+  # Deploy if PR has trigger-deploy-to-dev label
+  deploy_develop_th:
+    if: ${{ (contains(github.event.pull_request.labels.*.name, 'trigger-deploy-to-dev')) }}
+    uses: ./.github/workflows/deployment-classifier-dev.yml
+    secrets: inherit
+    with:
+      ENVIRONMENT: dev-th
+      ECR_REPOSITORY_CLASSIFIER_DEV: cmrs-dev-th-cmrs-classifier-ecr
+      IAM_OIDC_ROLE_DEV: arn:aws:iam::140023376669:role/cmrs-DEV-TH-custom-GithubOIDCRole
+      REGION: ap-southeast-7
+
+  # Remove label after deployment
+  remove_label_if_exists_dev:
+    if: ${{ (contains(github.event.pull_request.labels.*.name, 'trigger-deploy-to-dev')) }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions-ecosystem/action-remove-labels@v1
+        with:
+          labels: |
+            trigger-deploy-to-dev

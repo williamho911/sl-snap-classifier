@@ -13,6 +13,11 @@ async def classifier():
     return {"message": "hello world"}
 
 
+@app.get("/classifier/health")
+async def health():
+    return {"status": "healthy"}
+
+
 if __name__ == "__main__":
     import uvicorn
 
@@ -27,7 +32,6 @@ if __name__ == "__main__":
     logger.info(f"REDIS_TLS_ENABLED: {os.getenv('REDIS_TLS_ENABLED')}")
     logger.info(f"REDIS_HOST: {os.getenv('REDIS_HOST')}")
     logger.info(f"REDIS_PORT: {os.getenv('REDIS_PORT')}")
-    logger.info(f"REDIS_PASSWORD: {os.getenv('REDIS_PASSWORD')}")
     logger.info(f"NODE_ENV: {os.getenv('NODE_ENV')}")
     logger.info(f"TZ: {os.getenv('TZ')}")
 
