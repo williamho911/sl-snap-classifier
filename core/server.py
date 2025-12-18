@@ -35,6 +35,12 @@ def init_routers(app_: FastAPI) -> None:
     app_.include_router(router)
 
 
+def init_demo_routes(app_: FastAPI) -> None:
+    @app_.get("/classifier/health")
+    async def health():
+        return {"status": "healthy"}
+
+
 def init_listeners(app_: FastAPI) -> None:
     @app_.exception_handler(CustomException)
     async def custom_exception_handler(request: Request, exc: CustomException):
@@ -79,6 +85,7 @@ def create_app() -> FastAPI:
         middleware=make_middleware(),
     )
     init_routers(app_=app_)
+    init_demo_routes(app_=app_)
     init_listeners(app_=app_)
     init_cache()
     return app_
