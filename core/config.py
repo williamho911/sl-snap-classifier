@@ -11,7 +11,7 @@ class EnvironmentType(str, Enum):
 
 
 class BaseConfig(BaseSettings):
-    model_config = {"case_sensitive": True}
+    model_config = {"case_sensitive": True, "env_file": ".env", "env_file_encoding": "utf-8"}
 
 
 class Config(BaseConfig):
@@ -27,9 +27,17 @@ class Config(BaseConfig):
     SECRET_KEY: str = "super-secret-key"
     JWT_ALGORITHM: str = "HS256"
     JWT_EXPIRE_MINUTES: int = 60 * 24
-    CELERY_BROKER_URL: str = "amqp://rabbit:password@localhost:5672"
-    CELERY_BACKEND_URL: str = "redis://localhost:6379/0"
+    CELERY_BROKER_URL: str = "redis://localhost:6379/1"
+    CELERY_BACKEND_URL: str = "redis://localhost:6379/2"
     GEMINI_API_KEY: str = "your_gemini_api_key_here"
+    
+    # AWS S3 Configuration
+    AWS_ACCESS_KEY_ID: str = "YOUR_AWS_ACCESS_KEY_ID_HERE"
+    AWS_SECRET_ACCESS_KEY: str = "YOUR_AWS_SECRET_ACCESS_KEY_HERE"
+    AWS_S3_ACCESS_KEY_ID: str = "YOUR_AWS_ACCESS_KEY_ID_HERE"
+    AWS_S3_SECRET_ACCESS_KEY: str = "YOUR_AWS_SECRET_ACCESS_KEY_HERE"
+    AWS_S3_BUCKET_REGION: str = "ap-southeast-1"  # Fixed region - ap-southeast-7 doesn't exist
+    AWS_S3_BUCKET_NAME: str = "demo-bucket-cmrs"
 
 
 config: Config = Config()

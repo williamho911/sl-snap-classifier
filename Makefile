@@ -77,12 +77,15 @@ generate-migration: ## Generate a new migration
 	@read -p "Enter migration message: " message; \
 	poetry run alembic revision --autogenerate -m "$$message"
 
-.PHONY: celery-worker
-celery-worker: ## Start celery worker
+.PHONY: worker
+worker: ## Start celery worker for classification tasks
 	$(eval include .env)
 	$(eval export $(sh sed 's/=.*//' .env))
 
-	poetry run celery -A worker worker -l info
+	poetry run celery -A worker worker -l info --concurrency=2 --queues=classification-queue,test-queue
+
+.PHONY: celery-worker
+celery-worker: worker ## Alias for worker command
 
 # Check, lint and format targets
 # ------------------------------

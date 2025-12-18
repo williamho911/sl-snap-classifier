@@ -1,7 +1,9 @@
+from .comment import CommentRepository
 from .task import TaskRepository
 from .user import UserRepository
 
 __all__ = [
-    "TaskRepository",
+    "CommentRepository",
+    "TaskRepository", 
     "UserRepository",
 ]

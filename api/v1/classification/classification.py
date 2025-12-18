@@ -10,8 +10,103 @@ import pandas as pd
 from io import BytesIO, StringIO
 
 from core.services.gemini_client import GeminiClient
+from core.services.s3_client import S3Client
+from core.fastapi.dependencies.s3_client import get_s3_client
+from core.factory.factory import Factory
+from core.database import get_session
+from app.repositories.comment import CommentRepository
+from app.models.comment import Comment
 
 logger = logging.getLogger(__name__)
+
+
+def standardize_excel_dataframe(df: pd.DataFrame, brand_name: str, country: str) -> pd.DataFrame:
+    """
+    Standardize DataFrame columns to match expected format.
+    
+    Args:
+        df: Input DataFrame from Excel file
+        brand_name: Brand name for classification context
+        country: Country code for classification context
+        
+    Returns:
+        pd.DataFrame: Standardized DataFrame
+    """
+    df_filtered = df.copy()
+    
+    # Only keep the columns we need - exactly as in notebook
+    required_base_columns = ['Query Id', 'Date', 'Author', 'Title', 'Sentiment', 'Full Text']
+    missing_columns = [col for col in required_base_columns if col not in df_filtered.columns]
+    
+    if missing_columns:
+        # Try alternative column names
+        column_alternatives = {
+            'Query Id': ['ID', 'id', 'query_id', 'comment_id'],
+            'Date': ['date', 'timestamp', 'created_date'],
+            'Author': ['author', 'username', 'user', 'commenter_name'],
+            'Title': ['title', 'post_title', 'original_post_title'],
+            'Sentiment': ['sentiment', 'original_sentiment'],
+            'Full Text': ['full_text', 'text', 'content', 'message', 'comment_message']
+        }
+        
+        # Map alternative column names
+        for missing_col in missing_columns[:]:  # Use slice to avoid modifying list during iteration
+            if missing_col in column_alternatives:
+                for alt_col in column_alternatives[missing_col]:
+                    if alt_col in df_filtered.columns:
+                        df_filtered = df_filtered.rename(columns={alt_col: missing_col})
+                        missing_columns.remove(missing_col)
+                        break
+        
+        # If still missing required columns, add them with default values
+        for missing_col in missing_columns:
+            if missing_col == 'Query Id':
+                df_filtered['Query Id'] = range(1, len(df_filtered) + 1)
+            elif missing_col == 'Date':
+                df_filtered['Date'] = pd.Timestamp.now()
+            elif missing_col == 'Author':
+                df_filtered['Author'] = 'Unknown'
+            elif missing_col == 'Title':
+                df_filtered['Title'] = ''
+            elif missing_col == 'Sentiment':
+                df_filtered['Sentiment'] = 'neutral'
+            elif missing_col == 'Full Text':
+                # Use the first text column we can find
+                text_cols = [col for col in df_filtered.columns if 'text' in col.lower() or 'message' in col.lower() or 'content' in col.lower()]
+                if text_cols:
+                    df_filtered['Full Text'] = df_filtered[text_cols[0]]
+                else:
+                    df_filtered['Full Text'] = ''
+    
+    # Keep only required columns - exactly as in notebook
+    df_filtered = df_filtered[['Query Id', 'Date', 'Author', 'Title', 'Sentiment', 'Full Text']]
+    
+    # Change column names exactly as in notebook
+    df_filtered.rename(columns={
+        'Title': 'original_post_title', 
+        'Full Text': 'comment_message', 
+        'Author': 'commenter_name', 
+        'Date': 'comment_date', 
+        'Query Id': 'comment_id', 
+        'Sentiment': 'original_sentiment'
+    }, inplace=True)
+    
+    # Add context information exactly as in notebook
+    df_filtered = df_filtered.copy()
+    df_filtered['country'] = country
+    df_filtered['brand_name'] = brand_name
+    
+    # Add a unique ID column if it doesn't already exist - exactly as in notebook
+    if 'uid' not in df_filtered.columns:
+        df_filtered.insert(0, 'uid', range(1, len(df_filtered) + 1))
+    
+    # Ensure column names are correctly referenced - exactly as in notebook
+    required_columns = ['uid', 'original_post_title', 'original_sentiment', 
+                       'comment_message', 'commenter_name',
+                       'comment_date', 'comment_id', 'country', 'brand_name']
+    df_filtered = df_filtered[[col for col in required_columns if col in df_filtered.columns]]
+    
+    return df_filtered
 
 classification_router = APIRouter()
 
@@ -21,8 +116,8 @@ def get_gemini_client() -> GeminiClient:
     return GeminiClient()
 
 
-@classification_router.post("/upload-excel")
-async def classify_excel_file(
+@classification_router.post("/upload-document")
+async def classify_uploaded_file(
     file: UploadFile = File(...),
     brand_name: str = Form("BRAND"),
     country: str = Form("HK"),
@@ -45,77 +140,8 @@ async def classify_excel_file(
         logger.info(f"Loaded Excel file with {len(df_filtered)} rows")
         logger.info(f"All Columns: {df_filtered.columns.tolist()}")
         
-        # Only keep the columns we need - exactly as in notebook
-        required_base_columns = ['Query Id', 'Date', 'Author', 'Title', 'Sentiment', 'Full Text']
-        missing_columns = [col for col in required_base_columns if col not in df_filtered.columns]
-        
-        if missing_columns:
-            # Try alternative column names
-            column_alternatives = {
-                'Query Id': ['ID', 'id', 'query_id', 'comment_id'],
-                'Date': ['date', 'timestamp', 'created_date'],
-                'Author': ['author', 'username', 'user', 'commenter_name'],
-                'Title': ['title', 'post_title', 'original_post_title'],
-                'Sentiment': ['sentiment', 'original_sentiment'],
-                'Full Text': ['full_text', 'text', 'content', 'message', 'comment_message']
-            }
-            
-            # Map alternative column names
-            for missing_col in missing_columns:
-                if missing_col in column_alternatives:
-                    for alt_col in column_alternatives[missing_col]:
-                        if alt_col in df_filtered.columns:
-                            df_filtered = df_filtered.rename(columns={alt_col: missing_col})
-                            missing_columns.remove(missing_col)
-                            break
-            
-            # If still missing required columns, add them with default values
-            for missing_col in missing_columns:
-                if missing_col == 'Query Id':
-                    df_filtered['Query Id'] = range(1, len(df_filtered) + 1)
-                elif missing_col == 'Date':
-                    df_filtered['Date'] = pd.Timestamp.now()
-                elif missing_col == 'Author':
-                    df_filtered['Author'] = 'Unknown'
-                elif missing_col == 'Title':
-                    df_filtered['Title'] = ''
-                elif missing_col == 'Sentiment':
-                    df_filtered['Sentiment'] = 'neutral'
-                elif missing_col == 'Full Text':
-                    # Use the first text column we can find
-                    text_cols = [col for col in df_filtered.columns if 'text' in col.lower() or 'message' in col.lower() or 'content' in col.lower()]
-                    if text_cols:
-                        df_filtered['Full Text'] = df_filtered[text_cols[0]]
-                    else:
-                        df_filtered['Full Text'] = ''
-        
-        # Keep only required columns - exactly as in notebook
-        df_filtered = df_filtered[['Query Id', 'Date', 'Author', 'Title', 'Sentiment', 'Full Text']]
-        
-        # Change column names exactly as in notebook
-        df_filtered.rename(columns={
-            'Title': 'original_post_title', 
-            'Full Text': 'comment_message', 
-            'Author': 'commenter_name', 
-            'Date': 'comment_date', 
-            'Query Id': 'comment_id', 
-            'Sentiment': 'original_sentiment'
-        }, inplace=True)
-        
-        # Add context information exactly as in notebook
-        df_filtered = df_filtered.copy()
-        df_filtered['country'] = country
-        df_filtered['brand_name'] = brand_name
-        
-        # Add a unique ID column if it doesn't already exist - exactly as in notebook
-        if 'uid' not in df_filtered.columns:
-            df_filtered.insert(0, 'uid', range(1, len(df_filtered) + 1))
-        
-        # Ensure column names are correctly referenced - exactly as in notebook
-        required_columns = ['uid', 'original_post_title', 'original_sentiment', 
-                           'comment_message', 'commenter_name',
-                           'comment_date', 'comment_id', 'country', 'brand_name']
-        df_filtered = df_filtered[[col for col in required_columns if col in df_filtered.columns]]
+        # Standardize DataFrame using extracted function
+        df_filtered = standardize_excel_dataframe(df_filtered, brand_name, country)
         
         logger.info(f"Filtered Columns: {df_filtered.columns.tolist()}")
         
@@ -149,8 +175,8 @@ async def classify_excel_file(
             
             # Show first 3 rows of results
             if len(result_df) > 0:
-                print(f"\n📝 SAMPLE RESULTS (first 3 rows):")
-                for idx, row in result_df.head(3).iterrows():
+                print(f"\n📝 SAMPLE RESULTS (first 10 rows):")
+                for idx, row in result_df.head(10).iterrows():
                     print(f"\n--- Row {idx + 1} ---")
                     print(f"💬 Original text: {str(row.get('comment_message', 'N/A'))[:100]}...")
                     print(f"📂 Category: {row.get('category_classification', 'N/A')}")
@@ -200,235 +226,520 @@ async def health_check(gemini_client: GeminiClient = Depends(get_gemini_client))
             "error": str(e)
         }
 
-
-@classification_router.post("/upload-excel-debug")
-async def classify_excel_file_debug(
-    file: UploadFile = File(...),
-    brand_name: str = Form("BRAND"),
-    country: str = Form("HK"),
+@classification_router.post("/sync-s3-classification")
+async def sync_s3_classification(
+    s3_file_key: str = Form(...),
     sentiment_prompt: str = Form(None),
-    gemini_client: GeminiClient = Depends(get_gemini_client)
+    batch_size: int = Form(100),
+    process_all_batches: bool = Form(True),
+    save_to_database: bool = Form(True),
+    s3_client: S3Client = Depends(get_s3_client),
+    gemini_client: GeminiClient = Depends(get_gemini_client),
+    comment_repository: CommentRepository = Depends(Factory().get_comment_repository)
 ):
     """
-    Upload Excel file and save results to a permanent file for debugging.
-    Returns the file path where results are saved.
+    Process Excel file from S3 in batches for classification.
+    Brand name and country are extracted from the S3 file itself.
+    
+    Args:
+        s3_file_key: S3 object key (file path in S3 bucket)
+        sentiment_prompt: Optional custom sentiment prompt
+        batch_size: Number of rows to process per batch (default: 100)
+        process_all_batches: If False, process only first batch
+        save_to_database: If True, save results to comments table after each batch
+        s3_client: S3 client dependency
+        gemini_client: Gemini AI client dependency
+        comment_repository: Comment repository dependency
     """
     try:
-        if not file.filename.endswith(('.xlsx', '.xls')):
-            raise HTTPException(status_code=400, detail="Only Excel files are supported")
+        # Validate S3 file exists
+        if not s3_client.file_exists(s3_file_key):
+            raise HTTPException(status_code=404, detail=f"File not found in S3: {s3_file_key}")
         
-        # Read Excel file exactly as in notebook
-        contents = await file.read()
-        df_filtered = pd.read_excel(BytesIO(contents), engine="openpyxl")
+        # Get file metadata
+        file_metadata = s3_client.get_file_metadata(s3_file_key)
+        logger.info(f"Processing S3 file: {s3_file_key}")
+        logger.info(f"File size: {file_metadata['file_size']} bytes")
         
-        print(f"\n🔍 DEBUG MODE: Processing {file.filename}")
-        print(f"📊 Loaded Excel file with {len(df_filtered)} rows")
-        print(f"📋 Original columns: {df_filtered.columns.tolist()}")
+        # Variables to store extracted values
+        brand_name = None
+        country = None
+        classifications_to_run = None
         
-        # Only keep the columns we need - exactly as in notebook
-        required_base_columns = ['Query Id', 'Date', 'Author', 'Title', 'Sentiment', 'Full Text']
-        missing_columns = [col for col in required_base_columns if col not in df_filtered.columns]
-        
-        if missing_columns:
-            # Try alternative column names
-            column_alternatives = {
-                'Query Id': ['ID', 'id', 'query_id', 'comment_id'],
-                'Date': ['date', 'timestamp', 'created_date'],
-                'Author': ['author', 'username', 'user', 'commenter_name'],
-                'Title': ['title', 'post_title', 'original_post_title'],
-                'Sentiment': ['sentiment', 'original_sentiment'],
-                'Full Text': ['full_text', 'text', 'content', 'message', 'comment_message']
-            }
-            
-            # Map alternative column names
-            for missing_col in missing_columns:
-                if missing_col in column_alternatives:
-                    for alt_col in column_alternatives[missing_col]:
-                        if alt_col in df_filtered.columns:
-                            df_filtered = df_filtered.rename(columns={alt_col: missing_col})
-                            missing_columns.remove(missing_col)
-                            break
-            
-            # If still missing required columns, add them with default values
-            for missing_col in missing_columns:
-                if missing_col == 'Query Id':
-                    df_filtered['Query Id'] = range(1, len(df_filtered) + 1)
-                elif missing_col == 'Date':
-                    df_filtered['Date'] = pd.Timestamp.now()
-                elif missing_col == 'Author':
-                    df_filtered['Author'] = 'Unknown'
-                elif missing_col == 'Title':
-                    df_filtered['Title'] = ''
-                elif missing_col == 'Sentiment':
-                    df_filtered['Sentiment'] = 'neutral'
-                elif missing_col == 'Full Text':
-                    # Use the first text column we can find
-                    text_cols = [col for col in df_filtered.columns if 'text' in col.lower() or 'message' in col.lower() or 'content' in col.lower()]
-                    if text_cols:
-                        df_filtered['Full Text'] = df_filtered[text_cols[0]]
-                    else:
-                        df_filtered['Full Text'] = ''
-        
-        # Keep only required columns - exactly as in notebook
-        df_filtered = df_filtered[['Query Id', 'Date', 'Author', 'Title', 'Sentiment', 'Full Text']]
-        
-        # Change column names exactly as in notebook
-        df_filtered.rename(columns={
-            'Title': 'original_post_title', 
-            'Full Text': 'comment_message', 
-            'Author': 'commenter_name', 
-            'Date': 'comment_date', 
-            'Query Id': 'comment_id', 
-            'Sentiment': 'original_sentiment'
-        }, inplace=True)
-        
-        # Add context information exactly as in notebook
-        df_filtered = df_filtered.copy()
-        df_filtered['country'] = country
-        df_filtered['brand_name'] = brand_name
-        
-        # Add a unique ID column if it doesn't already exist - exactly as in notebook
-        if 'uid' not in df_filtered.columns:
-            df_filtered.insert(0, 'uid', range(1, len(df_filtered) + 1))
-        
-        # Ensure column names are correctly referenced - exactly as in notebook
-        required_columns = ['uid', 'original_post_title', 'original_sentiment', 
-                           'comment_message', 'commenter_name',
-                           'comment_date', 'comment_id', 'country', 'brand_name']
-        df_filtered = df_filtered[[col for col in required_columns if col in df_filtered.columns]]
-        
-        print(f"🔧 Processed columns: {df_filtered.columns.tolist()}")
+        # Process results storage
+        all_batch_results = []
+        batch_count = 0
+        total_processed_rows = 0
         
         # Log sentiment prompt usage
         if sentiment_prompt:
-            print(f"🎯 Using CUSTOM sentiment prompt (length: {len(sentiment_prompt)} chars)")
-            print(f"📄 Custom prompt preview: {sentiment_prompt[:100]}...")
+            print(f"🎯 Using CUSTOM sentiment prompt for S3 processing (length: {len(sentiment_prompt)} chars)")
         else:
-            print(f"📝 Using DEFAULT sentiment prompt from notebook")
+            print(f"📝 Using DEFAULT sentiment prompt from notebook for S3 processing")
         
-        # Get classification prompts exactly as in notebook
-        classifications_to_run = gemini_client.get_classification_prompts(brand_name, sentiment_prompt)
+        print(f"\n🚀 Starting S3 batch processing:")
+        print(f"📄 S3 File: {s3_file_key}")
+        print(f"📦 Batch size: {batch_size}")
+        print(f"🔄 Process all batches: {process_all_batches}")
         
-        # Create permanent output directory
-        debug_dir = "/tmp/classification_debug"
-        os.makedirs(debug_dir, exist_ok=True)
-        
-        # Run the pipeline exactly as in notebook
-        output_filename = gemini_client.run_multi_classification_pipeline(
-            df_to_process=df_filtered,
-            classifications=classifications_to_run,
-            output_dir=debug_dir,
-            max_workers=4000,
-            brand_name=brand_name
-        )
-        
-        # Read the result file
-        result_df = pd.read_csv(output_filename)
-        
-        # Print detailed results
-        print(f"\n🎯 CLASSIFICATION RESULTS SUMMARY:")
-        print(f"📊 Total rows processed: {len(result_df)}")
-        print(f"📋 Columns in result: {result_df.columns.tolist()}")
-        
-        # Show ALL results for debugging
-        if len(result_df) > 0:
-            print(f"\n📝 ALL CLASSIFICATION RESULTS:")
-            for idx, row in result_df.iterrows():
-                print(f"\n--- Row {idx + 1} ---")
-                print(f"🆔 UID: {row.get('uid', 'N/A')}")
-                print(f"💬 Original text: {str(row.get('comment_message', 'N/A'))[:100]}...")
-                print(f"📂 Category: {row.get('category_classification', 'N/A')}")
-                print(f"😊 Sentiment: {row.get('sentiment_classification', 'N/A')}")
-                print(f"🏛️ Product: {row.get('product_classification', 'N/A')}")
-                print(f"📄 Chunk: {str(row.get('chunk', 'N/A'))[:100]}...")
-        
-        print(f"\n💾 Results saved to: {output_filename}")
-        print(f"✅ Debug classification completed!\n")
-        
-        return {
-            "message": "Debug classification completed",
-            "output_file": output_filename,
-            "total_rows": len(result_df),
-            "columns": result_df.columns.tolist(),
-            "sample_results": result_df.head(3).to_dict('records') if len(result_df) > 0 else []
-        }
-        
-    except Exception as e:
-        print(f"❌ Debug classification failed: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@classification_router.post("/classify")
-async def test_notebook_format(
-    brand_name: str = Form("HASE"),
-    country: str = Form("HK"),
-    sentiment_prompt: str = Form(None),
-    gemini_client: GeminiClient = Depends(get_gemini_client)
-):
-    """
-    Test endpoint that creates sample data in the exact notebook format for testing.
-    """
-    try:
-        # Create sample data exactly as in notebook format
-        sample_data = {
-            'comment_id': [2002913236, 2002913237, 2002913238],
-            'comment_date': ['2025-09-15 02:28:00.0', '2025-09-15 01:55:57.0', '2025-09-15 01:12:00.0'],
-            'commenter_name': ['TestUser1', 'TestUser2', 'TestUser3'],
-            'original_post_title': ['Test post about banking', 'Another banking discussion', 'Credit card review'],
-            'original_sentiment': ['positive', 'neutral', 'negative'],
-            'comment_message': ['I love this bank service', 'The mobile app works fine', 'Customer service was terrible']
-        }
-        
-        df_test = pd.DataFrame(sample_data)
-        
-        # Add context information exactly as in notebook
-        df_test = df_test.copy()
-        df_test['country'] = country
-        df_test['brand_name'] = brand_name
-        
-        # Add unique ID exactly as in notebook
-        if 'uid' not in df_test.columns:
-            df_test.insert(0, 'uid', range(1, len(df_test) + 1))
-        
-        # Get classification prompts
-        classifications_to_run = gemini_client.get_classification_prompts(brand_name, sentiment_prompt)
-        
-        # Create temporary output directory
-        with tempfile.TemporaryDirectory() as temp_dir:
-            # Run the pipeline
-            output_filename = gemini_client.run_multi_classification_pipeline(
-                df_to_process=df_test,
-                classifications=classifications_to_run,
-                output_dir=temp_dir,
-                max_workers=10,  # Smaller for testing
-                brand_name=brand_name
+        # Process file in batches
+        for batch_df in s3_client.stream_excel_in_batches(s3_file_key, batch_size):
+            batch_count += 1
+            batch_info = batch_df.attrs.get('batch_info', {})
+            
+            print(f"\n📊 Processing batch {batch_count}: {len(batch_df)} rows")
+            print(f"📍 Rows {batch_info.get('start_row', 'N/A')} to {batch_info.get('end_row', 'N/A')}")
+            print(f"📋 Original columns: {batch_df.columns.tolist()}")
+            
+            # Extract brand_name and country from the first batch
+            if batch_count == 1:
+                # Look for brand_name and country columns in the data
+                extracted_brand = None
+                extracted_country = None
+                
+                # Check for brand_name column variations
+                brand_columns = ['brand_name', 'Brand', 'brand', 'Brand Name', 'BRAND']
+                for col in brand_columns:
+                    if col in batch_df.columns:
+                        extracted_brand = batch_df[col].dropna().iloc[0] if not batch_df[col].dropna().empty else None
+                        if extracted_brand:
+                            brand_name = str(extracted_brand)
+                            print(f"🏢 Extracted brand_name from file: {brand_name}")
+                            break
+                
+                # Check for country column variations
+                country_columns = ['country', 'Country', 'COUNTRY', 'Country Code']
+                for col in country_columns:
+                    if col in batch_df.columns:
+                        extracted_country = batch_df[col].dropna().iloc[0] if not batch_df[col].dropna().empty else None
+                        if extracted_country:
+                            country = str(extracted_country)
+                            print(f"🌍 Extracted country from file: {country}")
+                            break
+                
+                # Set defaults if not found
+                if not brand_name:
+                    brand_name = "BRAND"
+                    print(f"⚠️ Brand name not found in file, using default: {brand_name}")
+                
+                if not country:
+                    country = "HK"
+                    print(f"⚠️ Country not found in file, using default: {country}")
+                
+                # Initialize classification prompts now that we have brand_name
+                classifications_to_run = gemini_client.get_classification_prompts(brand_name, sentiment_prompt)
+                print(f"🏢 Final Brand: {brand_name}")
+                print(f"🌍 Final Country: {country}")
+            
+            # Apply data standardization logic
+            standardized_batch = standardize_excel_dataframe(
+                batch_df, 
+                brand_name, 
+                country
             )
             
-            # Read and return the results
-            result_df = pd.read_csv(output_filename)
+            print(f"🔧 Standardized columns: {standardized_batch.columns.tolist()}")
+            print(f"✅ Standardized {len(standardized_batch)} rows for batch {batch_count}")
             
-            # Log results for verification
-            logger.info(f"Test Results Summary:")
-            logger.info(f"Total test rows processed: {len(result_df)}")
-            logger.info(f"Test result columns: {result_df.columns.tolist()}")
+            # Create temporary directory for this batch
+            with tempfile.TemporaryDirectory() as temp_dir:
+                print(f"🔄 Running AI classification pipeline for batch {batch_count}...")
+                
+                # Process batch through AI pipeline
+                batch_output_file = gemini_client.run_multi_classification_pipeline(
+                    df_to_process=standardized_batch,
+                    classifications=classifications_to_run,
+                    output_dir=temp_dir,
+                    max_workers=min(400, len(standardized_batch) * 4),  # Optimize workers for batch size
+                    brand_name=brand_name
+                )
+                
+                # Read batch results
+                batch_results = pd.read_csv(batch_output_file)
+                all_batch_results.append(batch_results)
+                
+                total_processed_rows += len(batch_results)
+                
+                # Log batch completion
+                print(f"✅ Completed batch {batch_count}: {len(batch_results)} rows processed")
+                
+                # Save batch results to database if requested
+                if save_to_database and len(batch_results) > 0:
+                    try:
+                        print(f"💾 Saving batch {batch_count} to database...")
+                        saved_comments = await comment_repository.create_from_dataframe_batch(batch_results)
+                        print(f"✅ Saved {len(saved_comments)} comments to database for batch {batch_count}")
+                        logger.info(f"Saved batch {batch_count} to database: {len(saved_comments)} comments")
+                    except Exception as db_error:
+                        print(f"❌ Failed to save batch {batch_count} to database: {str(db_error)}")
+                        logger.error(f"Database save error for batch {batch_count}: {str(db_error)}")
+                        # Continue processing even if database save fails
+                
+                # Show sample results from this batch
+                if len(batch_results) > 0:
+                    print(f"📝 Sample results from batch {batch_count} (first 3 rows):")
+                    for idx, row in batch_results.head(3).iterrows():
+                        print(f"   Row {idx + 1}:")
+                        print(f"     💬 Text: {str(row.get('comment_message', 'N/A'))[:50]}...")
+                        print(f"     📂 Category: {row.get('category_classification', 'N/A')}")
+                        print(f"     😊 Sentiment: {row.get('sentiment_classification', 'N/A')}")
+                        print(f"     🏛️ Product: {row.get('product_classification', 'N/A')}")
+                
+                # If only processing first batch, break
+                if not process_all_batches:
+                    print(f"🔄 Processing only first batch as requested")
+                    break
+        
+        # Combine all batch results
+        if all_batch_results:
+            final_results = pd.concat(all_batch_results, ignore_index=True)
+        else:
+            raise HTTPException(status_code=400, detail="No data was processed from S3 file")
+        
+        print(f"\n🎯 S3 CLASSIFICATION COMPLETED:")
+        print(f"📊 Total batches processed: {batch_count}")
+        print(f"📋 Total rows classified: {len(final_results)}")
+        print(f"📄 Final result columns: {final_results.columns.tolist()}")
+        
+        # Get database statistics if data was saved
+        if save_to_database:
+            try:
+                db_stats = await comment_repository.get_classification_stats(brand_name)
+                print(f"\n💾 DATABASE SUMMARY:")
+                print(f"🗃️ Total comments in database for {brand_name}: {db_stats['total_comments']}")
+                if db_stats['category_distribution']:
+                    print(f"📂 Category distribution in DB: {db_stats['category_distribution']}")
+                if db_stats['sentiment_distribution']:
+                    print(f"😊 Sentiment distribution in DB: {db_stats['sentiment_distribution']}")
+            except Exception as db_error:
+                print(f"❌ Failed to get database statistics: {str(db_error)}")
+        
+        # Show final summary
+        if len(final_results) > 0:
+            print(f"\n📈 CURRENT BATCH CLASSIFICATION SUMMARY:")
+            print(f"🔢 Total rows: {len(final_results)}")
             
-            # Show all test results since it's small
-            if len(result_df) > 0:
-                logger.info("All test results:")
-                for idx, row in result_df.iterrows():
-                    logger.info(f"Test Row {idx + 1}:")
-                    logger.info(f"  Text: {row.get('comment_message', 'N/A')}")
-                    logger.info(f"  Category: {row.get('category_classification', 'N/A')}")
-                    logger.info(f"  Sentiment: {row.get('sentiment_classification', 'N/A')}")
-                    logger.info(f"  Product: {row.get('product_classification', 'N/A')}")
+            # Count classifications if available
+            if 'category_classification' in final_results.columns:
+                category_counts = final_results['category_classification'].value_counts()
+                print(f"📂 Category distribution: {category_counts.to_dict()}")
             
-            return {
-                "message": "Test completed successfully",
-                "input_data": df_test.to_dict('records'),
-                "results": result_df.to_dict('records'),
-                "output_file": output_filename
+            if 'sentiment_classification' in final_results.columns:
+                sentiment_counts = final_results['sentiment_classification'].value_counts()  
+                print(f"😊 Sentiment distribution: {sentiment_counts.to_dict()}")
+        
+        # Convert to Excel for download
+        output = BytesIO()
+        with pd.ExcelWriter(output, engine='openpyxl') as writer:
+            final_results.to_excel(writer, index=False, sheet_name='S3_Classification_Results')
+        
+        output.seek(0)
+        
+        # Generate filename
+        original_filename = os.path.basename(s3_file_key)
+        result_filename = f"s3_classified_batch_{original_filename}"
+        
+        print(f"📦 Returning Excel file: {result_filename}")
+        print(f"✅ S3 batch classification completed successfully!\n")
+        
+        return StreamingResponse(
+            BytesIO(output.getvalue()),
+            media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            headers={
+                'Content-Disposition': f'attachment; filename="{result_filename}"',
+                'X-Total-Batches': str(batch_count),
+                'X-Total-Rows': str(total_processed_rows),
+                'X-Batch-Size': str(batch_size),
+                'X-Source-File': s3_file_key,
+                'X-Processed-All-Batches': str(process_all_batches).lower(),
+                'X-Saved-To-Database': str(save_to_database).lower()
             }
-            
+        )
+        
     except Exception as e:
-        logger.error(f"Test failed: {str(e)}")
+        logger.error(f"Error processing S3 file classification: {str(e)}")
+        print(f"❌ S3 classification failed: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
+        print(f"❌ Database test failed: {str(e)}")
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"Database test failed: {str(e)}")
+
+
+# ============================================================================
+# QUEUE-BASED CLASSIFICATION ENDPOINTS
+# ============================================================================
+
+@classification_router.post("/queue-s3-classification")
+async def queue_s3_classification(
+    s3_file_key: str = Form(...),
+    sentiment_prompt: str = Form(None),
+    batch_size: int = Form(100),
+    process_all_batches: bool = Form(True),
+    save_to_database: bool = Form(True)
+):
+    """
+    Queue S3 file for background classification processing.
+    Returns immediately with job ID for tracking.
+    
+    Args:
+        s3_file_key: S3 object key (file path in S3 bucket)
+        sentiment_prompt: Optional custom sentiment prompt
+        batch_size: Number of rows to process per batch (default: 100)
+        process_all_batches: If False, process only first batch
+        save_to_database: If True, save results to comments table after each batch
+        
+    Returns:
+        Dict with job_id and initial status
+    """
+    try:
+        from worker.tasks.classification import classify_s3_file_task
+        
+        # Validate S3 file exists before queuing
+        s3_client = get_s3_client()
+        if not s3_client.file_exists(s3_file_key):
+            raise HTTPException(status_code=404, detail=f"File not found in S3: {s3_file_key}")
+        
+        # Queue the task
+        task = classify_s3_file_task.delay(
+            s3_file_key=s3_file_key,
+            sentiment_prompt=sentiment_prompt,
+            batch_size=batch_size,
+            process_all_batches=process_all_batches,
+            save_to_database=save_to_database
+        )
+        
+        logger.info(f"Queued S3 classification task: {task.id} for file: {s3_file_key}")
+        
+        return {
+            "job_id": task.id,
+            "status": "PENDING",
+            "message": "Classification job queued successfully",
+            "s3_file_key": s3_file_key,
+            "batch_size": batch_size,
+            "save_to_database": save_to_database,
+            "process_all_batches": process_all_batches
+        }
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error queuing S3 classification: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Failed to queue classification job: {str(e)}")
+
+
+@classification_router.get("/job-status/{job_id}")
+async def get_job_status(job_id: str):
+    """
+    Get the current status of a classification job.
+    
+    Args:
+        job_id: Celery task ID
+        
+    Returns:
+        Dict with job status and progress information
+    """
+    try:
+        from worker.tasks.classification import classify_s3_file_task
+        from celery.result import AsyncResult
+        
+        # Get task result
+        task_result = AsyncResult(job_id, app=classify_s3_file_task.app)
+        
+        response = {
+            "job_id": job_id,
+            "status": task_result.status,
+            "timestamp": pd.Timestamp.now().isoformat()
+        }
+        
+        if task_result.status == 'PENDING':
+            response.update({
+                "message": "Job is waiting to be processed",
+                "progress": 0
+            })
+        elif task_result.status == 'PROGRESS':
+            response.update({
+                "message": task_result.info.get('status', 'Processing...'),
+                "progress": task_result.info,
+                "current_batch": task_result.info.get('current', 0),
+                "total_processed_rows": task_result.info.get('total_processed_rows', 0),
+                "total_saved_comments": task_result.info.get('total_saved_comments', 0)
+            })
+        elif task_result.status == 'SUCCESS':
+            response.update({
+                "message": "Job completed successfully",
+                "progress": 100,
+                "result": task_result.result
+            })
+        elif task_result.status == 'FAILURE':
+            response.update({
+                "message": "Job failed",
+                "error": str(task_result.info),
+                "progress": -1
+            })
+        else:
+            response.update({
+                "message": f"Job status: {task_result.status}",
+                "info": task_result.info
+            })
+        
+        return response
+        
+    except Exception as e:
+        logger.error(f"Error getting job status: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Failed to get job status: {str(e)}")
+
+
+@classification_router.get("/job-results/{job_id}")
+async def get_job_results(job_id: str):
+    """
+    Get the results of a completed classification job.
+    
+    Args:
+        job_id: Celery task ID
+        
+    Returns:
+        Dict with detailed job results and statistics
+    """
+    try:
+        from worker.tasks.classification import classify_s3_file_task
+        from celery.result import AsyncResult
+        
+        # Get task result
+        task_result = AsyncResult(job_id, app=classify_s3_file_task.app)
+        
+        if task_result.status != 'SUCCESS':
+            raise HTTPException(
+                status_code=400, 
+                detail=f"Job is not completed successfully. Status: {task_result.status}"
+            )
+        
+        result_data = task_result.result
+        
+        # Add additional metadata
+        response = {
+            "job_id": job_id,
+            "status": task_result.status,
+            "completion_timestamp": pd.Timestamp.now().isoformat(),
+            "results": result_data
+        }
+        
+        # If data was saved to database, get some statistics
+        if result_data.get('saved_to_database') and result_data.get('total_saved_comments', 0) > 0:
+            try:
+                # Get some basic stats from the database
+                brand_name = result_data.get('brand_name', 'BRAND')
+                
+                # Create database session to get stats
+                async def get_db_stats():
+                    async for session in get_session():
+                        comment_repository = CommentRepository(Comment, session)
+                        stats = await comment_repository.get_classification_stats(brand_name)
+                        return stats
+                
+                import asyncio
+                db_stats = asyncio.run(get_db_stats())
+                response['database_stats'] = db_stats
+                
+            except Exception as db_error:
+                logger.warning(f"Could not fetch database stats: {str(db_error)}")
+                response['database_stats'] = {"error": "Could not fetch stats"}
+        
+        return response
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error getting job results: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Failed to get job results: {str(e)}")
+
+
+@classification_router.delete("/job/{job_id}")
+async def cancel_job(job_id: str):
+    """
+    Cancel a running or pending classification job.
+    
+    Args:
+        job_id: Celery task ID
+        
+    Returns:
+        Dict with cancellation status
+    """
+    try:
+        from worker.tasks.classification import classify_s3_file_task
+        from celery.result import AsyncResult
+        
+        # Get task result
+        task_result = AsyncResult(job_id, app=classify_s3_file_task.app)
+        
+        if task_result.status in ['SUCCESS', 'FAILURE']:
+            return {
+                "job_id": job_id,
+                "message": f"Job already completed with status: {task_result.status}",
+                "cancelled": False
+            }
+        
+        # Revoke/cancel the task
+        task_result.revoke(terminate=True)
+        
+        return {
+            "job_id": job_id,
+            "message": "Job cancellation requested",
+            "cancelled": True,
+            "timestamp": pd.Timestamp.now().isoformat()
+        }
+        
+    except Exception as e:
+        logger.error(f"Error cancelling job: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Failed to cancel job: {str(e)}")
+
+
+@classification_router.get("/jobs")
+async def list_active_jobs():
+    """
+    List all active classification jobs.
+    
+    Returns:
+        Dict with list of active jobs and their statuses
+    """
+    try:
+        from worker import celery_app
+        
+        # Get active tasks
+        inspect = celery_app.control.inspect()
+        active_tasks = inspect.active()
+        
+        if not active_tasks:
+            return {
+                "message": "No active jobs found",
+                "active_jobs": [],
+                "total_active": 0
+            }
+        
+        # Process active tasks
+        jobs = []
+        total_active = 0
+        
+        for worker, tasks in active_tasks.items():
+            for task in tasks:
+                if task['name'] == 'classify_s3_file':
+                    jobs.append({
+                        "job_id": task['id'],
+                        "worker": worker,
+                        "name": task['name'],
+                        "args": task.get('args', []),
+                        "kwargs": task.get('kwargs', {}),
+                        "time_start": task.get('time_start')
+                    })
+                    total_active += 1
+        
+        return {
+            "message": f"Found {total_active} active classification jobs",
+            "active_jobs": jobs,
+            "total_active": total_active,
+            "timestamp": pd.Timestamp.now().isoformat()
+        }
+        
+    except Exception as e:
+        logger.error(f"Error listing active jobs: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Failed to list jobs: {str(e)}")
