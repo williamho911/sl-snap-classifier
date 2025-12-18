@@ -37,14 +37,53 @@ class Config(BaseConfig):
         """Construct database URL from individual components."""
         return f"{self.DB_TYPE}://{self.DB_USERNAME}:{self.DB_PASSWORD}@{self.DB_HOST}:{self.DB_PORT}/{self.DB_DATABASE}"
     
-    REDIS_URL: RedisDsn = "redis://localhost:6379/7"
+    # Redis Configuration (Individual Components)
+    REDIS_HOST: str = "localhost"
+    REDIS_PORT: int = 6379
+    REDIS_PASSWORD: Optional[str] = None
+    REDIS_DB: int = 7
+    REDIS_SSL: bool = False
+    
+    # Legacy support - will be computed from individual components
+    REDIS_URL: Optional[str] = None
+    
+    @computed_field
+    @property
+    def redis_url(self) -> str:
+        """Construct Redis URL from individual components."""
+        password_part = f":{self.REDIS_PASSWORD}@" if self.REDIS_PASSWORD else ""
+        protocol = "rediss" if self.REDIS_SSL else "redis"
+        return f"{protocol}://{password_part}{self.REDIS_HOST}:{self.REDIS_PORT}/{self.REDIS_DB}"
+    
+    # Celery Configuration (Using Redis components)
+    CELERY_BROKER_DB: int = 1
+    CELERY_BACKEND_DB: int = 2
+    
+    @computed_field
+    @property
+    def celery_broker_url(self) -> str:
+        """Construct Celery broker URL from Redis components."""
+        password_part = f":{self.REDIS_PASSWORD}@" if self.REDIS_PASSWORD else ""
+        protocol = "rediss" if self.REDIS_SSL else "redis"
+        return f"{protocol}://{password_part}{self.REDIS_HOST}:{self.REDIS_PORT}/{self.CELERY_BROKER_DB}"
+    
+    @computed_field
+    @property
+    def celery_backend_url(self) -> str:
+        """Construct Celery backend URL from Redis components."""
+        password_part = f":{self.REDIS_PASSWORD}@" if self.REDIS_PASSWORD else ""
+        protocol = "rediss" if self.REDIS_SSL else "redis"
+        return f"{protocol}://{password_part}{self.REDIS_HOST}:{self.REDIS_PORT}/{self.CELERY_BACKEND_DB}"
+    
+    # Legacy support - computed properties will be used instead
+    CELERY_BROKER_URL: Optional[str] = None
+    CELERY_BACKEND_URL: Optional[str] = None
+    
     RELEASE_VERSION: str = "0.1"
     SHOW_SQL_ALCHEMY_QUERIES: int = 0
     SECRET_KEY: str = "super-secret-key"
     JWT_ALGORITHM: str = "HS256"
     JWT_EXPIRE_MINUTES: int = 60 * 24
-    CELERY_BROKER_URL: str = "redis://localhost:6379/1"
-    CELERY_BACKEND_URL: str = "redis://localhost:6379/2"
     GEMINI_API_KEY: str = "your_gemini_api_key_here"
     
     # AWS S3 Configuration

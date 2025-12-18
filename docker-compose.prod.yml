@@ -18,10 +18,15 @@ services:
       - DB_USERNAME=postgres
       - DB_PASSWORD=${POSTGRES_PASSWORD:-password123}
       - DB_DATABASE=${POSTGRES_DB:-cmrs_classifier}
-      # Redis & Celery
-      - REDIS_URL=redis://redis:6379/7
-      - CELERY_BROKER_URL=redis://redis:6379/1
-      - CELERY_BACKEND_URL=redis://redis:6379/2
+      # Redis Configuration (Individual Components)
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
+      - REDIS_DB=7
+      - REDIS_SSL=false
+      # Celery Configuration
+      - CELERY_BROKER_DB=1
+      - CELERY_BACKEND_DB=2
       # API Keys & AWS
       - GEMINI_API_KEY=${GEMINI_API_KEY}
       - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
