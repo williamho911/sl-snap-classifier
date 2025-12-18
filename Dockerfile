@@ -72,10 +72,10 @@ USER appuser
 
 # Health check
 HEALTHCHECK --interval=30s --timeout=30s --start-period=5s --retries=3 \
-    CMD curl -f http://localhost:8000/v1/monitoring/health/ || exit 1
+    CMD curl -f http://localhost:8000/classifier/health || exit 1
 
 # Default command (can be overridden)
-CMD ["python", "main.py"]
+CMD ["/app/.venv/bin/python", "main.py"]
 
 # Stage 3: Development image
 FROM base as development
@@ -89,5 +89,5 @@ COPY . .
 # Create directories
 RUN mkdir -p /app/logs /app/temp
 
-# Default command for development
+# Default command for development  
 CMD ["python", "main.py"]
