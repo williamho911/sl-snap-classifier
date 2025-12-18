@@ -256,7 +256,7 @@ def classify_s3_file_task(
                         from sqlalchemy.orm import sessionmaker
                         
                         # Create engine and session for this worker
-                        engine = create_async_engine(str(config.POSTGRES_URL), echo=False)
+                        engine = create_async_engine(config.database_url, echo=False)
                         async_session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
                         
                         async def save_batch_to_db():

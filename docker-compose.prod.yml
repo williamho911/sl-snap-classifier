@@ -1,0 +1,176 @@
+version: "3.8"
+
+services:
+  # API Server
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: production
+    container_name: cmrs-classifier-api
+    environment:
+      - ENVIRONMENT=production
+      - DEBUG=0
+      # Database Configuration (Individual Components)
+      - DB_TYPE=postgresql+asyncpg
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_USERNAME=postgres
+      - DB_PASSWORD=${POSTGRES_PASSWORD:-password123}
+      - DB_DATABASE=${POSTGRES_DB:-cmrs_classifier}
+      # Redis & Celery
+      - REDIS_URL=redis://redis:6379/7
+      - CELERY_BROKER_URL=redis://redis:6379/1
+      - CELERY_BACKEND_URL=redis://redis:6379/2
+      # API Keys & AWS
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
+      - AWS_S3_BUCKET_REGION=${AWS_S3_BUCKET_REGION:-ap-southeast-1}
+      - AWS_S3_BUCKET_NAME=${AWS_S3_BUCKET_NAME:-demo-bucket-cmrs}
+      # Security
+      - SECRET_KEY=${SECRET_KEY:-super-secret-key-change-in-production}
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/v1/monitoring/health/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  # Celery Worker
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: production
+    container_name: cmrs-classifier-worker
+    command: celery -A worker worker -l info --concurrency=4 --queues=classification-queue
+    environment:
+      - ENVIRONMENT=production
+      - DEBUG=0
+      # Database Configuration (Individual Components)
+      - DB_TYPE=postgresql+asyncpg
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_USERNAME=postgres
+      - DB_PASSWORD=${POSTGRES_PASSWORD:-password123}
+      - DB_DATABASE=${POSTGRES_DB:-cmrs_classifier}
+      # Redis & Celery
+      - REDIS_URL=redis://redis:6379/7
+      - CELERY_BROKER_URL=redis://redis:6379/1
+      - CELERY_BACKEND_URL=redis://redis:6379/2
+      # API Keys & AWS
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
+      - AWS_S3_BUCKET_REGION=${AWS_S3_BUCKET_REGION:-ap-southeast-1}
+      - AWS_S3_BUCKET_NAME=${AWS_S3_BUCKET_NAME:-demo-bucket-cmrs}
+      # Security
+      - SECRET_KEY=${SECRET_KEY:-super-secret-key-change-in-production}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "celery", "-A", "worker", "inspect", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  # Celery Flower (Optional - for monitoring)
+  flower:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: production
+    container_name: cmrs-classifier-flower
+    command: celery -A worker flower --port=5555
+    environment:
+      - CELERY_BROKER_URL=redis://redis:6379/1
+      - CELERY_BACKEND_URL=redis://redis:6379/2
+    ports:
+      - "5555:5555"
+    depends_on:
+      - redis
+      - worker
+    restart: unless-stopped
+    profiles:
+      - monitoring
+
+  # PostgreSQL Database
+  postgres:
+    image: postgres:14.2-alpine
+    container_name: cmrs-classifier-postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-password123}
+      POSTGRES_DB: ${POSTGRES_DB:-cmrs_classifier}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5433:5432"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Redis
+  redis:
+    image: redis:7-alpine
+    container_name: cmrs-classifier-redis
+    command: redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6380:6379"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  # Migration service (run once)
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: production
+    container_name: cmrs-classifier-migrate
+    command: alembic upgrade head
+    environment:
+      # Database Configuration (Individual Components)
+      - DB_TYPE=postgresql+asyncpg
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_USERNAME=postgres
+      - DB_PASSWORD=${POSTGRES_PASSWORD:-password123}
+      - DB_DATABASE=${POSTGRES_DB:-cmrs_classifier}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    profiles:
+      - migration
+
+volumes:
+  postgres_data:
+  redis_data:
+
+networks:
+  default:
+    driver: bridge

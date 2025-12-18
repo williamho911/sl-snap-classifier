@@ -30,7 +30,7 @@ async def test_imports():
         for table_name in Base.metadata.tables.keys():
             print(f"  📋 {table_name}")
             
-        print(f"🔗 Database URL: {config.POSTGRES_URL}")
+        print(f"🔗 Database URL: {config.database_url}")
         
         return True
         

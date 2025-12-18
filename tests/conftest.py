@@ -13,8 +13,15 @@ from core.config import config
 
 TEST_DATABASE_URL = os.getenv("TEST_POSTGRES_URL")
 
-# Override the config to use the test database
-config.POSTGRES_URL = TEST_DATABASE_URL
+# Override the config to use the test database if provided
+if TEST_DATABASE_URL:
+    # Parse the test database URL and override individual components
+    # This allows for backward compatibility with TEST_POSTGRES_URL
+    import re
+    match = re.match(r'([^:]+)://([^:]+):([^@]+)@([^:]+):(\d+)/(.+)', TEST_DATABASE_URL)
+    if match:
+        config.DB_TYPE, config.DB_USERNAME, config.DB_PASSWORD, config.DB_HOST, config.DB_PORT, config.DB_DATABASE = match.groups()
+        config.DB_PORT = int(config.DB_PORT)
 
 
 @pytest.fixture(scope="session")
@@ -26,7 +33,7 @@ def event_loop(request) -> Generator:  # noqa: indirect usage
 
 @pytest_asyncio.fixture(scope="function")
 async def db_session() -> AsyncSession:
-    async_engine = create_async_engine(config.POSTGRES_URL)
+    async_engine = create_async_engine(config.database_url)
     session = sessionmaker(async_engine, class_=AsyncSession, expire_on_commit=False)
 
     async with session() as s:

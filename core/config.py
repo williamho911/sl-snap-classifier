@@ -1,6 +1,7 @@
 from enum import Enum
+from typing import Optional
 
-from pydantic import PostgresDsn, RedisDsn
+from pydantic import PostgresDsn, RedisDsn, computed_field
 from pydantic_settings import BaseSettings
 
 
@@ -18,9 +19,24 @@ class Config(BaseConfig):
     DEBUG: int = 0
     DEFAULT_LOCALE: str = "en_US"
     ENVIRONMENT: str = EnvironmentType.DEVELOPMENT
-    POSTGRES_URL: PostgresDsn = (
-        "postgresql+asyncpg://postgres:password123@127.0.0.1:5432/fastapi-db"
-    )
+    
+    # Database Configuration (Individual Components)
+    DB_TYPE: str = "postgresql+asyncpg"
+    DB_HOST: str = "127.0.0.1"
+    DB_PORT: int = 5431
+    DB_USERNAME: str = "postgres"
+    DB_PASSWORD: str = "password123"
+    DB_DATABASE: str = "db-test"
+    
+    # Legacy support - will be computed from individual components
+    POSTGRES_URL: Optional[str] = None
+    
+    @computed_field
+    @property
+    def database_url(self) -> str:
+        """Construct database URL from individual components."""
+        return f"{self.DB_TYPE}://{self.DB_USERNAME}:{self.DB_PASSWORD}@{self.DB_HOST}:{self.DB_PORT}/{self.DB_DATABASE}"
+    
     REDIS_URL: RedisDsn = "redis://localhost:6379/7"
     RELEASE_VERSION: str = "0.1"
     SHOW_SQL_ALCHEMY_QUERIES: int = 0

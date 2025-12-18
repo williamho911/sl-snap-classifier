@@ -1,0 +1,72 @@
+# Development override for docker-compose.yml
+version: "3.8"
+
+services:
+  # API Server - Development
+  api:
+    build:
+      target: development
+    environment:
+      - ENVIRONMENT=development
+      - DEBUG=1
+      - SHOW_SQL_ALCHEMY_QUERIES=1
+      # Database Configuration (Individual Components)
+      - DB_TYPE=postgresql+asyncpg
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_USERNAME=postgres
+      - DB_PASSWORD=${POSTGRES_PASSWORD:-password123}
+      - DB_DATABASE=${POSTGRES_DB:-cmrs_classifier}
+    volumes:
+      - .:/app
+      - /app/.venv
+    command: >
+      sh -c "
+        echo 'Installing dependencies...' &&
+        poetry install &&
+        echo 'Running migrations...' &&
+        alembic upgrade head &&
+        echo 'Starting development server...' &&
+        python main.py
+      "
+
+  # Celery Worker - Development
+  worker:
+    build:
+      target: development
+    environment:
+      - ENVIRONMENT=development
+      - DEBUG=1
+      - SHOW_SQL_ALCHEMY_QUERIES=1
+      # Database Configuration (Individual Components)
+      - DB_TYPE=postgresql+asyncpg
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_USERNAME=postgres
+      - DB_PASSWORD=${POSTGRES_PASSWORD:-password123}
+      - DB_DATABASE=${POSTGRES_DB:-cmrs_classifier}
+    volumes:
+      - .:/app
+      - /app/.venv
+    command: >
+      sh -c "
+        echo 'Installing dependencies...' &&
+        poetry install &&
+        echo 'Starting worker...' &&
+        celery -A worker worker -l debug --concurrency=2 --queues=classification-queue,test-queue
+      "
+
+  # Flower - Development
+  flower:
+    build:
+      target: development
+    volumes:
+      - .:/app
+      - /app/.venv
+    command: >
+      sh -c "
+        poetry install &&
+        celery -A worker flower --port=5555
+      "
+    profiles:
+      - monitoring
