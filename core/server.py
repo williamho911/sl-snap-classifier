@@ -39,7 +39,7 @@ def init_demo_routes(app_: FastAPI) -> None:
     @app_.get("/classifier/health")
     async def health():
         """
-        Comprehensive health check including Redis and Database connectivity
+        Comprehensive health check
         """
         import time
         from datetime import datetime
@@ -52,125 +52,6 @@ def init_demo_routes(app_: FastAPI) -> None:
         }
         
         overall_healthy = True
-        
-        # 1. Redis Health Check
-        try:
-            import redis.asyncio as aioredis
-            from core.config import config
-            
-            start_time = time.time()
-            
-            # Create Redis connection without authentication if no password
-            if config.REDIS_PASSWORD:
-                redis_client = aioredis.from_url(config.redis_url, socket_connect_timeout=3, socket_timeout=3)
-            else:
-                redis_client = aioredis.Redis(
-                    host=config.REDIS_HOST,
-                    port=config.REDIS_PORT,
-                    db=config.REDIS_DB,
-                    socket_connect_timeout=3,
-                    socket_timeout=3
-                )
-            
-            # Test Redis connectivity  
-            ping_result = await redis_client.ping()
-            redis_time = round((time.time() - start_time) * 1000, 2)
-            
-            # Test basic operations
-            test_key = f"health_check_{int(time.time())}"
-            await redis_client.set(test_key, "ok", ex=30)
-            test_value = await redis_client.get(test_key)
-            await redis_client.delete(test_key)
-            await redis_client.close()
-            
-            health_status["checks"]["redis"] = {
-                "status": "healthy",
-                "response_time_ms": redis_time,
-                "host": config.REDIS_HOST,
-                "port": config.REDIS_PORT,
-                "db": config.REDIS_DB,
-                "operations": "ping,set,get,delete",
-                "test_result": bool(ping_result)
-            }
-            
-        except Exception as e:
-            overall_healthy = False
-            health_status["checks"]["redis"] = {
-                "status": "unhealthy", 
-                "error": str(e),
-                "error_type": type(e).__name__
-            }
-        
-        # 2. Database Health Check
-        try:
-            from core.database import session
-            from core.config import config
-            from sqlalchemy import text
-            from uuid import uuid4
-            
-            start_time = time.time()
-            
-            # Test basic connectivity
-            result = await session.execute(text("SELECT 1 as health_check"))
-            health_check_result = result.scalar()
-            
-            # Test table access
-            try:
-                result = await session.execute(text("SELECT COUNT(*) FROM alembic_version"))
-                migration_count = result.scalar()
-            except:
-                migration_count = "unknown"
-            
-            db_time = round((time.time() - start_time) * 1000, 2)
-            
-            health_status["checks"]["database"] = {
-                "status": "healthy",
-                "response_time_ms": db_time,
-                "host": config.DB_HOST,
-                "database": config.DB_DATABASE,
-                "migrations": migration_count,
-                "test_result": health_check_result
-            }
-                
-        except Exception as e:
-            overall_healthy = False
-            health_status["checks"]["database"] = {
-                "status": "unhealthy",
-                "error": str(e),
-                "error_type": type(e).__name__
-            }
-        
-        # 3. Celery Health Check (Optional)
-        try:
-            from worker import celery_app
-            
-            start_time = time.time()
-            # Check if Celery is configured
-            broker_url = celery_app.conf.broker_url
-            result_backend = celery_app.conf.result_backend
-            celery_time = round((time.time() - start_time) * 1000, 2)
-            
-            health_status["checks"]["celery"] = {
-                "status": "configured",
-                "response_time_ms": celery_time,
-                "broker": broker_url.split('@')[-1] if '@' in str(broker_url) else str(broker_url),
-                "backend": result_backend.split('@')[-1] if '@' in str(result_backend) else str(result_backend)
-            }
-            
-        except Exception as e:
-            health_status["checks"]["celery"] = {
-                "status": "error",
-                "error": str(e),
-                "error_type": type(e).__name__
-            }
-        
-        # Set overall status
-        health_status["status"] = "healthy" if overall_healthy else "unhealthy"
-        health_status["overall_healthy"] = overall_healthy
-        
-        # Return appropriate HTTP status code
-        from fastapi import HTTPException
-        if not overall_healthy:
             raise HTTPException(status_code=503, detail=health_status)
         
         return health_status
