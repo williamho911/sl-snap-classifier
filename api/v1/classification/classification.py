@@ -211,20 +211,100 @@ async def classify_uploaded_file(
 
 @classification_router.get("/health")
 async def health_check(gemini_client: GeminiClient = Depends(get_gemini_client)):
-    """Health check for the classification service."""
+    """Comprehensive health check for the classification service."""
+    import time
+    from datetime import datetime
+    
+    health_status = {
+        "status": "healthy",
+        "timestamp": datetime.utcnow().isoformat(),
+        "service": "classification",
+        "version": "1.0.0",
+        "checks": {}
+    }
+    
+    overall_healthy = True
+    
+    # 1. Gemini AI Health Check
     try:
-        return {
+        health_status["checks"]["gemini"] = {
             "status": "healthy",
             "model": gemini_client.MODEL_NAME,
             "quotas": gemini_client.MODEL_QUOTAS_BY_TIER
         }
+    except Exception as e:
+        overall_healthy = False
+        health_status["checks"]["gemini"] = {
+            "status": "unhealthy",
+            "error": str(e),
+            "error_type": type(e).__name__
+        }
+    
+    # 2. Redis Health Check
+    try:
+        import redis.asyncio as aioredis
+        from core.config import config
+        
+        start_time = time.time()
+        redis_client = aioredis.from_url(
+            config.redis_url,
+            socket_connect_timeout=3,
+            socket_timeout=3
+        )
+        
+        await redis_client.ping()
+        redis_time = round((time.time() - start_time) * 1000, 2)
+        await redis_client.close()
+        
+        health_status["checks"]["redis"] = {
+            "status": "healthy",
+            "response_time_ms": redis_time,
+            "host": config.REDIS_HOST,
+            "port": config.REDIS_PORT,
+            "db": config.REDIS_DB
+        }
         
     except Exception as e:
-        logger.error(f"Health check failed: {str(e)}")
-        return {
-            "status": "unhealthy",
-            "error": str(e)
+        overall_healthy = False
+        health_status["checks"]["redis"] = {
+            "status": "unhealthy", 
+            "error": str(e),
+            "error_type": type(e).__name__
         }
+    
+    # 3. Database Health Check
+    try:
+        from core.database import standalone_session
+        from sqlalchemy import text
+        
+        start_time = time.time()
+        async with standalone_session() as session:
+            result = await session.execute(text("SELECT 1"))
+            db_time = round((time.time() - start_time) * 1000, 2)
+            
+            health_status["checks"]["database"] = {
+                "status": "healthy",
+                "response_time_ms": db_time,
+                "host": config.DB_HOST,
+                "database": config.DB_DATABASE
+            }
+            
+    except Exception as e:
+        overall_healthy = False
+        health_status["checks"]["database"] = {
+            "status": "unhealthy",
+            "error": str(e),
+            "error_type": type(e).__name__
+        }
+    
+    # Set overall status
+    health_status["status"] = "healthy" if overall_healthy else "unhealthy"
+    health_status["overall_healthy"] = overall_healthy
+    
+    if not overall_healthy:
+        logger.error(f"Health check failed: {health_status}")
+    
+    return health_status
 
 @classification_router.post("/sync-s3-classification")
 async def sync_s3_classification(
