@@ -51,9 +51,6 @@ def init_demo_routes(app_: FastAPI) -> None:
             "checks": {}
         }
         
-        overall_healthy = True
-            raise HTTPException(status_code=503, detail=health_status)
-        
         return health_status
 
 
