@@ -42,17 +42,25 @@ class Config(BaseConfig):
     REDIS_PORT: int = 6379
     REDIS_PASSWORD: Optional[str] = None
     REDIS_DB: int = 7
-    REDIS_SSL: bool = False
+    REDIS_SSL: bool = False  # Legacy support
+    REDIS_TLS_ENABLED: bool = False  # Production environment variable
+    REDIS_CACHE_ENABLED: bool = True  # Production environment variable
     
     # Legacy support - will be computed from individual components
     REDIS_URL: Optional[str] = None
     
     @computed_field
     @property
+    def redis_tls_enabled(self) -> bool:
+        """Check if Redis TLS is enabled using either environment variable."""
+        return self.REDIS_TLS_ENABLED or self.REDIS_SSL
+    
+    @computed_field
+    @property
     def redis_url(self) -> str:
         """Construct Redis URL from individual components."""
         password_part = f":{self.REDIS_PASSWORD}@" if self.REDIS_PASSWORD else ""
-        protocol = "rediss" if self.REDIS_SSL else "redis"
+        protocol = "rediss" if self.redis_tls_enabled else "redis"
         return f"{protocol}://{password_part}{self.REDIS_HOST}:{self.REDIS_PORT}/{self.REDIS_DB}"
     
     # Celery Configuration (Using Redis components)
@@ -64,7 +72,7 @@ class Config(BaseConfig):
     def celery_broker_url(self) -> str:
         """Construct Celery broker URL from Redis components."""
         password_part = f":{self.REDIS_PASSWORD}@" if self.REDIS_PASSWORD else ""
-        protocol = "rediss" if self.REDIS_SSL else "redis"
+        protocol = "rediss" if self.redis_tls_enabled else "redis"
         return f"{protocol}://{password_part}{self.REDIS_HOST}:{self.REDIS_PORT}/{self.CELERY_BROKER_DB}"
     
     @computed_field
@@ -72,7 +80,7 @@ class Config(BaseConfig):
     def celery_backend_url(self) -> str:
         """Construct Celery backend URL from Redis components."""
         password_part = f":{self.REDIS_PASSWORD}@" if self.REDIS_PASSWORD else ""
-        protocol = "rediss" if self.REDIS_SSL else "redis"
+        protocol = "rediss" if self.redis_tls_enabled else "redis"
         return f"{protocol}://{password_part}{self.REDIS_HOST}:{self.REDIS_PORT}/{self.CELERY_BACKEND_DB}"
     
     # Legacy support - computed properties will be used instead

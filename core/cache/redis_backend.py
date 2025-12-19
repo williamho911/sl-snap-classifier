@@ -7,25 +7,23 @@ import ujson
 from core.cache.base import BaseBackend
 from core.config import config
 
-# Create Redis connection based on whether password is configured
-if config.REDIS_PASSWORD:
-    redis = aioredis.from_url(
-        url=str(config.redis_url),
-        socket_connect_timeout=5,
-        socket_timeout=5,
-        retry_on_timeout=True,
-        health_check_interval=30
-    )
-else:
-    redis = aioredis.Redis(
-        host=config.REDIS_HOST,
-        port=config.REDIS_PORT,
-        db=config.REDIS_DB,
-        socket_connect_timeout=5,
-        socket_timeout=5,
-        retry_on_timeout=True,
-        health_check_interval=30
-    )
+# Create Redis connection using URL to handle both TLS and passwords properly
+ssl_params = {}
+if config.redis_tls_enabled:
+    ssl_params = {
+        'ssl_cert_reqs': None,
+        'ssl_check_hostname': False,
+        'ssl_ca_certs': None
+    }
+
+redis = aioredis.from_url(
+    url=str(config.redis_url),
+    socket_connect_timeout=10,  # Longer timeout for production
+    socket_timeout=10,
+    retry_on_timeout=True,
+    health_check_interval=30,
+    **ssl_params
+)
 
 
 class RedisBackend(BaseBackend):

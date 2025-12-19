@@ -1,0 +1,177 @@
+import asyncio
+import json
+import logging
+import time
+import uuid
+from fastapi import APIRouter, HTTPException
+from fastapi.responses import StreamingResponse
+
+from app.schemas.requests.ama import AmaRequest
+from app.schemas.responses.ama import AmaResponse
+from core.services.redis_stream_manager import RedisStreamManager
+
+logger = logging.getLogger(__name__)
+
+ama_router = APIRouter()
+
+# Global variables - mirrors cmrs-poc structure
+REDIS_AVAILABLE = False
+stream_manager = None
+
+def _lazy_load_redis_components():
+    """Lazy load Redis components when first needed - mirrors cmrs-poc functionality"""
+    global REDIS_AVAILABLE, stream_manager
+    
+    if stream_manager is None:  # Only try once
+        try:
+            stream_manager = RedisStreamManager()
+            REDIS_AVAILABLE = True
+            print("✅ Redis components loaded successfully")
+        except Exception as e:
+            print(f"⚠️ Redis not available: {e}. Using fallback mode.")
+            REDIS_AVAILABLE = False
+
+@ama_router.post("/ask")
+async def ask_question(request: AmaRequest):
+    """
+    AMA Celery-based processing endpoint
+    Line-by-line implementation of cmrs-poc /api/ask-using-celery endpoint
+    """
+    try:
+        # Load Redis components lazily when first needed
+        _lazy_load_redis_components()
+        
+        if not REDIS_AVAILABLE:
+            raise HTTPException(status_code=503, detail="Redis/Celery not available")
+        
+        # Generate unique query ID
+        query_id = str(uuid.uuid4())
+        
+        # Extract filters from request (production format)
+        filters = request.context.get('filters', {}) if request.context else {}
+        history = request.history if hasattr(request, 'history') and request.history else []
+        
+        # Clean filters - remove unwanted categories and products
+        if 'categories' in filters and isinstance(filters['categories'], list):
+            unwanted_categories = {"None", "Unsure", "Irrelevant"}
+            filters['categories'] = [cat for cat in filters['categories'] if cat not in unwanted_categories]
+        
+        if 'products' in filters and isinstance(filters['products'], list):
+            unwanted_products = {"HASE Bank", "None"}
+            filters['products'] = [prod for prod in filters['products'] if prod not in unwanted_products]
+        
+        # Queue the processing task in Celery with production parameters
+        from worker.tasks.ama import process_rag_with_celery
+        task = process_rag_with_celery.delay(
+            query_id=query_id,
+            question=request.question,
+            filters=filters,
+            model=request.model,
+            answer_style=request.answerStyle,
+            include_thinking=request.includeThinking,
+            history=history,
+            max_workers_key=request.maxWorkersKey
+        )
+        
+        # Store query status in Redis
+        await stream_manager.set_query_status(
+            query_id, 
+            'queued',
+            task_id=task.id,
+            question=request.question,
+            model=request.model,
+            answer_style=request.answerStyle,
+            created_at=time.time()
+        )
+        
+        return {
+            "query_id": query_id,
+            "task_id": task.id,
+            "status": "queued",
+            "message": "Production RAG processing queued successfully. Use query_id to stream results.",
+            "stream_url": f"/classifier/v1/ama/stream/{query_id}",
+            "model": request.model,
+            "answer_style": request.answerStyle,
+            "filters": filters
+        }
+        
+    except Exception as e:
+        print(f"❌ Error in AMA ask endpoint: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to queue processing: {str(e)}")
+
+
+@ama_router.get("/stream/{query_id}")
+async def stream_celery_results(query_id: str):
+    """
+    Ultra-lightweight SSE endpoint - minimal Redis operations to avoid blocking
+    Line-by-line implementation of cmrs-poc streaming endpoint
+    """
+    async def generate_stream():
+        try:
+            # Load Redis components lazily when first needed
+            _lazy_load_redis_components()
+            
+            # Send immediate connection confirmation
+            yield f"data: {json.dumps({'type': 'status', 'content': f'Connected to query {query_id}', 'timestamp': time.time()})}\n\n"
+            
+            # Simple streaming loop with minimal Redis operations
+            last_id = "0"
+            idle_count = 0
+            max_idle_time = 1500  # 5 minutes total (300s / 0.2s = 1500 iterations)
+            
+            while idle_count < max_idle_time:
+                try:
+                    # Single, simple Redis operation - no complex consumer groups
+                    messages = []
+                    if REDIS_AVAILABLE:
+                        try:
+                            # Use the stream_manager which has lazy Redis initialization
+                            messages = stream_manager.get_stream_messages(query_id, last_id)
+                        except Exception as redis_error:
+                            print(f"Redis read error: {redis_error}")
+                            # Continue without crashing
+                    
+                    if messages:
+                        idle_count = 0  # Reset idle counter
+                        
+                        for msg_id, msg_data in messages:
+                            last_id = msg_id
+                            
+                            # Send the message immediately
+                            yield f"data: {json.dumps(msg_data)}\n\n"
+                            
+                            # Exit on completion or error (both should terminate the stream)
+                            if msg_data.get('type') in ['complete', 'error']:
+                                yield f"data: {json.dumps({'type': 'stream_end', 'content': 'Stream completed'})}\n\n"
+                                return
+                    else:
+                        idle_count += 1
+                        
+                        # Send heartbeat every 30 seconds (30s / 0.2s = 150 iterations)
+                        if idle_count % 150 == 0:
+                            yield f"data: {json.dumps({'type': 'heartbeat', 'content': f'Waiting... ({idle_count * 0.2:.1f}s)'})}\n\n"
+                    
+                    # Always yield control back to event loop - reduced from 1.0s to 0.2s for better responsiveness
+                    await asyncio.sleep(0.2)
+                    
+                except Exception as loop_error:
+                    print(f"Stream loop error: {loop_error}")
+                    yield f"data: {json.dumps({'type': 'error', 'content': f'Loop error: {str(loop_error)}'})}\n\n"
+                    break
+            
+            # Timeout
+            yield f"data: {json.dumps({'type': 'timeout', 'content': 'Stream timeout'})}\n\n"
+            
+        except Exception as e:
+            print(f"❌ Stream error: {e}")
+            yield f"data: {json.dumps({'type': 'error', 'content': f'Stream error: {str(e)}'})}\n\n"
+    
+    return StreamingResponse(
+        generate_stream(),
+        media_type="text/plain",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive", 
+            "Content-Type": "text/event-stream"
+        }
+    )
