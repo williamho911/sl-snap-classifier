@@ -90,8 +90,28 @@ def extract_mentioned_uids(answer_text: str, available_uids: list) -> list:
                 mentioned_uids.append(uid_num)
     
     print(f"🔍 DEBUG - Found UIDs in answer: {mentioned_uids}")
-    
+
     return mentioned_uids
+
+
+def is_query_cancelled(query_id: str) -> bool:
+    """
+    Check if a query has been cancelled by the user.
+    Uses Redis to check the cancellation flag.
+
+    Args:
+        query_id: The query ID to check
+
+    Returns:
+        True if cancelled, False otherwise
+    """
+    try:
+        from core.services.redis_stream_manager import RedisStreamManager
+        stream_manager = RedisStreamManager()
+        return stream_manager.is_cancelled(query_id)
+    except Exception as e:
+        print(f"⚠️ Failed to check cancellation status: {e}")
+        return False
 
 
 @celery_app.task(bind=True, name="process_rag_with_celery")
@@ -142,7 +162,7 @@ def process_rag_with_celery(
         # Define production constants inline (exact copy from cmrs-poc)
         MAX_WORKER_OPTIONS = {
             "Max 1x": 1,
-            "Max 2x": 2, 
+            "Max 2x": 2,
             "Max 3x": 3,
             "Max 5x": 5,
             "Max 8x": 8,
@@ -154,21 +174,20 @@ def process_rag_with_celery(
         DEFAULT_MAX_WORKERS_KEY = "Max 5x"
         MAX_ROWS_FOR_LLM_PROCESSING = 800
         UID_COLUMN = "uid"
-        DB_PATH = "database/all_datasets.db"
         
-        # Load data using actual database functions
-        print(f"⚡ [CELERY-{request_id}] Loading data with filters: {filters}")
-        
+        # Load data using PostgreSQL database
+        print(f"⚡ [CELERY-{request_id}] Loading data from PostgreSQL with filters: {filters}")
+
         # Import database functions
-        from core.services.database_service import fetch_comments_from_db
-        
-        # Run async data loading in sync context  
+        from core.services.database_service import fetch_comments_from_postgres
+
+        # Run async data loading in sync context
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         try:
-            # Use the actual database fetch function
+            # Use PostgreSQL database fetch function
             data_list = loop.run_until_complete(
-                fetch_comments_from_db(DB_PATH, "comments", filters=filters)
+                fetch_comments_from_postgres(filters=filters)
             )
         finally:
             loop.close()
@@ -221,10 +240,15 @@ def process_rag_with_celery(
         print(f"⚡ [CELERY-{request_id}] PRODUCTION LOGIC: {num_rows} rows → {total_chunks} chunks → {workers_count} workers (chunk_size: {chunk_size})")
         
         print(f"🚀 [CELERY-{request_id}] Starting PARALLEL chunk processing with Celery groups")
-        
+
+        # Check for cancellation before launching chord
+        if is_query_cancelled(query_id):
+            print(f"🛑 [CELERY-{request_id}] Query {query_id} was cancelled before chord launch")
+            return {'status': 'cancelled', 'message': 'Query cancelled by user before processing'}
+
         # Convert DataFrame to list of dicts for chunk processing
         data_dicts = filtered_data.to_dict('records')
-        
+
         # Use Celery CHORD pattern for proper parallel processing (exact copy from cmrs-poc)
         # Create parallel chunk tasks
         chunk_signatures = []
@@ -290,10 +314,24 @@ def process_single_chunk_parallel(self, chunk_data: List[Dict[str, Any]], chunk_
     try:
         print(f"🚀 [CHUNK-{task_id}] Processing chunk {chunk_idx} with {len(chunk_data)} records on worker {worker_id}")
         start_time = time.time()
-        
+
+        # Check for cancellation BEFORE calling Gemini API (saves API costs)
+        if query_id and is_query_cancelled(query_id):
+            print(f"🛑 [CHUNK-{task_id}] Query {query_id} cancelled - skipping Gemini API call for chunk {chunk_idx}")
+            return {
+                "chunk_index": chunk_idx,
+                "result": None,
+                "UIDs": [],
+                "record_count": len(chunk_data),
+                "processing_time": 0,
+                "worker_id": worker_id,
+                "task_id": task_id,
+                "cancelled": True
+            }
+
         # Import AI processing functions
         from core.services.ai_processing_service import process_chunk_with_ai
-        
+
         # Process chunk using actual AI function in sync context
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
@@ -350,19 +388,35 @@ def combine_chunk_results(self, chunk_results: List[Dict[str, Any]], query_id: s
     
     try:
         print(f"🎯 [CHORD-{request_id}] Combining results from {len(chunk_results)} parallel chunks")
-        
+
         # Import stream manager
         from core.services.redis_stream_manager import RedisStreamManager
         stream_manager = RedisStreamManager()
-        
+
+        # Check for cancellation at the start of combining
+        if is_query_cancelled(query_id):
+            print(f"🛑 [CHORD-{request_id}] Query {query_id} was cancelled - skipping result combination")
+            stream_manager.publish_message(query_id, 'complete', 'Query was cancelled')
+            return {'status': 'cancelled', 'message': 'Query cancelled by user'}
+
         # Sort chunk results by chunk_index for proper sequential processing (exact copy from cmrs-poc)
         sorted_chunk_results = sorted(chunk_results, key=lambda x: x.get('chunk_index', 0) if x else 0)
-        
+
+        # Count cancelled chunks
+        cancelled_chunks = sum(1 for r in chunk_results if r and r.get('cancelled', False))
+        if cancelled_chunks > 0:
+            print(f"🛑 [CHORD-{request_id}] {cancelled_chunks}/{len(chunk_results)} chunks were cancelled")
+
         # Filter successful results and track progress in correct order
         successful_results = []
         all_raw_data_items = []
-        
+
         for sequential_index, result_data in enumerate(sorted_chunk_results, 1):
+            # Skip cancelled chunks
+            if result_data and result_data.get('cancelled', False):
+                print(f"🛑 [CHORD-{request_id}] Skipping cancelled chunk {result_data.get('chunk_index', 'unknown')}")
+                continue
+
             if result_data and not result_data.get('error', False):
                 chunk_result = result_data.get('result', '')
                 chunk_index = result_data.get('chunk_index', 0)
@@ -439,17 +493,23 @@ def combine_chunk_results(self, chunk_results: List[Dict[str, Any]], query_id: s
         # Generate final synthesis if we have results
         final_answer = ""
         if successful_results:
+            # Check for cancellation before synthesis (saves another Gemini API call)
+            if is_query_cancelled(query_id):
+                print(f"🛑 [CHORD-{request_id}] Query {query_id} cancelled before synthesis - skipping")
+                stream_manager.publish_message(query_id, 'complete', 'Query was cancelled')
+                return {'status': 'cancelled', 'message': 'Query cancelled before synthesis'}
+
             stream_manager.publish_message(query_id, 'answer_start', 'Generating final synthesis...')
-            
+
             try:
                 # Import synthesis function
                 from core.services.ai_processing_service import stream_synthesis_with_gemini
-                
+
                 print(f"🔄 [CHORD-{request_id}] Starting synthesis streaming...")
                 stream_synthesis_with_gemini(question, successful_results, query_id, stream_manager, model)
                 final_answer = f"Streaming synthesis completed using {model}"
                 print(f"✅ [CHORD-{request_id}] Synthesis streaming completed")
-                
+
             except Exception as e:
                 print(f"⚠️ [CHORD-{request_id}] Synthesis error: {e}")
                 final_answer = "Analysis completed based on processed data segments."

@@ -1,8 +1,8 @@
-from typing import List, Optional
+from typing import List, Optional, Union
 from uuid import UUID
 import pandas as pd
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,78 +15,368 @@ class CommentRepository(BaseRepository[Comment]):
     """Repository for Comment model with batch operations."""
 
     async def create_from_dataframe_batch(
-        self, 
+        self,
         df_batch: pd.DataFrame,
-        session: Optional[AsyncSession] = None
+        dataset_id: Optional[UUID] = None,
+        session: Optional[AsyncSession] = None,
+        start_row_number: int = 1
     ) -> List[Comment]:
         """
-        Create multiple Comment records from a DataFrame batch.
-        
+        Create multiple Comment records from a DataFrame batch with validation.
+
         Args:
             df_batch: DataFrame containing classification results
+            dataset_id: UUID of the dataset to associate comments with
             session: Optional database session
-            
+            start_row_number: Starting row number (default 1, excluding header row)
+
         Returns:
-            List of created Comment objects
+            List of created Comment objects (includes both valid and invalid records)
         """
         comments = []
-        
-        for _, row in df_batch.iterrows():
+
+        for idx, (_, row) in enumerate(df_batch.iterrows()):
+            # Validate the row and collect errors
+            validation_errors = self._validate_row(row)
+
             # Parse JSON fields safely
             category_classification = self._parse_json_field(row.get('category_classification'))
             product_classification = self._parse_json_field(row.get('product_classification'))
             sentiment_classification = self._parse_json_field(row.get('sentiment_classification'))
-            
-            # Handle datetime conversion
-            comment_date = self._parse_datetime(row.get('comment_date'))
-            
+
+            # Ensure main_sentiment is always populated from sentiment_scores if missing
+            sentiment_classification = self._ensure_main_sentiment(sentiment_classification)
+
+            # Handle datetime conversion with error tracking
+            comment_date, date_error = self._parse_datetime_with_error(row.get('comment_date'))
+            if date_error:
+                validation_errors.append(date_error)
+
+            # Set error flags based on all validation errors
+            has_error = len(validation_errors) > 0
+            error_message = "; ".join(validation_errors) if validation_errors else None
+
+            # Parse brand_name (can be comma-separated like "SC,DBS" or single value "SC")
+            brand_name = self._parse_brand_name(row.get('brand_name'))
+
             comment = Comment(
                 original_post_title=str(row.get('original_post_title', '')) if pd.notna(row.get('original_post_title')) else None,
                 original_sentiment=str(row.get('original_sentiment', '')) if pd.notna(row.get('original_sentiment')) else None,
-                comment_message=str(row.get('comment_message', '')) if pd.notna(row.get('comment_message')) else '',
+                comment_message=str(row.get('comment_message', '')) if pd.notna(row.get('comment_message')) else None,
                 commenter_name=str(row.get('commenter_name', '')) if pd.notna(row.get('commenter_name')) else None,
                 comment_date=comment_date,
                 comment_id=int(row.get('comment_id')) if pd.notna(row.get('comment_id')) and row.get('comment_id') != '' else None,
                 country=str(row.get('country', '')) if pd.notna(row.get('country')) else None,
-                brand_name=str(row.get('brand_name', '')) if pd.notna(row.get('brand_name')) else None,
+                brand_name=brand_name,
                 category_classification=category_classification,
                 chunk=str(row.get('chunk', '')) if pd.notna(row.get('chunk')) else None,
                 product_classification=product_classification,
-                sentiment_classification=sentiment_classification
+                sentiment_classification=sentiment_classification,
+                dataset_id=dataset_id,
+                uid=str(row.get('uid', '')) if pd.notna(row.get('uid')) else None,
+                row_number=start_row_number + idx,
+                has_error=has_error,
+                error_message=error_message
             )
-            
+
             comments.append(comment)
-        
+
         # Use the session from parent class or provided session
         db_session = session if session is not None else self.session
-        
+
         # Bulk create all comments
         db_session.add_all(comments)
         await db_session.commit()
-        
+
         # Refresh all objects to get their IDs
         for comment in comments:
             await db_session.refresh(comment)
-        
+
         return comments
+
+    def _validate_row(self, row: pd.Series) -> List[str]:
+        """
+        Validate a row and return list of validation errors.
+
+        Required fields: uid, comment_message, comment_date, brand_name
+
+        Args:
+            row: DataFrame row to validate
+
+        Returns:
+            List of error messages (empty if valid)
+        """
+        errors = []
+
+        # Check required fields
+        uid = row.get('uid')
+        if pd.isna(uid) or uid is None or str(uid).strip() == '':
+            errors.append("uid is missing")
+
+        comment_message = row.get('comment_message')
+        if pd.isna(comment_message) or comment_message is None or str(comment_message).strip() == '':
+            errors.append("comment_message is missing")
+
+        comment_date = row.get('comment_date')
+        if pd.isna(comment_date) or comment_date is None or str(comment_date).strip() == '':
+            errors.append("comment_date is missing")
+
+        brand_name = row.get('brand_name')
+        if pd.isna(brand_name) or brand_name is None or str(brand_name).strip() == '':
+            errors.append("brand_name is missing")
+
+        return errors
+
+    def _parse_datetime_with_error(self, value) -> tuple[Optional[datetime], Optional[str]]:
+        """
+        Parse datetime field with error handling, returning both value and error message.
+
+        Args:
+            value: Value to parse
+
+        Returns:
+            Tuple of (parsed_datetime, error_message)
+        """
+        if pd.isna(value) or value is None:
+            return None, None
+
+        if isinstance(value, datetime):
+            return value, None
+
+        if isinstance(value, pd.Timestamp):
+            return value.to_pydatetime(), None
+
+        if isinstance(value, str):
+            value_str = str(value).strip()
+            if not value_str:
+                return None, None
+            try:
+                # Try to parse string datetime
+                return pd.to_datetime(value).to_pydatetime(), None
+            except (ValueError, TypeError) as e:
+                return None, f"Invalid date format for comment_date: '{value}'"
+
+        return None, f"Unknown date type for comment_date: {type(value).__name__}"
+
+    async def get_validation_summary(self, dataset_id: UUID) -> dict:
+        """
+        Get validation summary for a dataset.
+
+        Args:
+            dataset_id: UUID of the dataset
+
+        Returns:
+            Dictionary with validation statistics and error breakdown
+        """
+        from sqlalchemy import func
+
+        # Get total count
+        total_query = select(func.count(Comment.id)).filter(Comment.dataset_id == dataset_id)
+        total_result = await self.session.execute(total_query)
+        total_count = total_result.scalar() or 0
+
+        # Get error count
+        error_query = select(func.count(Comment.id)).filter(
+            Comment.dataset_id == dataset_id,
+            Comment.has_error == True
+        )
+        error_result = await self.session.execute(error_query)
+        error_count = error_result.scalar() or 0
+
+        # Get error breakdown by analyzing error_message patterns
+        error_breakdown = {}
+        if error_count > 0:
+            error_comments_query = select(Comment.error_message).filter(
+                Comment.dataset_id == dataset_id,
+                Comment.has_error == True,
+                Comment.error_message.isnot(None)
+            )
+            error_comments_result = await self.session.execute(error_comments_query)
+            error_messages = error_comments_result.scalars().all()
+
+            # Parse error messages to get breakdown
+            for msg in error_messages:
+                if msg:
+                    # Split by semicolon to get individual errors
+                    individual_errors = [e.strip() for e in msg.split(';')]
+                    for error in individual_errors:
+                        if error:
+                            error_breakdown[error] = error_breakdown.get(error, 0) + 1
+
+        valid_count = total_count - error_count
+
+        return {
+            'total_records': total_count,
+            'valid_records': valid_count,
+            'invalid_records': error_count,
+            'validation_rate': f"{(valid_count / total_count * 100):.1f}%" if total_count > 0 else "0%",
+            'error_breakdown': error_breakdown
+        }
+
+    async def get_invalid_records(
+        self,
+        dataset_id: UUID,
+        limit: int = 100,
+        offset: int = 0
+    ) -> dict:
+        """
+        Get invalid records for a dataset.
+
+        Args:
+            dataset_id: UUID of the dataset
+            limit: Maximum number of records to return
+            offset: Number of records to skip
+
+        Returns:
+            Dictionary with invalid records and pagination info
+        """
+        from sqlalchemy import func
+
+        # Get total count of invalid records
+        count_query = select(func.count(Comment.id)).filter(
+            Comment.dataset_id == dataset_id,
+            Comment.has_error == True
+        )
+        count_result = await self.session.execute(count_query)
+        total_count = count_result.scalar() or 0
+
+        # Get invalid records with pagination, ordered by row_number
+        records_query = select(Comment).filter(
+            Comment.dataset_id == dataset_id,
+            Comment.has_error == True
+        ).order_by(Comment.row_number.asc()).offset(offset).limit(limit)
+
+        records_result = await self.session.execute(records_query)
+        invalid_comments = records_result.scalars().all()
+
+        # Convert to list of dicts for JSON serialization
+        records = []
+        for comment in invalid_comments:
+            records.append({
+                'id': str(comment.id),
+                'row_number': comment.row_number,
+                'uid': comment.uid,
+                'original_post_title': comment.original_post_title,
+                'comment_message': comment.comment_message[:200] + '...' if comment.comment_message and len(comment.comment_message) > 200 else comment.comment_message,
+                'commenter_name': comment.commenter_name,
+                'comment_date': comment.comment_date.isoformat() if comment.comment_date else None,
+                'brand_name': comment.brand_name,
+                'country': comment.country,
+                'error_message': comment.error_message,
+                'created_at': comment.created_at.isoformat() if comment.created_at else None
+            })
+
+        return {
+            'records': records,
+            'total': total_count,
+            'limit': limit,
+            'offset': offset,
+            'has_more': (offset + limit) < total_count
+        }
     
     def _parse_json_field(self, value) -> Optional[dict]:
         """Parse JSON field with error handling."""
         if pd.isna(value) or value is None or value == '':
             return None
-            
+
         if isinstance(value, (dict, list)):
             return value
-            
+
         if isinstance(value, str):
             try:
                 return json.loads(value)
             except (json.JSONDecodeError, ValueError):
                 # Return as-is if not valid JSON
                 return {"raw_value": str(value)}
-        
+
         return {"raw_value": str(value)}
+
+    def _ensure_main_sentiment(self, data) -> Optional[dict]:
+        """
+        Ensure sentiment_classification has main_sentiment populated.
+        If main_sentiment is missing, derive it from sentiment_scores.
+
+        Args:
+            data: Parsed sentiment classification (dict or list)
+
+        Returns:
+            Updated sentiment classification with main_sentiment guaranteed
+        """
+        if not data:
+            return data
+
+        allowed = ["Positive", "Neutral", "Negative"]
+
+        # Handle array format
+        if isinstance(data, list):
+            for item in data:
+                if isinstance(item, dict):
+                    self._populate_main_sentiment(item, allowed)
+            return data
+
+        # Handle dict format
+        if isinstance(data, dict):
+            self._populate_main_sentiment(data, allowed)
+
+        return data
+
+    def _populate_main_sentiment(self, item: dict, allowed: list):
+        """
+        Populate main_sentiment in a single sentiment item if missing.
+
+        Args:
+            item: Single sentiment classification dict
+            allowed: List of allowed sentiment values
+        """
+        if not isinstance(item, dict):
+            return
+
+        # Check if main_sentiment exists and is valid
+        main_sentiment = item.get('main_sentiment')
+        if isinstance(main_sentiment, str) and main_sentiment.strip() in allowed:
+            return  # Already valid
+
+        # Derive from sentiment_scores
+        sentiment_scores = item.get('sentiment_scores')
+        if isinstance(sentiment_scores, dict) and sentiment_scores:
+            # Get the sentiment with the highest score
+            max_sentiment = max(sentiment_scores, key=lambda k: sentiment_scores.get(k, 0))
+            if max_sentiment in allowed:
+                item['main_sentiment'] = max_sentiment
     
+    def _parse_brand_name(self, value) -> Optional[List[str]]:
+        """
+        Parse brand_name field from comma-separated string to array.
+
+        Examples:
+            "SC,DBS" -> ["SC", "DBS"]
+            "SC" -> ["SC"]
+            "SC,HSBC,DBS" -> ["SC", "HSBC", "DBS"]
+            "SC or Standard Chartered" -> ["SC or Standard Chartered"]
+
+        Args:
+            value: Brand name value from DataFrame (can be string or None)
+
+        Returns:
+            List of brand names or None if empty
+        """
+        if pd.isna(value) or value is None or value == '':
+            return None
+
+        # Convert to string if not already
+        brand_str = str(value).strip()
+
+        if not brand_str:
+            return None
+
+        # Split by comma and clean up whitespace
+        brands = [brand.strip() for brand in brand_str.split(',')]
+
+        # Filter out empty strings
+        brands = [brand for brand in brands if brand]
+
+        return brands if brands else None
+
     def _parse_datetime(self, value) -> Optional[datetime]:
         """Parse datetime field with error handling."""
         if pd.isna(value) or value is None:
@@ -170,4 +460,442 @@ class CommentRepository(BaseRepository[Comment]):
             'category_distribution': categories,
             'sentiment_distribution': sentiments,
             'brand_name': brand_name
+        }
+
+    async def get_all_filter_options(self) -> dict:
+        """
+        Get unique filter values across all datasets.
+
+        Extracts unique categories, products, and brands from all comments
+        in the system. Matches POC implementation from cmrs-poc/fastapi-server.py
+
+        Returns:
+            Dictionary with keys: categories, products, brands (sorted lists)
+        """
+        # Query all comments
+        query = select(Comment)
+        result = await self.session.execute(query)
+        comments = result.scalars().all()
+
+        # Initialize collectors
+        categories_set, products_set, brands_set = set(), set(), set()
+
+        # Process each comment
+        for comment in comments:
+            # Extract categories (JSON column)
+            if comment.category_classification:
+                category = self._extract_category_name(comment.category_classification)
+                if category:
+                    categories_set.add(category)
+
+            # Extract products (JSON column)
+            if comment.product_classification:
+                products = self._extract_product_names(comment.product_classification)
+                if products:
+                    products_set.update(products)
+
+            # Extract brands (handle both JSON array and string formats)
+            if comment.brand_name:
+                if isinstance(comment.brand_name, list):
+                    # brand_name is an array like ["SC", "DBS"]
+                    brands_set.update(comment.brand_name)
+                elif isinstance(comment.brand_name, str):
+                    # Fallback: brand_name is a string (old data)
+                    # Split by comma in case it's comma-separated
+                    brands = [brand.strip() for brand in comment.brand_name.split(',') if brand.strip()]
+                    brands_set.update(brands)
+
+        return {
+            'categories': sorted(list(categories_set)),
+            'products': sorted(list(products_set)),
+            'brands': sorted(list(brands_set))
+        }
+
+    def _extract_category_name(self, data: dict) -> Optional[str]:
+        """
+        Extract category name from category_classification JSON.
+        Adapted from POC app_core.py:extract_category_name()
+
+        Input is already a Python dict/list (not JSON string).
+
+        Args:
+            data: Category classification data (dict or list)
+
+        Returns:
+            Category name string or None
+        """
+        if not data:
+            return None
+
+        # Handle array format [{"category_name": "..."}]
+        if isinstance(data, list):
+            for item in data:
+                if isinstance(item, dict):
+                    cat_name = item.get('category_name')
+                    if isinstance(cat_name, str) and cat_name.strip():
+                        if not cat_name.strip().isdigit():
+                            return cat_name.strip()
+            return None
+
+        # Handle object format {"category_name": "..."}
+        elif isinstance(data, dict):
+            cat_name = data.get('category_name')
+            if isinstance(cat_name, str) and cat_name.strip():
+                if not cat_name.strip().isdigit():
+                    return cat_name.strip()
+
+        return None
+
+    def _extract_product_names(self, data: dict) -> Optional[List[str]]:
+        """
+        Extract product names from product_classification JSON.
+        Adapted from POC app_core.py:extract_product_name()
+
+        Input is already a Python dict/list (not JSON string).
+
+        Args:
+            data: Product classification data (dict or list)
+
+        Returns:
+            List of product names or None
+        """
+        if not data:
+            return None
+
+        product_names = []
+
+        # Handle array format [{"product_name": "..."}]
+        if isinstance(data, list):
+            for item in data:
+                if isinstance(item, dict):
+                    prod_name = item.get('product_name')
+                    if isinstance(prod_name, str) and prod_name.strip():
+                        if not prod_name.strip().isdigit():
+                            product_names.append(prod_name.strip())
+
+        # Handle object format {"product_name": "..."}
+        elif isinstance(data, dict):
+            prod_name = data.get('product_name')
+            if isinstance(prod_name, str) and prod_name.strip():
+                if not prod_name.strip().isdigit():
+                    product_names.append(prod_name.strip())
+
+        return product_names if product_names else None
+
+    def _parse_date(self, date_value: Union[str, datetime, None]) -> Optional[datetime]:
+        """Parse date from string or datetime object."""
+        if date_value is None:
+            return None
+        if isinstance(date_value, datetime):
+            return date_value
+        if isinstance(date_value, str):
+            try:
+                # Try ISO format first (2025-12-22T00:00:00)
+                if 'T' in date_value:
+                    return datetime.fromisoformat(date_value.replace('Z', '+00:00'))
+                # Try date only format (2025-12-22)
+                return datetime.strptime(date_value, '%Y-%m-%d')
+            except (ValueError, TypeError):
+                return None
+        return None
+
+    async def filter_comments(
+        self,
+        sentiments: Optional[List[str]] = None,
+        categories: Optional[List[str]] = None,
+        products: Optional[List[str]] = None,
+        brands: Optional[List[str]] = None,
+        datasets: Optional[List[str]] = None,
+        start_date: Optional[Union[str, datetime]] = None,
+        end_date: Optional[Union[str, datetime]] = None
+    ) -> List[Comment]:
+        """
+        Filter comments based on provided criteria.
+        Matches POC filter_dataset_complete logic adapted for PostgreSQL.
+
+        Args:
+            sentiments: List of sentiment values to filter by (e.g., ['positive', 'negative'])
+            categories: List of category names to filter by
+            products: List of product names to filter by
+            brands: List of brand names to filter by
+            datasets: List of dataset names to filter by
+            start_date: Filter comments from this date (inclusive)
+            end_date: Filter comments until this date (inclusive, end of day)
+
+        Returns:
+            List of filtered Comment objects
+        """
+        # Parse dates
+        parsed_start_date = self._parse_date(start_date)
+        parsed_end_date = self._parse_date(end_date)
+
+        # Adjust end_date to end of day (23:59:59) for inclusive filtering
+        if parsed_end_date:
+            # If time is midnight (00:00:00), set to end of day
+            if parsed_end_date.hour == 0 and parsed_end_date.minute == 0 and parsed_end_date.second == 0:
+                parsed_end_date = parsed_end_date.replace(hour=23, minute=59, second=59)
+
+        print(f"📅 Date filter: start_date={parsed_start_date}, end_date={parsed_end_date}")
+        print(f"📊 Other filters: datasets={datasets}, brands={brands}, sentiments={sentiments}")
+
+        # Start with base query - only include valid records (no errors)
+        query = select(Comment).filter(Comment.has_error == False)
+
+        # Apply dataset filter (join with datasets table)
+        if datasets:
+            from app.models.dataset import Dataset
+            query = query.join(Dataset, Comment.dataset_id == Dataset.id)
+            query = query.filter(Dataset.name.in_(datasets))
+
+        # Apply date range filter on comment_date
+        if parsed_start_date:
+            query = query.filter(Comment.comment_date >= parsed_start_date)
+        if parsed_end_date:
+            query = query.filter(Comment.comment_date <= parsed_end_date)
+
+        # Execute query to get comments for JSON filtering (including brand filter)
+        result = await self.session.execute(query)
+        comments = result.scalars().all()
+
+        # Apply JSON-based filters in Python (more flexible for complex JSON structures)
+        filtered_comments = []
+        excluded_by = {'brand': 0, 'sentiment': 0, 'category': 0, 'product': 0}
+
+        for comment in comments:
+            # Brand filter (check if any brand in filter matches any brand in comment's array)
+            if brands:
+                brand_match = False
+                if comment.brand_name:
+                    if isinstance(comment.brand_name, list):
+                        # Check if any brand from the comment matches any brand in the filter
+                        brand_match = any(brand in brands for brand in comment.brand_name)
+                    elif isinstance(comment.brand_name, str):
+                        # Fallback: brand_name is a string (old data)
+                        comment_brands = [brand.strip() for brand in comment.brand_name.split(',') if brand.strip()]
+                        brand_match = any(brand in brands for brand in comment_brands)
+                if not brand_match:
+                    excluded_by['brand'] += 1
+                    print(f"❌ Excluded by BRAND: uid={comment.uid}, brand_name={comment.brand_name}")
+                    continue
+
+            # Sentiment filter
+            if sentiments:
+                sentiment_match = False
+                if comment.sentiment_classification:
+                    extracted_sentiment = self._extract_main_sentiment(comment.sentiment_classification)
+                    if extracted_sentiment:
+                        # Case-insensitive matching
+                        sentiment_match = extracted_sentiment.lower() in [s.lower() for s in sentiments]
+                if not sentiment_match:
+                    excluded_by['sentiment'] += 1
+                    print(f"❌ Excluded by SENTIMENT: uid={comment.uid}, sentiment={comment.sentiment_classification}")
+                    continue
+
+            # Category filter
+            if categories:
+                category_match = False
+                if comment.category_classification:
+                    extracted_category = self._extract_category_name(comment.category_classification)
+                    if extracted_category and extracted_category in categories:
+                        category_match = True
+                if not category_match:
+                    excluded_by['category'] += 1
+                    print(f"❌ Excluded by CATEGORY: uid={comment.uid}, category={comment.category_classification}")
+                    continue
+
+            # Product filter
+            if products:
+                product_match = False
+                if comment.product_classification:
+                    extracted_products = self._extract_product_names(comment.product_classification)
+                    if extracted_products:
+                        # Check if any extracted product is in the filter list
+                        product_match = any(p in products for p in extracted_products)
+                if not product_match:
+                    excluded_by['product'] += 1
+                    print(f"❌ Excluded by PRODUCT: uid={comment.uid}, products={comment.product_classification}")
+                    continue
+
+            filtered_comments.append(comment)
+
+        print(f"📊 Filter summary: Total={len(comments)}, Filtered={len(filtered_comments)}, Excluded by: {excluded_by}")
+
+        return filtered_comments
+
+    def _extract_main_sentiment(self, data: dict) -> Optional[str]:
+        """
+        Extract main sentiment from sentiment_classification JSON.
+        Matches POC logic from app_core.py
+
+        Args:
+            data: Sentiment classification data (dict or list)
+
+        Returns:
+            Sentiment string (Positive/Neutral/Negative) or None
+        """
+        if not data:
+            return None
+
+        # Handle array format
+        if isinstance(data, list) and len(data) > 0:
+            data = data[0]
+
+        # Extract main_sentiment from dict
+        if isinstance(data, dict):
+            main_sentiment = data.get('main_sentiment')
+            if isinstance(main_sentiment, str):
+                allowed = ["Positive", "Neutral", "Negative"]
+                if main_sentiment.strip() in allowed:
+                    return main_sentiment.strip()
+
+        return None
+
+    async def generate_sentiment_chart_data(
+        self,
+        comments: List[Comment]
+    ) -> dict:
+        """
+        Generate sentiment distribution chart data.
+        Matches POC generate_sentiment_chart_data logic.
+
+        Args:
+            comments: List of Comment objects to analyze
+
+        Returns:
+            Dictionary with labels, data, colors, and total
+        """
+        if not comments:
+            return {'labels': [], 'data': [], 'colors': [], 'total': 0}
+
+        # Extract sentiments and count them
+        sentiment_counts = {}
+        for comment in comments:
+            if comment.sentiment_classification:
+                sentiment = self._extract_main_sentiment(comment.sentiment_classification)
+                if sentiment:
+                    sentiment_counts[sentiment] = sentiment_counts.get(sentiment, 0) + 1
+
+        if not sentiment_counts:
+            return {'labels': [], 'data': [], 'colors': [], 'total': 0}
+
+        total_sentiments = sum(sentiment_counts.values())
+
+        # Color mapping for sentiments (matching POC)
+        sentiment_color_map = {
+            'Positive': '#28a745',
+            'Negative': '#dc3545',
+            'Neutral': '#ffc107'
+        }
+
+        # Create labels with percentages
+        labels = [f"{label} ({count/total_sentiments:.2%})" for label, count in sentiment_counts.items()]
+        data = list(sentiment_counts.values())
+        colors = [sentiment_color_map.get(label, '#6c757d') for label in sentiment_counts.keys()]
+
+        return {
+            'labels': labels,
+            'data': data,
+            'colors': colors,
+            'total': total_sentiments
+        }
+
+    async def generate_category_chart_data(
+        self,
+        comments: List[Comment],
+        top_n: int = 10
+    ) -> dict:
+        """
+        Generate top categories chart data.
+        Matches POC generate_category_chart_data logic.
+
+        Args:
+            comments: List of Comment objects to analyze
+            top_n: Number of top categories to return
+
+        Returns:
+            Dictionary with labels, data, colors, and total
+        """
+        if not comments:
+            return {'labels': [], 'data': [], 'colors': [], 'total': 0}
+
+        # Extract categories and count them
+        category_counts = {}
+        for comment in comments:
+            if comment.category_classification:
+                category = self._extract_category_name(comment.category_classification)
+                if category:
+                    category_counts[category] = category_counts.get(category, 0) + 1
+
+        if not category_counts:
+            return {'labels': [], 'data': [], 'colors': [], 'total': 0}
+
+        # Get top N categories
+        sorted_categories = sorted(category_counts.items(), key=lambda x: x[1], reverse=True)[:top_n]
+        total_categories = sum(count for _, count in sorted_categories)
+
+        # Color palette for categories (matching POC)
+        color_palette = ['#007bff', '#6610f2', '#6f42c1', '#e83e8c', '#fd7e14',
+                        '#20c997', '#17a2b8', '#ffc107', '#dc3545', '#343a40']
+
+        # Create labels with percentages
+        labels = [f"{category} ({count/total_categories:.2%})" for category, count in sorted_categories]
+        data = [count for _, count in sorted_categories]
+        colors = color_palette[:len(labels)]
+
+        return {
+            'labels': labels,
+            'data': data,
+            'colors': colors,
+            'total': total_categories
+        }
+
+    async def generate_product_chart_data(
+        self,
+        comments: List[Comment],
+        top_n: int = 10
+    ) -> dict:
+        """
+        Generate top products chart data.
+        Matches POC generate_product_chart_data logic.
+
+        Args:
+            comments: List of Comment objects to analyze
+            top_n: Number of top products to return
+
+        Returns:
+            Dictionary with labels, data, colors, and total
+        """
+        if not comments:
+            return {'labels': [], 'data': [], 'colors': [], 'total': 0}
+
+        # Extract products and count them (products can be lists)
+        product_counts = {}
+        for comment in comments:
+            if comment.product_classification:
+                products = self._extract_product_names(comment.product_classification)
+                if products:
+                    for product in products:
+                        product_counts[product] = product_counts.get(product, 0) + 1
+
+        if not product_counts:
+            return {'labels': [], 'data': [], 'colors': [], 'total': 0}
+
+        # Get top N products
+        sorted_products = sorted(product_counts.items(), key=lambda x: x[1], reverse=True)[:top_n]
+        total_products = sum(count for _, count in sorted_products)
+
+        # Color palette for products (matching POC - reversed palette)
+        color_palette = ['#17a2b8', '#20c997', '#fd7e14', '#e83e8c', '#6f42c1',
+                        '#6610f2', '#007bff', '#ffc107', '#dc3545', '#343a40']
+
+        # Create labels with percentages
+        labels = [f"{product} ({count/total_products:.2%})" for product, count in sorted_products]
+        data = [count for _, count in sorted_products]
+        colors = color_palette[:len(labels)]
+
+        return {
+            'labels': labels,
+            'data': data,
+            'colors': colors,
+            'total': total_products
         }

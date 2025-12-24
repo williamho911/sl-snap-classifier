@@ -126,9 +126,186 @@ class AsyncSQLiteHelper:
             print(f"❌ Query execution failed: {e}")
             raise e
 
-async def fetch_comments_from_db(db_path: str, table_name: str = "comments", 
-                                limit: Optional[int] = None, 
+async def fetch_comments_from_db(db_path: str, table_name: str = "comments",
+                                limit: Optional[int] = None,
                                 filters: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     """Quick function to fetch comments from database."""
     async with AsyncSQLiteHelper(db_path) as db:
         return await db.fetch_all_comments(table_name=table_name, limit=limit, filters=filters)
+
+
+async def fetch_comments_from_postgres(
+    filters: Optional[Dict[str, Any]] = None
+) -> List[Dict[str, Any]]:
+    """
+    Fetch comments from PostgreSQL database using existing CommentRepository.
+
+    This replaces the SQLite-based fetch_comments_from_db for production use.
+    Uses the same filter format as the SQLite version for compatibility.
+
+    Designed to work in Celery worker context (outside FastAPI request context).
+
+    Args:
+        filters: Dictionary with optional keys:
+            - datasets: List of dataset names
+            - brands: List of brand names
+            - sentiments: List of sentiment values (Positive, Neutral, Negative)
+            - categories: List of category names
+            - products: List of product names
+            - start_date: Start date for filtering (ISO format string or datetime)
+            - end_date: End date for filtering (ISO format string or datetime)
+
+    Returns:
+        List of comment dictionaries matching the format expected by AI processing
+    """
+    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+    from sqlalchemy.orm import sessionmaker
+    from core.config import config
+    from app.repositories.comment import CommentRepository
+    from app.models.comment import Comment
+
+    print(f"📊 [POSTGRES] Fetching comments with filters: {filters}")
+
+    # Create a standalone async engine and session for Celery context
+    # (not using the scoped session which depends on FastAPI context vars)
+    engine = create_async_engine(config.database_url, pool_recycle=3600)
+    async_session_factory = sessionmaker(
+        engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )
+
+    async with async_session_factory() as db_session:
+        try:
+            # Initialize repository with model and session
+            repo = CommentRepository(Comment, db_session)
+
+            # Extract filter parameters (matching SQLite filter format)
+            sentiments = filters.get('sentiments', []) if filters else []
+            categories = filters.get('categories', []) if filters else []
+            products = filters.get('products', []) if filters else []
+            brands = filters.get('brands', []) if filters else []
+            datasets = filters.get('datasets', []) if filters else []
+            start_date = filters.get('start_date') if filters else None
+            end_date = filters.get('end_date') if filters else None
+
+            # Use existing filter_comments method
+            comments = await repo.filter_comments(
+                sentiments=sentiments if sentiments else None,
+                categories=categories if categories else None,
+                products=products if products else None,
+                brands=brands if brands else None,
+                datasets=datasets if datasets else None,
+                start_date=start_date,
+                end_date=end_date
+            )
+
+            print(f"✅ [POSTGRES] Found {len(comments)} comments after filtering")
+
+            # Convert Comment objects to dicts (matching SQLite format)
+            result = []
+            for comment in comments:
+                # Convert to dict format expected by AI processing
+                comment_dict = {
+                    'uid': comment.uid,
+                    'original_post_title': comment.original_post_title,
+                    'original_sentiment': comment.original_sentiment,
+                    'comment_message': comment.comment_message,
+                    'commenter_name': comment.commenter_name,
+                    'comment_date': comment.comment_date.isoformat() if comment.comment_date else None,
+                    'comment_id': comment.comment_id,
+                    'country': comment.country,
+                    'brand_name': comment.brand_name,  # Already JSON array in PostgreSQL
+                    'category_classification': comment.category_classification,
+                    'chunk': comment.chunk,
+                    'product_classification': comment.product_classification,
+                    'sentiment_classification': comment.sentiment_classification,
+                    'dataset_id': str(comment.dataset_id) if comment.dataset_id else None,
+                }
+                result.append(comment_dict)
+
+            return result
+
+        finally:
+            await db_session.close()
+            await engine.dispose()
+
+
+async def lookup_comments_by_uids(
+    uids: List[str],
+    dataset_name: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    """
+    Lookup comments by their UIDs from PostgreSQL database.
+
+    Designed to work in standalone context (API endpoint or Celery worker).
+
+    Args:
+        uids: List of UID strings to lookup
+        dataset_name: Optional dataset name to filter by (ignored if no match)
+
+    Returns:
+        List of comment dictionaries matching the UIDs
+    """
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+    from sqlalchemy.orm import sessionmaker
+    from core.config import config
+    from app.models.comment import Comment
+    from app.models.dataset import Dataset
+
+    print(f"🔍 [POSTGRES] Looking up UIDs: {uids}, dataset: {dataset_name}")
+
+    # Create a standalone async engine and session
+    engine = create_async_engine(config.database_url, pool_recycle=3600)
+    async_session_factory = sessionmaker(
+        engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )
+
+    async with async_session_factory() as db_session:
+        try:
+            # Build base query - filter by UIDs and valid records only
+            query = select(Comment).filter(
+                Comment.uid.in_(uids),
+                Comment.has_error == False
+            )
+
+            # Try with dataset filter first if provided
+            if dataset_name:
+                dataset_query = query.join(Dataset, Comment.dataset_id == Dataset.id)
+                dataset_query = dataset_query.filter(Dataset.name == dataset_name)
+                result = await db_session.execute(dataset_query)
+                comments = result.scalars().all()
+
+                # If no results with dataset filter, try without it
+                if not comments:
+                    print(f"⚠️ [POSTGRES] No results with dataset '{dataset_name}', trying without filter")
+                    result = await db_session.execute(query)
+                    comments = result.scalars().all()
+            else:
+                result = await db_session.execute(query)
+                comments = result.scalars().all()
+
+            print(f"✅ [POSTGRES] Found {len(comments)} comments for {len(uids)} UIDs")
+
+            # Convert Comment objects to dicts with display columns
+            rows_data = []
+            for comment in comments:
+                row_dict = {
+                    'uid': comment.uid,
+                    'comment_message': comment.comment_message,
+                    'commenter_name': comment.commenter_name,
+                    'comment_date': comment.comment_date.isoformat() if comment.comment_date else None,
+                    'original_post_title': comment.original_post_title,
+                    'brand_name': comment.brand_name,
+                    'country': comment.country,
+                }
+                rows_data.append(row_dict)
+
+            return rows_data
+
+        finally:
+            await db_session.close()
+            await engine.dispose()

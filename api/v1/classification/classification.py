@@ -4,6 +4,7 @@ import time
 import os
 import tempfile
 from typing import List, Dict, Any
+from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi import APIRouter, HTTPException, UploadFile, File, Depends, Form
 from fastapi.responses import StreamingResponse
 import pandas as pd
@@ -15,7 +16,9 @@ from core.fastapi.dependencies.s3_client import get_s3_client
 from core.factory.factory import Factory
 from core.database import get_session
 from app.repositories.comment import CommentRepository
+from app.repositories.dataset import DatasetRepository
 from app.models.comment import Comment
+from app.models.dataset import Dataset
 
 logger = logging.getLogger(__name__)
 
@@ -41,8 +44,8 @@ def standardize_excel_dataframe(df: pd.DataFrame, brand_name: str, country: str)
     if missing_columns:
         # Try alternative column names
         column_alternatives = {
-            'Query Id': ['ID', 'id', 'query_id', 'comment_id'],
-            'Date': ['date', 'timestamp', 'created_date'],
+            'Query Id': ['ID', 'id', 'query_id', 'comment_id', 'uid'],
+            'Date': ['date', 'timestamp', 'created_date', 'comment_date'],
             'Author': ['author', 'username', 'user', 'commenter_name'],
             'Title': ['title', 'post_title', 'original_post_title'],
             'Sentiment': ['sentiment', 'original_sentiment'],
@@ -63,7 +66,8 @@ def standardize_excel_dataframe(df: pd.DataFrame, brand_name: str, country: str)
             if missing_col == 'Query Id':
                 df_filtered['Query Id'] = range(1, len(df_filtered) + 1)
             elif missing_col == 'Date':
-                df_filtered['Date'] = pd.Timestamp.now()
+                # Don't set default date - let validation flag missing dates
+                df_filtered['Date'] = None
             elif missing_col == 'Author':
                 df_filtered['Author'] = 'Unknown'
             elif missing_col == 'Title':
@@ -274,21 +278,21 @@ async def health_check(gemini_client: GeminiClient = Depends(get_gemini_client))
     
     # 3. Database Health Check
     try:
-        from core.database import standalone_session
+        from core.database.session import engines
         from sqlalchemy import text
-        
+
         start_time = time.time()
-        async with standalone_session() as session:
-            result = await session.execute(text("SELECT 1"))
+        async with engines["reader"].connect() as conn:
+            await conn.execute(text("SELECT 1"))
             db_time = round((time.time() - start_time) * 1000, 2)
-            
+
             health_status["checks"]["database"] = {
                 "status": "healthy",
                 "response_time_ms": db_time,
                 "host": config.DB_HOST,
                 "database": config.DB_DATABASE
             }
-            
+
     except Exception as e:
         overall_healthy = False
         health_status["checks"]["database"] = {
@@ -309,20 +313,23 @@ async def health_check(gemini_client: GeminiClient = Depends(get_gemini_client))
 @classification_router.post("/sync-s3-classification")
 async def sync_s3_classification(
     s3_file_key: str = Form(...),
+    dataset_name: str = Form(None),
     sentiment_prompt: str = Form(None),
     batch_size: int = Form(100),
     process_all_batches: bool = Form(True),
     save_to_database: bool = Form(True),
     s3_client: S3Client = Depends(get_s3_client),
     gemini_client: GeminiClient = Depends(get_gemini_client),
-    comment_repository: CommentRepository = Depends(Factory().get_comment_repository)
+    comment_repository: CommentRepository = Depends(Factory().get_comment_repository),
+    dataset_repository: DatasetRepository = Depends(Factory().get_dataset_repository)
 ):
     """
     Process Excel file from S3 in batches for classification.
     Brand name and country are extracted from the S3 file itself.
     
     Args:
-        s3_file_key: S3 object key (file path in S3 bucket)
+        s3_file_key: S3 object key (file path in S3 bucket) - used as dataset identifier
+        dataset_name: Name for the dataset (provided by cmrs-backend)
         sentiment_prompt: Optional custom sentiment prompt
         batch_size: Number of rows to process per batch (default: 100)
         process_all_batches: If False, process only first batch
@@ -330,6 +337,7 @@ async def sync_s3_classification(
         s3_client: S3 client dependency
         gemini_client: Gemini AI client dependency
         comment_repository: Comment repository dependency
+        dataset_repository: Dataset repository dependency
     """
     try:
         # Validate S3 file exists
@@ -345,6 +353,7 @@ async def sync_s3_classification(
         brand_name = None
         country = None
         classifications_to_run = None
+        dataset = None
         
         # Process results storage
         all_batch_results = []
@@ -410,6 +419,24 @@ async def sync_s3_classification(
                 classifications_to_run = gemini_client.get_classification_prompts(brand_name, sentiment_prompt)
                 print(f"🏢 Final Brand: {brand_name}")
                 print(f"🌍 Final Country: {country}")
+                
+                # Create or get dataset using s3_file_key as identifier
+                dataset_identifier = s3_file_key
+                final_dataset_name = dataset_name or f"{brand_name} {country} Classification Data"
+                dataset_description = f"Classification data for {brand_name} in {country} from file {s3_file_key}"
+                
+                try:
+                    dataset = await dataset_repository.create_or_get_dataset(
+                        identifier=dataset_identifier,
+                        name=final_dataset_name,
+                        description=dataset_description
+                    )
+                    print(f"📁 Using dataset: {dataset.identifier} (ID: {dataset.id})")
+                    print(f"🏷️ Dataset name: {dataset.name}")
+                except Exception as dataset_error:
+                    print(f"⚠️ Failed to create/get dataset: {str(dataset_error)}")
+                    logger.warning(f"Dataset creation failed: {str(dataset_error)}, proceeding without dataset association")
+                    dataset = None
             
             # Apply data standardization logic
             standardized_batch = standardize_excel_dataframe(
@@ -447,8 +474,14 @@ async def sync_s3_classification(
                 if save_to_database and len(batch_results) > 0:
                     try:
                         print(f"💾 Saving batch {batch_count} to database...")
-                        saved_comments = await comment_repository.create_from_dataframe_batch(batch_results)
+                        dataset_id = dataset.id if dataset else None
+                        saved_comments = await comment_repository.create_from_dataframe_batch(
+                            batch_results, 
+                            dataset_id=dataset_id
+                        )
                         print(f"✅ Saved {len(saved_comments)} comments to database for batch {batch_count}")
+                        if dataset:
+                            print(f"📁 Comments associated with dataset: {dataset.identifier}")
                         logger.info(f"Saved batch {batch_count} to database: {len(saved_comments)} comments")
                     except Exception as db_error:
                         print(f"❌ Failed to save batch {batch_count} to database: {str(db_error)}")
@@ -553,40 +586,61 @@ async def sync_s3_classification(
 @classification_router.post("/queue-s3-classification")
 async def queue_s3_classification(
     s3_file_key: str = Form(...),
+    dataset_name: str = Form(None),
     sentiment_prompt: str = Form(None),
+    category_prompt: str = Form(None),
+    product_prompt: str = Form(None),
     batch_size: int = Form(100),
     process_all_batches: bool = Form(True),
-    save_to_database: bool = Form(True)
+    save_to_database: bool = Form(True),
+    column_mapping: str = Form(None)
 ):
     """
     Queue S3 file for background classification processing.
     Returns immediately with job ID for tracking.
-    
+
     Args:
-        s3_file_key: S3 object key (file path in S3 bucket)
+        s3_file_key: S3 object key (file path in S3 bucket) - used as dataset identifier
+        dataset_name: Name for the dataset (provided by cmrs-backend)
         sentiment_prompt: Optional custom sentiment prompt
+        category_prompt: Optional custom category classification prompt
+        product_prompt: Optional custom product classification prompt
         batch_size: Number of rows to process per batch (default: 100)
         process_all_batches: If False, process only first batch
         save_to_database: If True, save results to comments table after each batch
-        
+        column_mapping: Optional JSON string of column mapping (e.g., {"uid": "ID", "comment_message": "Text"})
+
     Returns:
         Dict with job_id and initial status
     """
     try:
         from worker.tasks.classification import classify_s3_file_task
-        
+        import json
+
         # Validate S3 file exists before queuing
         s3_client = get_s3_client()
         if not s3_client.file_exists(s3_file_key):
             raise HTTPException(status_code=404, detail=f"File not found in S3: {s3_file_key}")
-        
+
+        # Parse column_mapping JSON string if provided
+        parsed_column_mapping = None
+        if column_mapping:
+            try:
+                parsed_column_mapping = json.loads(column_mapping)
+            except json.JSONDecodeError as e:
+                raise HTTPException(status_code=400, detail=f"Invalid column_mapping JSON: {str(e)}")
+
         # Queue the task
         task = classify_s3_file_task.delay(
             s3_file_key=s3_file_key,
+            dataset_name=dataset_name,
             sentiment_prompt=sentiment_prompt,
+            category_prompt=category_prompt,
+            product_prompt=product_prompt,
             batch_size=batch_size,
             process_all_batches=process_all_batches,
-            save_to_database=save_to_database
+            save_to_database=save_to_database,
+            column_mapping=parsed_column_mapping
         )
         
         logger.info(f"Queued S3 classification task: {task.id} for file: {s3_file_key}")
@@ -638,18 +692,50 @@ async def get_job_status(job_id: str):
                 "progress": 0
             })
         elif task_result.status == 'PROGRESS':
+            info = task_result.info
+            total_rows = info.get('total_rows', 0)
+            processed_rows = info.get('total_processed_rows', 0)
+            remaining_rows = info.get('remaining_rows', 0)
+            progress_percentage = info.get('progress_percentage', 0)
+            
             response.update({
-                "message": task_result.info.get('status', 'Processing...'),
-                "progress": task_result.info,
-                "current_batch": task_result.info.get('current', 0),
-                "total_processed_rows": task_result.info.get('total_processed_rows', 0),
-                "total_saved_comments": task_result.info.get('total_saved_comments', 0)
+                "message": info.get('status', 'Processing...'),
+                "progress_details": {
+                    "total_rows": total_rows,
+                    "processed_rows": processed_rows,
+                    "remaining_rows": remaining_rows,
+                    "progress_percentage": progress_percentage,
+                    "current_batch": info.get('current', 0),
+                    "current_batch_size": info.get('current_batch_size', 0),
+                    "batch_start_row": info.get('batch_start_row', 'N/A'),
+                    "batch_end_row": info.get('batch_end_row', 'N/A')
+                },
+                "statistics": {
+                    "total_saved_comments": info.get('total_saved_comments', 0),
+                    "total_batches_processed": info.get('current', 0)
+                },
+                "progress": progress_percentage  # For backward compatibility
             })
         elif task_result.status == 'SUCCESS':
+            result_data = task_result.result or {}
+            
             response.update({
                 "message": "Job completed successfully",
                 "progress": 100,
-                "result": task_result.result
+                "progress_details": {
+                    "total_rows": result_data.get('total_rows', 0),
+                    "processed_rows": result_data.get('total_processed_rows', 0),
+                    "remaining_rows": 0,
+                    "progress_percentage": 100
+                },
+                "statistics": {
+                    "total_saved_comments": result_data.get('total_saved_comments', 0),
+                    "total_batches_processed": result_data.get('batches_processed', 0),
+                    "processing_time": result_data.get('processing_time', 'N/A'),
+                    "brand_name": result_data.get('brand_name', 'N/A'),
+                    "country": result_data.get('country', 'N/A')
+                },
+                "result": result_data
             })
         elif task_result.status == 'FAILURE':
             response.update({
@@ -823,3 +909,56 @@ async def list_active_jobs():
     except Exception as e:
         logger.error(f"Error listing active jobs: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Failed to list jobs: {str(e)}")
+
+
+@classification_router.get("/invalid-records/{dataset_name}")
+async def get_invalid_records(
+    dataset_name: str,
+    limit: int = 100,
+    offset: int = 0,
+    db: AsyncSession = Depends(get_session)
+):
+    """
+    Get invalid records for a dataset by name.
+
+    Args:
+        dataset_name: Name of the dataset
+        limit: Maximum number of records to return (default: 100)
+        offset: Number of records to skip (default: 0)
+
+    Returns:
+        Dict with invalid records and pagination info
+    """
+    try:
+        from app.repositories.dataset import DatasetRepository
+        from app.models.dataset import Dataset
+        from app.repositories.comment import CommentRepository
+        from app.models.comment import Comment
+
+        # First find the dataset by name
+        dataset_repo = DatasetRepository(Dataset, db)
+        dataset = await dataset_repo.find_by_name(dataset_name)
+
+        if not dataset:
+            raise HTTPException(status_code=404, detail=f"Dataset not found: {dataset_name}")
+
+        # Get invalid records
+        comment_repo = CommentRepository(Comment, db)
+        result = await comment_repo.get_invalid_records(
+            dataset_id=dataset.id,
+            limit=limit,
+            offset=offset
+        )
+
+        return {
+            "success": True,
+            "dataset_name": dataset_name,
+            "dataset_id": str(dataset.id),
+            **result
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error getting invalid records: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Failed to get invalid records: {str(e)}")

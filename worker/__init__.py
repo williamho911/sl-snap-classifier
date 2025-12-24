@@ -1,3 +1,4 @@
+import os
 from celery import Celery
 
 from core.config import config
@@ -8,6 +9,9 @@ celery_app = Celery(
     broker=config.celery_broker_url,
 )
 
+# =============================================================================
+# TASK ROUTING
+# =============================================================================
 celery_app.conf.task_routes = {
     "worker.celery_worker.test_celery": "test-queue",
     "classify_s3_file": "classification-queue",
@@ -16,22 +20,142 @@ celery_app.conf.task_routes = {
     "worker.tasks.ama.process_single_chunk_parallel": "ama-queue",
     "worker.tasks.ama.combine_chunk_results": "ama-queue"
 }
+
+# =============================================================================
+# CORE SETTINGS
+# =============================================================================
 celery_app.conf.update(
+    # Task tracking
     task_track_started=True,
+
+    # Default queue settings
     task_default_queue='classification-queue',
     task_default_exchange='classification-queue',
     task_default_exchange_type='direct',
     task_default_routing_key='classification-queue',
+
+    # Serialization - use JSON for security (avoid pickle)
+    task_serializer='json',
+    result_serializer='json',
+    accept_content=['json'],
+
+    # Timezone
+    timezone='UTC',
+    enable_utc=True,
 )
 
-# Configure Redis TLS settings for production
+# =============================================================================
+# RELIABILITY & FAULT TOLERANCE (Critical for Production)
+# =============================================================================
+celery_app.conf.update(
+    # Acknowledge task AFTER it completes (prevents task loss on worker crash)
+    task_acks_late=True,
+
+    # Reject and requeue task if worker is killed unexpectedly
+    task_reject_on_worker_lost=True,
+
+    # Retry connecting to broker on startup
+    broker_connection_retry_on_startup=True,
+
+    # Broker connection retry settings
+    broker_connection_retry=True,
+    broker_connection_max_retries=10,
+
+    # Visibility timeout: how long a task is invisible after being picked up
+    # Must be longer than your longest task! (3 hours for classification)
+    broker_transport_options={
+        'visibility_timeout': 10800,  # 3 hours in seconds
+    },
+)
+
+# =============================================================================
+# TIME LIMITS (Prevent runaway tasks)
+# =============================================================================
+celery_app.conf.update(
+    # Hard time limit - task is killed after this (2 hours)
+    task_time_limit=7200,
+
+    # Soft time limit - raises SoftTimeLimitExceeded exception (1 hour 50 mins)
+    # Gives task time to cleanup before hard kill
+    task_soft_time_limit=6600,
+)
+
+# =============================================================================
+# RETRY SETTINGS
+# =============================================================================
+celery_app.conf.update(
+    # Default retry delay (60 seconds)
+    task_default_retry_delay=60,
+
+    # Max retries for failed tasks
+    task_max_retries=3,
+
+    # Exponential backoff for retries
+    task_retry_backoff=True,
+    task_retry_backoff_max=600,  # Max 10 minutes between retries
+    task_retry_jitter=True,  # Add randomness to prevent thundering herd
+)
+
+# =============================================================================
+# WORKER SETTINGS
+# =============================================================================
+celery_app.conf.update(
+    # Prefetch multiplier: 1 for long-running tasks (classification)
+    # This means each worker only reserves 1 task at a time
+    worker_prefetch_multiplier=1,
+
+    # Disable task result for tasks that don't need it (saves memory/redis space)
+    # task_ignore_result=False,  # We need results for job status tracking
+
+    # Maximum tasks a worker can execute before being replaced (prevents memory leaks)
+    worker_max_tasks_per_child=100,
+
+    # Maximum memory per child before being replaced (500MB)
+    worker_max_memory_per_child=512000,  # in KB
+
+    # Disable rate limits by default (enable per-task if needed)
+    worker_disable_rate_limits=True,
+
+    # Send task-related events for monitoring (Flower, etc.)
+    worker_send_task_events=True,
+    task_send_sent_event=True,
+)
+
+# =============================================================================
+# RESULT BACKEND SETTINGS
+# =============================================================================
+celery_app.conf.update(
+    # Result expiration (24 hours) - clean up old results
+    result_expires=86400,
+
+    # Store extended task metadata (useful for debugging)
+    result_extended=True,
+
+    # Compression for results (saves Redis memory)
+    result_compression='gzip',
+)
+
+# =============================================================================
+# ERROR HANDLING & MONITORING
+# =============================================================================
+celery_app.conf.update(
+    # Store errors even if task_ignore_result is True
+    task_store_errors_even_if_ignored=True,
+
+    # Include traceback in results
+    task_eager_propagates=True,
+)
+
+# =============================================================================
+# REDIS TLS SETTINGS (for AWS ElastiCache, etc.)
+# =============================================================================
 if config.redis_tls_enabled:
     celery_app.conf.update(
         redis_retry_on_timeout=True,
-        redis_socket_timeout=10,
-        redis_socket_connect_timeout=10,
-        broker_connection_retry_on_startup=True,
+        redis_socket_timeout=30,
+        redis_socket_connect_timeout=30,
         broker_transport_options={
+            'visibility_timeout': 10800,
             'ssl_cert_reqs': None,
             'ssl_check_hostname': False,
             'ssl_ca_certs': None,
@@ -41,6 +165,19 @@ if config.redis_tls_enabled:
             'ssl_check_hostname': False,
             'ssl_ca_certs': None,
         }
+    )
+
+# =============================================================================
+# ENVIRONMENT-SPECIFIC OVERRIDES
+# =============================================================================
+if os.getenv('ENV', 'development') == 'production':
+    celery_app.conf.update(
+        # In production, be more aggressive with retries
+        broker_connection_max_retries=None,  # Retry forever
+
+        # Longer timeouts for production Redis (ElastiCache)
+        redis_socket_timeout=60,
+        redis_socket_connect_timeout=60,
     )
 
 # Import tasks to register them

@@ -2,9 +2,12 @@ import asyncio
 import json
 import logging
 import time
+import traceback
 import uuid
+from typing import List
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
 
 from app.schemas.requests.ama import AmaRequest
 from app.schemas.responses.ama import AmaResponse
@@ -112,7 +115,7 @@ async def stream_celery_results(query_id: str):
             _lazy_load_redis_components()
             
             # Send immediate connection confirmation
-            yield f"data: {json.dumps({'type': 'status', 'content': f'Connected to query {query_id}', 'timestamp': time.time()})}\n\n"
+            yield f"data: {json.dumps({'type': 'status', 'content': 'Starting analysis...', 'timestamp': time.time()})}\n\n"
             
             # Simple streaming loop with minimal Redis operations
             last_id = "0"
@@ -171,7 +174,98 @@ async def stream_celery_results(query_id: str):
         media_type="text/plain",
         headers={
             "Cache-Control": "no-cache",
-            "Connection": "keep-alive", 
+            "Connection": "keep-alive",
             "Content-Type": "text/event-stream"
         }
     )
+
+
+@ama_router.post("/cancel/{query_id}")
+async def cancel_query(query_id: str):
+    """
+    Cancel an ongoing query processing.
+
+    This immediately:
+    1. Sets a cancellation flag in Redis
+    2. Publishes a 'cancelled' event to the stream (for instant frontend response)
+
+    Background tasks will check the flag and exit early, saving Gemini API calls.
+    """
+    try:
+        print(f"🛑 Cancel request received for query {query_id}")
+
+        # Load Redis components
+        _lazy_load_redis_components()
+
+        if not REDIS_AVAILABLE or not stream_manager:
+            raise HTTPException(status_code=503, detail="Redis not available")
+
+        # Set cancellation flag and publish event
+        success = stream_manager.set_cancelled(query_id)
+
+        if success:
+            return {
+                "success": True,
+                "query_id": query_id,
+                "message": "Query cancelled successfully",
+                "status": "cancelled"
+            }
+        else:
+            raise HTTPException(status_code=500, detail="Failed to set cancellation flag")
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"❌ Error cancelling query {query_id}: {e}")
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"Failed to cancel query: {str(e)}")
+
+
+# Request model for UID lookup
+class UIDLookupRequest(BaseModel):
+    uids: List[str]
+    dataset: str
+
+
+@ama_router.post("/lookup-uids")
+async def lookup_uids(request: UIDLookupRequest):
+    """
+    Lookup actual row data for given UIDs from PostgreSQL database.
+    This replaces the SQLite-based implementation from cmrs-poc.
+    """
+    try:
+        print(f"🔍 Looking up UIDs: {request.uids} in dataset: {request.dataset}")
+
+        from core.services.database_service import lookup_comments_by_uids
+
+        # Lookup UIDs from PostgreSQL
+        rows_data = await lookup_comments_by_uids(
+            uids=request.uids,
+            dataset_name=request.dataset
+        )
+
+        if not rows_data:
+            print(f"⚠️ No rows found for UIDs: {request.uids}")
+            return {
+                "success": True,
+                "data": [],
+                "message": "No data found for provided UIDs"
+            }
+
+        print(f"✅ Found {len(rows_data)} rows for UIDs")
+
+        return {
+            "success": True,
+            "data": rows_data,
+            "total_found": len(rows_data),
+            "requested_uids": len(request.uids)
+        }
+
+    except Exception as e:
+        print(f"❌ Error looking up UIDs: {e}")
+        traceback.print_exc()
+        return {
+            "success": False,
+            "error": str(e),
+            "data": []
+        }

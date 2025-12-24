@@ -244,22 +244,86 @@ class RedisStreamManager:
         """
         if not self.sync_redis_client:
             return
-            
+
         try:
             # Clean up all query-related keys
             keys_to_delete = [
                 f"query_stream:{query_id}",
                 f"query_status:{query_id}",
-                f"completed_chunks:{query_id}"
+                f"completed_chunks:{query_id}",
+                f"cancelled:{query_id}"
             ]
-            
+
             for key in keys_to_delete:
                 self.sync_redis_client.delete(key)
-                
+
             print(f"🧹 Cleaned up query data for {query_id}")
-            
+
         except Exception as e:
             print(f"❌ Error cleaning up query {query_id}: {e}")
+
+    def set_cancelled(self, query_id: str) -> bool:
+        """
+        Set cancellation flag for a query.
+        Also publishes a 'cancelled' event to the stream for immediate frontend response.
+
+        Args:
+            query_id: The query ID to cancel
+
+        Returns:
+            True if successfully set, False otherwise
+        """
+        if not self.sync_redis_client:
+            print("⚠️ Redis not available for cancellation")
+            return False
+
+        try:
+            # Set cancellation flag with expiration
+            cancel_key = f"cancelled:{query_id}"
+            self.sync_redis_client.set(cancel_key, "true", ex=1200)  # 20 minutes expiration
+
+            # Publish cancellation event to stream for immediate frontend response
+            self.publish_message(
+                query_id,
+                'cancelled',
+                'Query cancelled by user'
+            )
+
+            print(f"🛑 [CANCEL] Set cancellation flag for query {query_id}")
+            return True
+
+        except Exception as e:
+            print(f"❌ Failed to set cancellation for {query_id}: {e}")
+            return False
+
+    def is_cancelled(self, query_id: str) -> bool:
+        """
+        Check if a query has been cancelled.
+
+        Args:
+            query_id: The query ID to check
+
+        Returns:
+            True if cancelled, False otherwise
+        """
+        if not self.sync_redis_client:
+            return False
+
+        try:
+            cancel_key = f"cancelled:{query_id}"
+            result = self.sync_redis_client.get(cancel_key)
+            is_cancelled = result is not None and (
+                result == b"true" or result == "true"
+            )
+
+            if is_cancelled:
+                print(f"🛑 [CANCEL] Query {query_id} is cancelled")
+
+            return is_cancelled
+
+        except Exception as e:
+            print(f"❌ Failed to check cancellation for {query_id}: {e}")
+            return False
     
     def _get_redis_client(self):
         """
