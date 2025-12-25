@@ -174,8 +174,8 @@ jobs:
 
       - name: Update command in task definition
         run: |
-          # Update the command to run both API and Celery worker
-          jq '.containerDefinitions[0].command = ["/app/entrypoint-combined.sh"]' task-definition.json > task-definition-updated.json
+          # Update the command to run both API and Celery worker (use bash to bypass permission issues)
+          jq '.containerDefinitions[0].command = ["/bin/bash", "/app/entrypoint-combined.sh"]' task-definition.json > task-definition-updated.json
           mv task-definition-updated.json task-definition.json
 
       - name: Fill in the new image ID in the Amazon ECS task definition
