@@ -3,7 +3,7 @@
 # Exit on any error
 set -e
 
-echo "🚀 Starting CMRS Classifier (API + Celery Worker)..."
+echo "🚀 Starting CMRS Classifier (API + Celery Worker)...."
 echo "📍 Current working directory: $(pwd)"
 
 # Explicitly activate virtual environment

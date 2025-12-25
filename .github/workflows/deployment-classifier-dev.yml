@@ -121,9 +121,8 @@ jobs:
           context: .
           file: ./Dockerfile
           push: true
+          no-cache: true
           tags: ${{env.ECR_REGISTRY}}/${{env.ECR_REPOSITORY}}:${{env.IMAGE_TAG}},${{env.ECR_REGISTRY}}/${{env.ECR_REPOSITORY}}:latest
-          cache-from: type=registry,ref=${{env.ECR_REGISTRY}}/${{env.ECR_REPOSITORY}}:latest
-          cache-to: type=inline
 
   deploy_classifier_dev:
     runs-on: ubuntu-latest
