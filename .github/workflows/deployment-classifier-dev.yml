@@ -173,6 +173,12 @@ jobs:
         run: |
           aws ecs describe-task-definition --region ${{ inputs.REGION }} --task-definition ${{ env.FULL_SERVICE_NAME }} --query taskDefinition > task-definition.json
 
+      - name: Update command in task definition
+        run: |
+          # Update the command to run both API and Celery worker
+          jq '.containerDefinitions[0].command = ["/app/entrypoint-combined.sh"]' task-definition.json > task-definition-updated.json
+          mv task-definition-updated.json task-definition.json
+
       - name: Fill in the new image ID in the Amazon ECS task definition
         id: task-def
         uses: aws-actions/amazon-ecs-render-task-definition@v1
