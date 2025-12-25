@@ -61,7 +61,7 @@ class Config(BaseConfig):
         """Construct Redis URL from individual components."""
         password_part = f":{self.REDIS_PASSWORD}@" if self.REDIS_PASSWORD else ""
         protocol = "rediss" if self.redis_tls_enabled else "redis"
-        ssl_params = "?ssl_cert_reqs=CERT_NONE" if self.redis_tls_enabled else ""
+        ssl_params = "?ssl_cert_reqs=none" if self.redis_tls_enabled else ""
         return f"{protocol}://{password_part}{self.REDIS_HOST}:{self.REDIS_PORT}/{self.REDIS_DB}{ssl_params}"
 
     # Celery Configuration (Using Redis components)
@@ -74,7 +74,7 @@ class Config(BaseConfig):
         """Construct Celery broker URL from Redis components."""
         password_part = f":{self.REDIS_PASSWORD}@" if self.REDIS_PASSWORD else ""
         protocol = "rediss" if self.redis_tls_enabled else "redis"
-        ssl_params = "?ssl_cert_reqs=CERT_NONE" if self.redis_tls_enabled else ""
+        ssl_params = "?ssl_cert_reqs=none" if self.redis_tls_enabled else ""
         return f"{protocol}://{password_part}{self.REDIS_HOST}:{self.REDIS_PORT}/{self.CELERY_BROKER_DB}{ssl_params}"
 
     @computed_field
@@ -83,7 +83,7 @@ class Config(BaseConfig):
         """Construct Celery backend URL from Redis components."""
         password_part = f":{self.REDIS_PASSWORD}@" if self.REDIS_PASSWORD else ""
         protocol = "rediss" if self.redis_tls_enabled else "redis"
-        ssl_params = "?ssl_cert_reqs=CERT_NONE" if self.redis_tls_enabled else ""
+        ssl_params = "?ssl_cert_reqs=none" if self.redis_tls_enabled else ""
         return f"{protocol}://{password_part}{self.REDIS_HOST}:{self.REDIS_PORT}/{self.CELERY_BACKEND_DB}{ssl_params}"
     
     # Legacy support - computed properties will be used instead
