@@ -41,11 +41,12 @@ RUN python -m venv /app/.venv && \
 # Stage 2: Production image
 FROM python:3.11-slim as production
 
-# Install system runtime dependencies
+# Install system runtime dependencies + supervisor
 RUN apt-get update && apt-get install -y \
     libpq-dev \
     curl \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install supervisor
 
 # Create app user
 RUN groupadd -r appuser && useradd -r -g appuser appuser
@@ -64,6 +65,7 @@ COPY . .
 
 # Make scripts executable
 RUN chmod +x /app/entrypoint.sh && \
+    chmod +x /app/entrypoint-combined.sh && \
     chmod +x /app/start_api.py
 
 # Create necessary directories
@@ -78,10 +80,9 @@ USER appuser
 HEALTHCHECK --interval=30s --timeout=30s --start-period=5s --retries=3 \
     CMD curl -f http://localhost:8000/classifier/health || exit 1
 
-# Default command (can be overridden)
-# Use bash entrypoint for better debugging, fallback to Python starter
-CMD ["/app/entrypoint.sh"]
-# Alternative for environments without bash: CMD ["/app/.venv/bin/python", "/app/start_api.py"]
+# Default command - runs both API and Celery worker via supervisord
+# Use /app/entrypoint.sh for API-only mode
+CMD ["/app/entrypoint-combined.sh"]
 
 # Stage 3: Development image
 FROM base as development

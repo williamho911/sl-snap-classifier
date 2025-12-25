@@ -87,6 +87,18 @@ worker: ## Start celery worker for classification tasks
 .PHONY: celery-worker
 celery-worker: worker ## Alias for worker command
 
+.PHONY: start-all
+start-all: ## Start both API and Celery worker (using supervisord)
+	$(eval include .env)
+	$(eval export $(sh sed 's/=.*//' .env))
+
+	mkdir -p logs
+	poetry run supervisord -c supervisord.conf
+
+.PHONY: stop-all
+stop-all: ## Stop supervisord and all managed processes
+	poetry run supervisorctl -c supervisord.conf shutdown || true
+
 # Check, lint and format targets
 # ------------------------------
 
