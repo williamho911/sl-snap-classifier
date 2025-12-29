@@ -675,7 +675,6 @@ class CommentRepository(BaseRepository[Comment]):
                         brand_match = any(brand in brands for brand in comment_brands)
                 if not brand_match:
                     excluded_by['brand'] += 1
-                    print(f"❌ Excluded by BRAND: uid={comment.uid}, brand_name={comment.brand_name}")
                     continue
 
             # Sentiment filter
@@ -688,7 +687,6 @@ class CommentRepository(BaseRepository[Comment]):
                         sentiment_match = extracted_sentiment.lower() in [s.lower() for s in sentiments]
                 if not sentiment_match:
                     excluded_by['sentiment'] += 1
-                    print(f"❌ Excluded by SENTIMENT: uid={comment.uid}, sentiment={comment.sentiment_classification}")
                     continue
 
             # Category filter
@@ -700,7 +698,6 @@ class CommentRepository(BaseRepository[Comment]):
                         category_match = True
                 if not category_match:
                     excluded_by['category'] += 1
-                    print(f"❌ Excluded by CATEGORY: uid={comment.uid}, category={comment.category_classification}")
                     continue
 
             # Product filter
@@ -713,7 +710,6 @@ class CommentRepository(BaseRepository[Comment]):
                         product_match = any(p in products for p in extracted_products)
                 if not product_match:
                     excluded_by['product'] += 1
-                    print(f"❌ Excluded by PRODUCT: uid={comment.uid}, products={comment.product_classification}")
                     continue
 
             filtered_comments.append(comment)

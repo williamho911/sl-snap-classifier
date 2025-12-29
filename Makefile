@@ -82,7 +82,7 @@ worker: ## Start celery worker for classification tasks
 	$(eval include .env)
 	$(eval export $(sh sed 's/=.*//' .env))
 
-	poetry run celery -A worker worker -l info --concurrency=2 --queues=classification-queue,test-queue,ama-queue
+	poetry run celery -A worker worker -l info --concurrency=5 --queues=classification-queue,test-queue,ama-queue
 
 .PHONY: celery-worker
 celery-worker: worker ## Alias for worker command
@@ -129,3 +129,20 @@ test: ## Run the test suite
 	$(eval export $(sh sed 's/=.*//' .env))
 
 	poetry run pytest -vv -s --cache-clear ./
+
+# Migration targets
+# -----------------
+
+.PHONY: migrate-sqlite
+migrate-sqlite: ## Migrate data from SQLite to PostgreSQL
+	$(eval include .env)
+	$(eval export $(sh sed 's/=.*//' .env))
+
+	poetry run python scripts/migrate_sqlite_to_postgres.py
+
+.PHONY: migrate-sqlite-dry
+migrate-sqlite-dry: ## Dry run migration (no data inserted)
+	$(eval include .env)
+	$(eval export $(sh sed 's/=.*//' .env))
+
+	DRY_RUN=true poetry run python scripts/migrate_sqlite_to_postgres.py

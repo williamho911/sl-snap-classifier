@@ -48,6 +48,7 @@ python-dotenv = "^1.0.0"
 google-generativeai = "^0.8.0"
 rapidfuzz = "^3.0.0"
 supervisor = "^4.3.0"
+psycopg2-binary = "^2.9.11"
 
 [tool.poetry.group.dev.dependencies]
 black = {version = "^23.1.0", allow-prereleases = true}

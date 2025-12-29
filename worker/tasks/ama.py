@@ -347,7 +347,24 @@ def process_single_chunk_parallel(self, chunk_data: List[Dict[str, Any]], chunk_
         
         processing_time = time.time() - start_time
         print(f"✅ [CHUNK-{task_id}] Completed chunk {chunk_idx} in {processing_time:.2f}s on worker {worker_id}")
-        
+
+        # Publish real-time progress immediately when chunk completes
+        if query_id and total_chunks > 0:
+            try:
+                from core.services.redis_stream_manager import RedisStreamManager
+                stream_manager = RedisStreamManager()
+                stream_manager.publish_message(
+                    query_id,
+                    'segment_progress',
+                    f'Processed segment {chunk_idx + 1}/{total_chunks}',
+                    progress=chunk_idx + 1,
+                    total=total_chunks,
+                    chunk_index=chunk_idx
+                )
+                print(f"📊 [CHUNK-{task_id}] Published progress: {chunk_idx + 1}/{total_chunks}")
+            except Exception as e:
+                print(f"⚠️ [CHUNK-{task_id}] Failed to publish progress: {e}")
+
         # Return structured result with metadata for parallel processing (exact format from cmrs-poc)
         return {
             "chunk_index": chunk_idx,
@@ -445,35 +462,19 @@ def combine_chunk_results(self, chunk_results: List[Dict[str, Any]], query_id: s
                 print(f"📊 [CHORD-{request_id}] Chunk {chunk_index}: {len(chunk_uids)} total UIDs → {len(mentioned_uids)} mentioned UIDs")
                 
                 print(f"✅ [CHORD-{request_id}] Processing chunk {chunk_index} from {worker_id} ({processing_time:.2f}s) [Sequential: {sequential_index}/{total_chunks}]")
-                
+
                 # Send raw data chunk to frontend in Streamlit-compatible format
                 import json
                 stream_manager.publish_message(
-                    query_id, 
-                    'raw_data_chunk', 
+                    query_id,
+                    'raw_data_chunk',
                     json.dumps(raw_data_item)
                 )
-                
-                # Send SEQUENTIAL progress update (not completion order)
-                stream_manager.publish_message(
-                    query_id,
-                    'segment_progress',
-                    f'Processing data: ({sequential_index}/{total_chunks} data segments processed)',
-                    progress=sequential_index,
-                    total=total_chunks
-                )
+
+                # Note: segment_progress is now published in real-time by each chunk task
             else:
-                # Handle error case but still increment sequential counter
+                # Handle error case
                 print(f"❌ [CHORD-{request_id}] Error in chunk {sequential_index}: {result_data.get('result', 'Unknown error') if result_data else 'No result'}")
-                
-                # Still send progress to maintain sequence
-                stream_manager.publish_message(
-                    query_id,
-                    'segment_progress',
-                    f'Processing data: ({sequential_index}/{total_chunks} data segments processed)',
-                    progress=sequential_index,
-                    total=total_chunks
-                )
         
         print(f"🎯 [CHORD-{request_id}] Successfully combined {len(successful_results)} chunk results")
         
