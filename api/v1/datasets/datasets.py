@@ -74,65 +74,42 @@ async def get_dataset_charts(
         500: If database error occurs
     """
     try:
-        filters = request.filters if request.filters else None
+        # Build filters dict for optimized query
+        filters_dict = None
+        if request.filters:
+            filters_dict = {
+                'sentiments': request.filters.sentiments,
+                'categories': request.filters.categories,
+                'products': request.filters.products,
+                'brands': request.filters.brands,
+                'datasets': request.filters.datasets,
+                'start_date': request.filters.startDate,
+                'end_date': request.filters.endDate
+            }
 
-        # Apply filtering if filters are provided
-        if filters:
-            comments = await comment_repository.filter_comments(
-                sentiments=filters.sentiments,
-                categories=filters.categories,
-                products=filters.products,
-                brands=filters.brands,
-                datasets=filters.datasets,
-                start_date=filters.startDate,
-                end_date=filters.endDate
-            )
-        else:
-            # Get all comments if no filters
-            from sqlalchemy import select
-            from app.models.comment import Comment
-            query = select(Comment)
-            result = await comment_repository.session.execute(query)
-            comments = result.scalars().all()
+        # Use optimized SQL-based chart generation (no memory loading)
+        chart_data = await comment_repository.generate_charts_optimized(filters_dict)
 
-        total_rows = len(comments)
-
-        if not comments:
-            # Return empty chart data if no comments found
-            empty_chart = ChartData(labels=[], data=[], colors=[], total=0)
-            return DatasetChartsResponse(
-                success=True,
-                sentiment_distribution=empty_chart,
-                top_categories=empty_chart,
-                top_products=empty_chart,
-                total_rows=0
-            )
-
-        # Generate chart data
-        sentiment_data = await comment_repository.generate_sentiment_chart_data(comments)
-        category_data = await comment_repository.generate_category_chart_data(comments, top_n=10)
-        product_data = await comment_repository.generate_product_chart_data(comments, top_n=10)
-
-        # Convert dict to ChartData objects
+        # Convert to response format
         sentiment_chart = ChartData(
-            labels=sentiment_data['labels'],
-            data=sentiment_data['data'],
-            colors=sentiment_data['colors'],
-            total=sentiment_data['total']
+            labels=chart_data['sentiment_data']['labels'],
+            data=chart_data['sentiment_data']['data'],
+            colors=chart_data['sentiment_data']['colors'],
+            total=chart_data['sentiment_data']['total']
         )
 
         category_chart = ChartData(
-            labels=category_data['labels'],
-            data=category_data['data'],
-            colors=category_data['colors'],
-            total=category_data['total']
+            labels=chart_data['category_data']['labels'],
+            data=chart_data['category_data']['data'],
+            colors=chart_data['category_data']['colors'],
+            total=chart_data['category_data']['total']
         )
 
         product_chart = ChartData(
-            labels=product_data['labels'],
-            data=product_data['data'],
-            colors=product_data['colors'],
-            total=product_data['total']
+            labels=chart_data['product_data']['labels'],
+            data=chart_data['product_data']['data'],
+            colors=chart_data['product_data']['colors'],
+            total=chart_data['product_data']['total']
         )
 
         return DatasetChartsResponse(
@@ -140,7 +117,7 @@ async def get_dataset_charts(
             sentiment_distribution=sentiment_chart,
             top_categories=category_chart,
             top_products=product_chart,
-            total_rows=total_rows
+            total_rows=chart_data['total_rows']
         )
 
     except Exception as e:

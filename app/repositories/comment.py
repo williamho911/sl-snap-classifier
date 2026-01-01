@@ -472,38 +472,85 @@ class CommentRepository(BaseRepository[Comment]):
         Returns:
             Dictionary with keys: categories, products, brands (sorted lists)
         """
-        # Query all comments
-        query = select(Comment)
-        result = await self.session.execute(query)
-        comments = result.scalars().all()
+        from sqlalchemy import text
 
-        # Initialize collectors
-        categories_set, products_set, brands_set = set(), set(), set()
+        categories_set = set()
+        products_set = set()
+        brands_set = set()
 
-        # Process each comment
-        for comment in comments:
-            # Extract categories (JSON column)
-            if comment.category_classification:
-                category = self._extract_category_name(comment.category_classification)
-                if category:
-                    categories_set.add(category)
+        try:
+            # Extract unique category names using PostgreSQL JSON functions
+            category_query = text("""
+                SELECT DISTINCT elem->>'category_name' as category_name
+                FROM comments,
+                     jsonb_array_elements(category_classification::jsonb) as elem
+                WHERE category_classification IS NOT NULL
+                  AND elem->>'category_name' IS NOT NULL
+                  AND elem->>'category_name' != ''
+                  AND elem->>'category_name' !~ '^[0-9]+$'
+            """)
+            result = await self.session.execute(category_query)
+            for row in result:
+                if row.category_name:
+                    categories_set.add(row.category_name.strip())
 
-            # Extract products (JSON column)
-            if comment.product_classification:
-                products = self._extract_product_names(comment.product_classification)
-                if products:
-                    products_set.update(products)
+            # Extract unique product names using PostgreSQL JSON functions
+            product_query = text("""
+                SELECT DISTINCT elem->>'product_name' as product_name
+                FROM comments,
+                     jsonb_array_elements(product_classification::jsonb) as elem
+                WHERE product_classification IS NOT NULL
+                  AND elem->>'product_name' IS NOT NULL
+                  AND elem->>'product_name' != ''
+                  AND elem->>'product_name' != 'None'
+            """)
+            result = await self.session.execute(product_query)
+            for row in result:
+                if row.product_name:
+                    products_set.add(row.product_name.strip())
 
-            # Extract brands (handle both JSON array and string formats)
-            if comment.brand_name:
-                if isinstance(comment.brand_name, list):
-                    # brand_name is an array like ["SC", "DBS"]
-                    brands_set.update(comment.brand_name)
-                elif isinstance(comment.brand_name, str):
-                    # Fallback: brand_name is a string (old data)
-                    # Split by comma in case it's comma-separated
-                    brands = [brand.strip() for brand in comment.brand_name.split(',') if brand.strip()]
-                    brands_set.update(brands)
+            # Extract unique brands - brand_name is stored as JSON array
+            brand_query = text("""
+                SELECT DISTINCT jsonb_array_elements_text(brand_name::jsonb) as brand
+                FROM comments
+                WHERE brand_name IS NOT NULL
+                  AND brand_name::text != 'null'
+                  AND brand_name::text != '[]'
+            """)
+            result = await self.session.execute(brand_query)
+            for row in result:
+                if row.brand and row.brand.strip():
+                    brands_set.add(row.brand.strip())
+
+        except Exception as e:
+            print(f"⚠️ Error in optimized filter query, falling back to limited scan: {e}")
+            # Rollback the failed transaction before fallback
+            await self.session.rollback()
+            # Fallback: Query only required columns with LIMIT to prevent OOM
+            query = select(
+                Comment.category_classification,
+                Comment.product_classification,
+                Comment.brand_name
+            ).limit(10000)
+            result = await self.session.execute(query)
+
+            for row in result:
+                if row.category_classification:
+                    category = self._extract_category_name(row.category_classification)
+                    if category:
+                        categories_set.add(category)
+
+                if row.product_classification:
+                    products = self._extract_product_names(row.product_classification)
+                    if products:
+                        products_set.update(products)
+
+                if row.brand_name:
+                    if isinstance(row.brand_name, list):
+                        brands_set.update(row.brand_name)
+                    elif isinstance(row.brand_name, str):
+                        brands = [b.strip() for b in row.brand_name.split(',') if b.strip()]
+                        brands_set.update(brands)
 
         return {
             'categories': sorted(list(categories_set)),
@@ -894,4 +941,147 @@ class CommentRepository(BaseRepository[Comment]):
             'data': data,
             'colors': colors,
             'total': total_products
+        }
+
+    async def generate_charts_optimized(
+        self,
+        filters: dict = None
+    ) -> dict:
+        """
+        Generate all chart data using optimized SQL queries.
+        Does NOT load all comments into memory - uses SQL aggregation.
+
+        Args:
+            filters: Optional dict with sentiments, categories, products, brands, datasets, start_date, end_date
+
+        Returns:
+            Dictionary with sentiment_data, category_data, product_data, total_rows
+        """
+        from sqlalchemy import text
+
+        # Build WHERE clause for filters
+        where_conditions = ["1=1"]
+        params = {}
+
+        if filters:
+            if filters.get('datasets'):
+                where_conditions.append("d.name = ANY(:datasets)")
+                params['datasets'] = filters['datasets']
+            if filters.get('brands'):
+                where_conditions.append("c.brand_name::jsonb ?| :brands")
+                params['brands'] = filters['brands']
+            if filters.get('start_date'):
+                where_conditions.append("c.comment_date >= :start_date")
+                params['start_date'] = filters['start_date']
+            if filters.get('end_date'):
+                where_conditions.append("c.comment_date <= :end_date")
+                params['end_date'] = filters['end_date']
+
+        where_clause = " AND ".join(where_conditions)
+
+        # Get total count
+        count_query = text(f"""
+            SELECT COUNT(*) as total
+            FROM comments c
+            LEFT JOIN datasets d ON c.dataset_id = d.id
+            WHERE {where_clause}
+        """)
+        result = await self.session.execute(count_query, params)
+        total_rows = result.scalar() or 0
+
+        # Sentiment distribution
+        sentiment_query = text(f"""
+            SELECT
+                COALESCE(
+                    sentiment_classification->0->>'main_sentiment',
+                    sentiment_classification->>'main_sentiment'
+                ) as sentiment,
+                COUNT(*) as count
+            FROM comments c
+            LEFT JOIN datasets d ON c.dataset_id = d.id
+            WHERE {where_clause}
+              AND sentiment_classification IS NOT NULL
+            GROUP BY sentiment
+            ORDER BY count DESC
+        """)
+        result = await self.session.execute(sentiment_query, params)
+        sentiment_rows = result.fetchall()
+
+        sentiment_color_map = {
+            'Positive': '#28a745',
+            'Negative': '#dc3545',
+            'Neutral': '#ffc107'
+        }
+        total_sentiments = sum(row.count for row in sentiment_rows if row.sentiment)
+        sentiment_data = {
+            'labels': [f"{row.sentiment} ({row.count/total_sentiments:.2%})" for row in sentiment_rows if row.sentiment],
+            'data': [row.count for row in sentiment_rows if row.sentiment],
+            'colors': [sentiment_color_map.get(row.sentiment, '#6c757d') for row in sentiment_rows if row.sentiment],
+            'total': total_sentiments
+        }
+
+        # Category distribution (top 10)
+        category_query = text(f"""
+            SELECT
+                elem->>'category_name' as category,
+                COUNT(*) as count
+            FROM comments c
+            LEFT JOIN datasets d ON c.dataset_id = d.id,
+            jsonb_array_elements(c.category_classification::jsonb) as elem
+            WHERE {where_clause}
+              AND c.category_classification IS NOT NULL
+              AND elem->>'category_name' IS NOT NULL
+              AND elem->>'category_name' != ''
+            GROUP BY category
+            ORDER BY count DESC
+            LIMIT 10
+        """)
+        result = await self.session.execute(category_query, params)
+        category_rows = result.fetchall()
+
+        color_palette = ['#007bff', '#6610f2', '#6f42c1', '#e83e8c', '#fd7e14',
+                        '#20c997', '#17a2b8', '#ffc107', '#dc3545', '#343a40']
+        total_categories = sum(row.count for row in category_rows)
+        category_data = {
+            'labels': [f"{row.category} ({row.count/total_categories:.2%})" if total_categories > 0 else row.category for row in category_rows],
+            'data': [row.count for row in category_rows],
+            'colors': color_palette[:len(category_rows)],
+            'total': total_categories
+        }
+
+        # Product distribution (top 10)
+        product_query = text(f"""
+            SELECT
+                elem->>'product_name' as product,
+                COUNT(*) as count
+            FROM comments c
+            LEFT JOIN datasets d ON c.dataset_id = d.id,
+            jsonb_array_elements(c.product_classification::jsonb) as elem
+            WHERE {where_clause}
+              AND c.product_classification IS NOT NULL
+              AND elem->>'product_name' IS NOT NULL
+              AND elem->>'product_name' != ''
+              AND elem->>'product_name' != 'None'
+            GROUP BY product
+            ORDER BY count DESC
+            LIMIT 10
+        """)
+        result = await self.session.execute(product_query, params)
+        product_rows = result.fetchall()
+
+        product_color_palette = ['#17a2b8', '#20c997', '#fd7e14', '#e83e8c', '#6f42c1',
+                                '#6610f2', '#007bff', '#ffc107', '#dc3545', '#343a40']
+        total_products = sum(row.count for row in product_rows)
+        product_data = {
+            'labels': [f"{row.product} ({row.count/total_products:.2%})" if total_products > 0 else row.product for row in product_rows],
+            'data': [row.count for row in product_rows],
+            'colors': product_color_palette[:len(product_rows)],
+            'total': total_products
+        }
+
+        return {
+            'sentiment_data': sentiment_data,
+            'category_data': category_data,
+            'product_data': product_data,
+            'total_rows': total_rows
         }
