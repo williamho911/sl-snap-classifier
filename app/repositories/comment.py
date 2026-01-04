@@ -672,98 +672,123 @@ class CommentRepository(BaseRepository[Comment]):
         Returns:
             List of filtered Comment objects
         """
+        from sqlalchemy import text
+
         # Parse dates
         parsed_start_date = self._parse_date(start_date)
         parsed_end_date = self._parse_date(end_date)
 
         # Adjust end_date to end of day (23:59:59) for inclusive filtering
         if parsed_end_date:
-            # If time is midnight (00:00:00), set to end of day
             if parsed_end_date.hour == 0 and parsed_end_date.minute == 0 and parsed_end_date.second == 0:
                 parsed_end_date = parsed_end_date.replace(hour=23, minute=59, second=59)
 
         print(f"📅 Date filter: start_date={parsed_start_date}, end_date={parsed_end_date}")
         print(f"📊 Other filters: datasets={datasets}, brands={brands}, sentiments={sentiments}")
+        print(f"📊 Category/Product filters: categories={categories}, products={products}")
 
-        # Start with base query - only include valid records (no errors)
-        query = select(Comment).filter(Comment.has_error == False)
+        # Build SQL query with ALL filters applied in database (no Python filtering)
+        where_conditions = ["c.has_error = false"]
+        params = {}
 
-        # Apply dataset filter (join with datasets table)
+        # Dataset filter (join with datasets table)
         if datasets:
-            from app.models.dataset import Dataset
-            query = query.join(Dataset, Comment.dataset_id == Dataset.id)
-            query = query.filter(Dataset.name.in_(datasets))
+            where_conditions.append("d.name = ANY(:datasets)")
+            params['datasets'] = datasets
 
-        # Apply date range filter on comment_date
+        # Date range filters
         if parsed_start_date:
-            query = query.filter(Comment.comment_date >= parsed_start_date)
+            where_conditions.append("c.comment_date >= :start_date")
+            params['start_date'] = parsed_start_date
         if parsed_end_date:
-            query = query.filter(Comment.comment_date <= parsed_end_date)
+            where_conditions.append("c.comment_date <= :end_date")
+            params['end_date'] = parsed_end_date
 
-        # Execute query to get comments for JSON filtering (including brand filter)
-        result = await self.session.execute(query)
-        comments = result.scalars().all()
+        # Brand filter - check if any brand in filter matches any brand in comment's JSONB array
+        if brands:
+            where_conditions.append("c.brand_name::jsonb ?| :brands")
+            params['brands'] = brands
 
-        # Apply JSON-based filters in Python (more flexible for complex JSON structures)
-        filtered_comments = []
-        excluded_by = {'brand': 0, 'sentiment': 0, 'category': 0, 'product': 0}
+        # Sentiment filter - extract main_sentiment from JSON (handles both array and object format)
+        if sentiments:
+            # Capitalize first letter to match stored values (Positive, Negative, Neutral)
+            capitalized_sentiments = [s.capitalize() for s in sentiments]
+            where_conditions.append("""
+                (COALESCE(
+                    c.sentiment_classification->0->>'main_sentiment',
+                    c.sentiment_classification->>'main_sentiment'
+                ) = ANY(:sentiments))
+            """)
+            params['sentiments'] = capitalized_sentiments
 
-        for comment in comments:
-            # Brand filter (check if any brand in filter matches any brand in comment's array)
-            if brands:
-                brand_match = False
-                if comment.brand_name:
-                    if isinstance(comment.brand_name, list):
-                        # Check if any brand from the comment matches any brand in the filter
-                        brand_match = any(brand in brands for brand in comment.brand_name)
-                    elif isinstance(comment.brand_name, str):
-                        # Fallback: brand_name is a string (old data)
-                        comment_brands = [brand.strip() for brand in comment.brand_name.split(',') if brand.strip()]
-                        brand_match = any(brand in brands for brand in comment_brands)
-                if not brand_match:
-                    excluded_by['brand'] += 1
-                    continue
+        # Category filter - check if any category in the JSON array matches
+        if categories:
+            where_conditions.append("""
+                EXISTS (
+                    SELECT 1 FROM jsonb_array_elements(c.category_classification::jsonb) as cat
+                    WHERE cat->>'category_name' = ANY(:categories)
+                )
+            """)
+            params['categories'] = categories
 
-            # Sentiment filter
-            if sentiments:
-                sentiment_match = False
-                if comment.sentiment_classification:
-                    extracted_sentiment = self._extract_main_sentiment(comment.sentiment_classification)
-                    if extracted_sentiment:
-                        # Case-insensitive matching
-                        sentiment_match = extracted_sentiment.lower() in [s.lower() for s in sentiments]
-                if not sentiment_match:
-                    excluded_by['sentiment'] += 1
-                    continue
+        # Product filter - check if any product in the JSON array matches
+        if products:
+            where_conditions.append("""
+                EXISTS (
+                    SELECT 1 FROM jsonb_array_elements(c.product_classification::jsonb) as prod
+                    WHERE prod->>'product_name' = ANY(:products)
+                )
+            """)
+            params['products'] = products
 
-            # Category filter
-            if categories:
-                category_match = False
-                if comment.category_classification:
-                    extracted_category = self._extract_category_name(comment.category_classification)
-                    if extracted_category and extracted_category in categories:
-                        category_match = True
-                if not category_match:
-                    excluded_by['category'] += 1
-                    continue
+        where_clause = " AND ".join(where_conditions)
 
-            # Product filter
-            if products:
-                product_match = False
-                if comment.product_classification:
-                    extracted_products = self._extract_product_names(comment.product_classification)
-                    if extracted_products:
-                        # Check if any extracted product is in the filter list
-                        product_match = any(p in products for p in extracted_products)
-                if not product_match:
-                    excluded_by['product'] += 1
-                    continue
+        # Build full query - select all comment columns
+        query = text(f"""
+            SELECT c.id, c.dataset_id, c.uid, c.original_post_title, c.original_sentiment,
+                   c.comment_message, c.commenter_name, c.comment_date, c.comment_id,
+                   c.country, c.brand_name, c.category_classification, c.chunk,
+                   c.product_classification, c.sentiment_classification, c.row_number,
+                   c.has_error, c.error_message, c.created_at, c.updated_at
+            FROM comments c
+            LEFT JOIN datasets d ON c.dataset_id = d.id
+            WHERE {where_clause}
+        """)
 
-            filtered_comments.append(comment)
+        print(f"🔍 Executing optimized SQL query with all filters...")
+        result = await self.session.execute(query, params)
+        rows = result.fetchall()
 
-        print(f"📊 Filter summary: Total={len(comments)}, Filtered={len(filtered_comments)}, Excluded by: {excluded_by}")
+        # Convert raw rows to Comment objects
+        comments = []
+        for row in rows:
+            comment = Comment(
+                id=row[0],
+                dataset_id=row[1],
+                uid=row[2],
+                original_post_title=row[3],
+                original_sentiment=row[4],
+                comment_message=row[5],
+                commenter_name=row[6],
+                comment_date=row[7],
+                comment_id=row[8],
+                country=row[9],
+                brand_name=row[10],
+                category_classification=row[11],
+                chunk=row[12],
+                product_classification=row[13],
+                sentiment_classification=row[14],
+                row_number=row[15],
+                has_error=row[16],
+                error_message=row[17],
+                created_at=row[18],
+                updated_at=row[19]
+            )
+            comments.append(comment)
 
-        return filtered_comments
+        print(f"📊 SQL filter result: {len(comments)} comments (all filters applied in database)")
+
+        return comments
 
     def _extract_main_sentiment(self, data: dict) -> Optional[str]:
         """
