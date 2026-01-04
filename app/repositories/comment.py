@@ -970,6 +970,35 @@ class CommentRepository(BaseRepository[Comment]):
             if filters.get('brands'):
                 where_conditions.append("c.brand_name::jsonb ?| :brands")
                 params['brands'] = filters['brands']
+            if filters.get('sentiments'):
+                # Filter by sentiment - handle both array and object JSON formats
+                # Capitalize first letter to match stored values (Positive, Negative, Neutral)
+                capitalized_sentiments = [s.capitalize() for s in filters['sentiments']]
+                where_conditions.append("""
+                    (COALESCE(
+                        c.sentiment_classification->0->>'main_sentiment',
+                        c.sentiment_classification->>'main_sentiment'
+                    ) = ANY(:sentiments))
+                """)
+                params['sentiments'] = capitalized_sentiments
+            if filters.get('categories'):
+                # Filter by category - check if any category in the array matches
+                where_conditions.append("""
+                    EXISTS (
+                        SELECT 1 FROM jsonb_array_elements(c.category_classification::jsonb) as cat
+                        WHERE cat->>'category_name' = ANY(:categories)
+                    )
+                """)
+                params['categories'] = filters['categories']
+            if filters.get('products'):
+                # Filter by product - check if any product in the array matches
+                where_conditions.append("""
+                    EXISTS (
+                        SELECT 1 FROM jsonb_array_elements(c.product_classification::jsonb) as prod
+                        WHERE prod->>'product_name' = ANY(:products)
+                    )
+                """)
+                params['products'] = filters['products']
             if filters.get('start_date'):
                 where_conditions.append("c.comment_date >= :start_date")
                 params['start_date'] = filters['start_date']
