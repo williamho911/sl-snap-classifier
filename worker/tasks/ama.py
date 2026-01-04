@@ -202,7 +202,18 @@ def process_rag_with_celery(
             finally:
                 loop.close()
             return {'status': 'error', 'message': 'No data found'}
-        
+
+        # Safety limit to prevent OOM - max 50,000 rows (62 chunks of 800)
+        MAX_ROWS_LIMIT = 50000
+        original_row_count = len(data_list)
+        if original_row_count > MAX_ROWS_LIMIT:
+            print(f"⚠️ [CELERY-{request_id}] Row limit: {original_row_count:,} rows → {MAX_ROWS_LIMIT:,} rows (truncated to prevent OOM)")
+            data_list = data_list[:MAX_ROWS_LIMIT]
+
+            # Notify user about truncation
+            stream_manager.publish_message(query_id, 'warning',
+                f'Large dataset detected ({original_row_count:,} rows). Processing first {MAX_ROWS_LIMIT:,} rows. Consider using more specific filters.')
+
         # Convert to DataFrame for processing (exact copy from cmrs-poc)
         filtered_data = pd.DataFrame(data_list)
         
