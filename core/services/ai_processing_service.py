@@ -255,11 +255,18 @@ Data:
 {chunk_csv}"""
 
     # Thinking Budget Logic (exact copy from cmrs-poc)
-    t_budget = -1 if enable_dynamic_thinking else 0
+    # Note: gemini-2.5-pro REQUIRES thinking mode (budget > 0 or -1)
+    # Only flash/flash-lite models support budget=0
     api_model_name = model_name
     if "-no-thinking" in model_name:
         api_model_name = model_name.replace("-no-thinking", "")
         t_budget = 0  # Force off for specific no-thinking models
+    elif "pro" in model_name.lower():
+        # Pro models require thinking - use 1024 as minimum when disabled, -1 for dynamic
+        t_budget = -1 if enable_dynamic_thinking else 1024
+    else:
+        # Flash/Flash-lite models can disable thinking
+        t_budget = -1 if enable_dynamic_thinking else 0
 
     # Retry loop
     for attempt in range(max_retries + 1):  # 0, 1 (2 total attempts)
@@ -421,11 +428,17 @@ Analysis Segments:
     base_delay = 30  # Start with 30 seconds based on the 27s retry hint from Gemini
 
     # Thinking Budget Logic
-    t_budget = -1 if enable_dynamic_thinking else 0
+    # Note: gemini-2.5-pro REQUIRES thinking mode (budget > 0 or -1)
     api_model_name = model_name
     if "-no-thinking" in model_name:
         api_model_name = model_name.replace("-no-thinking", "")
         t_budget = 0
+    elif "pro" in model_name.lower():
+        # Pro models require thinking - use 1024 as minimum when disabled, -1 for dynamic
+        t_budget = -1 if enable_dynamic_thinking else 1024
+    else:
+        # Flash/Flash-lite models can disable thinking
+        t_budget = -1 if enable_dynamic_thinking else 0
 
     config = types.GenerateContentConfig(
         temperature=0.5,

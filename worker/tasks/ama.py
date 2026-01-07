@@ -136,7 +136,10 @@ def process_rag_with_celery(
     """
     request_id = str(self.request.id)[:8]
     start_time = time.time()
-    
+
+    # Log received parameters for debugging
+    print(f"🔧 [CELERY-{request_id}] Received: model={model}, enable_dynamic_thinking={enable_dynamic_thinking}, max_workers_key={max_workers_key}")
+
     try:
         # Import stream manager from Redis service
         from core.services.redis_stream_manager import RedisStreamManager
@@ -345,7 +348,7 @@ def process_rag_with_celery(
         raise
 
 
-@celery_app.task(bind=True, name="worker.tasks.ama.process_single_chunk_parallel")
+@celery_app.task(bind=True, name="worker.tasks.ama.process_single_chunk_parallel", soft_time_limit=60, time_limit=90)
 def process_single_chunk_parallel(self, chunk_data: List[Dict[str, Any]], chunk_idx: int,
                                 question: str, model: str = "gemini-2.5-flash",
                                 query_id: str = None, total_chunks: int = 0,
