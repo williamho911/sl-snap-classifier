@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 import sys
@@ -116,15 +117,17 @@ def is_query_cancelled(query_id: str) -> bool:
 
 @celery_app.task(bind=True, name="process_rag_with_celery")
 def process_rag_with_celery(
-    self, 
-    query_id: str, 
-    question: str, 
-    filters: Dict[str, Any], 
-    model: str = "gemini-2.0-flash-exp", 
-    answer_style: str = "CMRS Guidelines", 
-    include_thinking: bool = False, 
-    history: List[Dict] = None, 
-    max_workers_key: str = "Max 5x"
+    self,
+    query_id: str,
+    question: str,
+    filters: Dict[str, Any],
+    model: str = "Auto Routing",
+    answer_style: str = "CMRS Guidelines",
+    answer_styles: List[str] = None,  # Multi-select support
+    include_thinking: bool = False,
+    history: List[Dict] = None,
+    max_workers_key: str = "Default 10x",
+    enable_dynamic_thinking: bool = True  # Dynamic thinking budget control
 ):
     """
     Production-ready Celery task for RAG processing
@@ -158,20 +161,47 @@ def process_rag_with_celery(
             loop.close()
         
         print(f"✅ [CELERY-{request_id}] Production RAG processing started for query {query_id}")
-        
+
+        # Set default answer_styles if not provided
+        if answer_styles is None:
+            answer_styles = [answer_style] if answer_style else ["CMRS Guidelines"]
+
+        # Handle Auto Routing - determine model based on query complexity
+        active_model = model
+        routed_alias = None
+        complexity_reason = None
+        data_reason = None
+
+        if model == "Auto Routing":
+            from core.services.ai_processing_service import get_google_client, determine_model_complexity_and_route
+            google_client = get_google_client()
+            active_model, routed_alias, complexity_reason, data_reason, requires_data = determine_model_complexity_and_route(
+                question, history or [], google_client
+            )
+            print(f"🛠 [CELERY-{request_id}] Auto Routing: {routed_alias} (Complexity: {complexity_reason}, Data: {data_reason})")
+
+            # Publish routing info to stream (include details in content as JSON)
+            routing_info = json.dumps({
+                'model_alias': routed_alias,
+                'complexity_reason': complexity_reason,
+                'data_reason': data_reason,
+                'requires_data': requires_data
+            })
+            stream_manager.publish_message(query_id, 'routing_info', routing_info)
+
         # Define production constants inline (exact copy from cmrs-poc)
         MAX_WORKER_OPTIONS = {
-            "Max 1x": 1,
-            "Max 2x": 2,
-            "Max 3x": 3,
-            "Max 5x": 5,
-            "Max 8x": 8,
-            "Max 10x": 10,
-            "Max 15x": 15,
-            "Max 20x": 20,
-            "Dynamic": "Dynamic"
+            "Dynamic": "Dynamic",
+            "Standard": 1,
+            "Default 10x": 10,
+            "MAX 20x": 20,
+            "MAX 40x": 40,
+            "MAX 80x": 80,
+            "MAX 100x": 100,
+            "MAX 200x": 200,
+            "MAX 400x": 400,
         }
-        DEFAULT_MAX_WORKERS_KEY = "Max 5x"
+        DEFAULT_MAX_WORKERS_KEY = "Default 10x"
         MAX_ROWS_FOR_LLM_PROCESSING = 800
         UID_COLUMN = "uid"
         
@@ -268,15 +298,20 @@ def process_rag_with_celery(
             start_idx = chunk_index * chunk_size
             end_idx = min(start_idx + chunk_size, len(data_dicts))
             chunk_data = data_dicts[start_idx:end_idx]
-            
+
             # Create task signature for this chunk (with progress tracking)
-            chunk_sig = process_single_chunk_parallel.s(chunk_data, chunk_index, question, model, query_id, total_chunks)
+            # Pass active_model (from Auto Routing) and enable_dynamic_thinking
+            chunk_sig = process_single_chunk_parallel.s(
+                chunk_data, chunk_index, question, active_model, query_id, total_chunks, enable_dynamic_thinking
+            )
             chunk_signatures.append(chunk_sig)
-        
-        print(f"🚀 [CELERY-{request_id}] Creating chord with {len(chunk_signatures)} parallel chunk tasks")
-        
-        # Create chord callback signature
-        callback_sig = combine_chunk_results.s(query_id, question, model, start_time, num_rows, total_chunks)
+
+        print(f"🚀 [CELERY-{request_id}] Creating chord with {len(chunk_signatures)} parallel chunk tasks (model: {active_model})")
+
+        # Create chord callback signature with answer_styles and enable_dynamic_thinking
+        callback_sig = combine_chunk_results.s(
+            query_id, question, active_model, start_time, num_rows, total_chunks, answer_styles, enable_dynamic_thinking
+        )
         
         # Execute chord: parallel tasks → callback when all complete
         chord_job = chord(chunk_signatures)(callback_sig)
@@ -311,9 +346,10 @@ def process_rag_with_celery(
 
 
 @celery_app.task(bind=True, name="worker.tasks.ama.process_single_chunk_parallel")
-def process_single_chunk_parallel(self, chunk_data: List[Dict[str, Any]], chunk_idx: int, 
-                                question: str, model: str = "gemini-2.0-flash-exp", 
-                                query_id: str = None, total_chunks: int = 0):
+def process_single_chunk_parallel(self, chunk_data: List[Dict[str, Any]], chunk_idx: int,
+                                question: str, model: str = "gemini-2.5-flash",
+                                query_id: str = None, total_chunks: int = 0,
+                                enable_dynamic_thinking: bool = True):
     """
     New parallel chunk processing task - each chunk runs as separate Celery task
     This allows chunks to be distributed across multiple workers concurrently
@@ -321,9 +357,9 @@ def process_single_chunk_parallel(self, chunk_data: List[Dict[str, Any]], chunk_
     """
     worker_id = self.request.hostname
     task_id = str(self.request.id)[:8]
-    
+
     try:
-        print(f"🚀 [CHUNK-{task_id}] Processing chunk {chunk_idx} with {len(chunk_data)} records on worker {worker_id}")
+        print(f"🚀 [CHUNK-{task_id}] Processing chunk {chunk_idx} with {len(chunk_data)} records on worker {worker_id} (model: {model}, thinking: {enable_dynamic_thinking})")
         start_time = time.time()
 
         # Check for cancellation BEFORE calling Gemini API (saves API costs)
@@ -348,7 +384,7 @@ def process_single_chunk_parallel(self, chunk_data: List[Dict[str, Any]], chunk_
         asyncio.set_event_loop(loop)
         try:
             result = loop.run_until_complete(
-                process_chunk_with_ai(chunk_data, chunk_idx, question, model)
+                process_chunk_with_ai(chunk_data, chunk_idx, question, model, enable_dynamic_thinking)
             )
         finally:
             loop.close()
@@ -405,8 +441,9 @@ def process_single_chunk_parallel(self, chunk_data: List[Dict[str, Any]], chunk_
 
 
 @celery_app.task(bind=True, name="worker.tasks.ama.combine_chunk_results")
-def combine_chunk_results(self, chunk_results: List[Dict[str, Any]], query_id: str, question: str, 
-                         model: str, start_time: float, num_rows: int, total_chunks: int):
+def combine_chunk_results(self, chunk_results: List[Dict[str, Any]], query_id: str, question: str,
+                         model: str, start_time: float, num_rows: int, total_chunks: int,
+                         answer_styles: List[str] = None, enable_dynamic_thinking: bool = True):
     """
     Celery chord callback task - combines all parallel chunk results and performs final synthesis
     This runs AFTER all parallel chunk tasks complete
@@ -475,7 +512,6 @@ def combine_chunk_results(self, chunk_results: List[Dict[str, Any]], query_id: s
                 print(f"✅ [CHORD-{request_id}] Processing chunk {chunk_index} from {worker_id} ({processing_time:.2f}s) [Sequential: {sequential_index}/{total_chunks}]")
 
                 # Send raw data chunk to frontend in Streamlit-compatible format
-                import json
                 stream_manager.publish_message(
                     query_id,
                     'raw_data_chunk',
@@ -498,7 +534,6 @@ def combine_chunk_results(self, chunk_results: List[Dict[str, Any]], query_id: s
             total_mentioned_uids = sum(len(item.get('UIDs', [])) for item in all_raw_data_items)
             
             # Send the raw data array directly, matching Streamlit's format
-            import json
             stream_manager.publish_message(query_id, 'raw_data_complete', json.dumps(all_raw_data_items))
             print(f"📊 [CHORD-{request_id}] Sent complete raw data: {len(all_raw_data_items)} chunks, {total_mentioned_uids} mentioned UIDs (from {num_rows} total records)")
         
@@ -517,8 +552,12 @@ def combine_chunk_results(self, chunk_results: List[Dict[str, Any]], query_id: s
                 # Import synthesis function
                 from core.services.ai_processing_service import stream_synthesis_with_gemini
 
-                print(f"🔄 [CHORD-{request_id}] Starting synthesis streaming...")
-                stream_synthesis_with_gemini(question, successful_results, query_id, stream_manager, model)
+                # Set default answer_styles if not provided
+                if answer_styles is None:
+                    answer_styles = ["CMRS Guidelines"]
+
+                print(f"🔄 [CHORD-{request_id}] Starting synthesis streaming (model: {model}, styles: {answer_styles}, thinking: {enable_dynamic_thinking})...")
+                stream_synthesis_with_gemini(question, successful_results, query_id, stream_manager, model, answer_styles, enable_dynamic_thinking)
                 final_answer = f"Streaming synthesis completed using {model}"
                 print(f"✅ [CHORD-{request_id}] Synthesis streaming completed")
 

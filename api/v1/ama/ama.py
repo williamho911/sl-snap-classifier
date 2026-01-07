@@ -71,9 +71,11 @@ async def ask_question(request: AmaRequest):
             filters=filters,
             model=request.model,
             answer_style=request.answerStyle,
+            answer_styles=request.answerStyles,  # Multi-select support
             include_thinking=request.includeThinking,
             history=history,
-            max_workers_key=request.maxWorkersKey
+            max_workers_key=request.maxWorkersKey,
+            enable_dynamic_thinking=request.enableDynamicThinking  # Dynamic thinking budget
         )
         
         # Store query status in Redis

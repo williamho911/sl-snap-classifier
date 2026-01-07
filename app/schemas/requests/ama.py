@@ -7,9 +7,11 @@ class AmaRequest(BaseModel):
     AMA (Ask Me Anything) request schema - mirrors StreamlitStyleRequest from cmrs-poc
     """
     question: str
-    model: str = "gemini-2.5-pro"
+    model: str = "Auto Routing"
     history: List[Dict[str, str]] = []
     context: Optional[Dict[str, Any]] = None
     includeThinking: bool = True
     answerStyle: str = "CMRS Guidelines"
-    maxWorkersKey: str = "Default x10"
+    answerStyles: List[str] = ["CMRS Guidelines"]  # Multi-select support
+    maxWorkersKey: str = "Default 10x"
+    enableDynamicThinking: bool = True  # Dynamic thinking budget control
