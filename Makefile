@@ -146,3 +146,56 @@ migrate-sqlite-dry: ## Dry run migration (no data inserted)
 	$(eval export $(sh sed 's/=.*//' .env))
 
 	DRY_RUN=true poetry run python scripts/migrate_sqlite_to_postgres.py
+
+# OpenSearch targets
+# ------------------
+
+.PHONY: opensearch-up
+opensearch-up: ## Start OpenSearch containers
+	docker-compose up -d opensearch opensearch-dashboards
+
+.PHONY: opensearch-down
+opensearch-down: ## Stop OpenSearch containers
+	docker-compose stop opensearch opensearch-dashboards
+
+.PHONY: opensearch-sync
+opensearch-sync: ## Sync PostgreSQL data to OpenSearch
+	$(eval include .env)
+	$(eval export $(sh sed 's/=.*//' .env))
+
+	poetry run python scripts/sync_to_opensearch.py
+
+.PHONY: opensearch-sync-recreate
+opensearch-sync-recreate: ## Recreate index and sync all data
+	$(eval include .env)
+	$(eval export $(sh sed 's/=.*//' .env))
+
+	poetry run python scripts/sync_to_opensearch.py --recreate
+
+.PHONY: opensearch-count
+opensearch-count: ## Show document counts in PostgreSQL and OpenSearch
+	$(eval include .env)
+	$(eval export $(sh sed 's/=.*//' .env))
+
+	poetry run python scripts/sync_to_opensearch.py --count
+
+.PHONY: opensearch-health
+opensearch-health: ## Check OpenSearch cluster health
+	curl -s http://localhost:9200/_cluster/health?pretty
+
+# Data fix targets
+# ----------------
+
+.PHONY: fix-sentiment
+fix-sentiment: ## Fix missing main_sentiment (dry run)
+	$(eval include .env)
+	$(eval export $(sh sed 's/=.*//' .env))
+
+	poetry run python scripts/fix_missing_main_sentiment.py
+
+.PHONY: fix-sentiment-apply
+fix-sentiment-apply: ## Fix missing main_sentiment (apply changes)
+	$(eval include .env)
+	$(eval export $(sh sed 's/=.*//' .env))
+
+	poetry run python scripts/fix_missing_main_sentiment.py --apply

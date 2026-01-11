@@ -127,7 +127,11 @@ def process_rag_with_celery(
     include_thinking: bool = False,
     history: List[Dict] = None,
     max_workers_key: str = "Default 10x",
-    enable_dynamic_thinking: bool = True  # Dynamic thinking budget control
+    enable_dynamic_thinking: bool = True,  # Dynamic thinking budget control
+    # Chat history params (for saving assistant response)
+    chat_id: Optional[str] = None,
+    message_sequence: Optional[int] = None,
+    user_id: Optional[str] = None
 ):
     """
     Production-ready Celery task for RAG processing
@@ -139,6 +143,7 @@ def process_rag_with_celery(
 
     # Log received parameters for debugging
     print(f"🔧 [CELERY-{request_id}] Received: model={model}, enable_dynamic_thinking={enable_dynamic_thinking}, max_workers_key={max_workers_key}")
+    print(f"🔧 [CELERY-{request_id}] Chat history params: chat_id={chat_id}, message_sequence={message_sequence}, user_id={user_id}")
 
     try:
         # Import stream manager from Redis service
@@ -311,9 +316,10 @@ def process_rag_with_celery(
 
         print(f"🚀 [CELERY-{request_id}] Creating chord with {len(chunk_signatures)} parallel chunk tasks (model: {active_model})")
 
-        # Create chord callback signature with answer_styles and enable_dynamic_thinking
+        # Create chord callback signature with answer_styles, enable_dynamic_thinking, and chat history params
         callback_sig = combine_chunk_results.s(
-            query_id, question, active_model, start_time, num_rows, total_chunks, answer_styles, enable_dynamic_thinking
+            query_id, question, active_model, start_time, num_rows, total_chunks, answer_styles, enable_dynamic_thinking,
+            chat_id, message_sequence, user_id
         )
         
         # Execute chord: parallel tasks → callback when all complete
@@ -446,14 +452,21 @@ def process_single_chunk_parallel(self, chunk_data: List[Dict[str, Any]], chunk_
 @celery_app.task(bind=True, name="worker.tasks.ama.combine_chunk_results")
 def combine_chunk_results(self, chunk_results: List[Dict[str, Any]], query_id: str, question: str,
                          model: str, start_time: float, num_rows: int, total_chunks: int,
-                         answer_styles: List[str] = None, enable_dynamic_thinking: bool = True):
+                         answer_styles: List[str] = None, enable_dynamic_thinking: bool = True,
+                         chat_id: Optional[str] = None, message_sequence: Optional[int] = None,
+                         user_id: Optional[str] = None):
     """
     Celery chord callback task - combines all parallel chunk results and performs final synthesis
     This runs AFTER all parallel chunk tasks complete
     Line-by-line mirror from cmrs-poc/celery_tasks.py
+
+    Now also saves the assistant message to chat history if chat_id is provided.
     """
     request_id = str(self.request.id)[:8]
-    
+
+    # Debug logging for chat history params
+    print(f"🔍 [CHORD-{request_id}] Chat history params: chat_id={chat_id}, message_sequence={message_sequence}, user_id={user_id}")
+
     try:
         print(f"🎯 [CHORD-{request_id}] Combining results from {len(chunk_results)} parallel chunks")
 
@@ -560,9 +573,9 @@ def combine_chunk_results(self, chunk_results: List[Dict[str, Any]], query_id: s
                     answer_styles = ["CMRS Guidelines"]
 
                 print(f"🔄 [CHORD-{request_id}] Starting synthesis streaming (model: {model}, styles: {answer_styles}, thinking: {enable_dynamic_thinking})...")
-                stream_synthesis_with_gemini(question, successful_results, query_id, stream_manager, model, answer_styles, enable_dynamic_thinking)
-                final_answer = f"Streaming synthesis completed using {model}"
-                print(f"✅ [CHORD-{request_id}] Synthesis streaming completed")
+                # Capture the accumulated answer from synthesis
+                final_answer = stream_synthesis_with_gemini(question, successful_results, query_id, stream_manager, model, answer_styles, enable_dynamic_thinking)
+                print(f"✅ [CHORD-{request_id}] Synthesis streaming completed ({len(final_answer) if final_answer else 0} chars)")
 
             except Exception as e:
                 print(f"⚠️ [CHORD-{request_id}] Synthesis error: {e}")
@@ -588,16 +601,67 @@ def combine_chunk_results(self, chunk_results: List[Dict[str, Any]], query_id: s
         # Add buffer delay to ensure all answer chunks are delivered before completion event (exact copy from cmrs-poc)
         print(f"🔄 [CHORD-{request_id}] Adding 3-second buffer to ensure all answer chunks are delivered...")
         time.sleep(3.0)
-        
+
         stream_manager.publish_message(query_id, 'complete', 'Production RAG processing completed successfully')
-        
+
+        # Save assistant message to chat history if chat_id is provided
+        print(f"🔍 [CHORD-{request_id}] Checking save conditions: chat_id={chat_id}, message_sequence={message_sequence}, final_answer_len={len(final_answer) if final_answer else 0}")
+        print(f"🔍 [CHORD-{request_id}] Condition values: bool(chat_id)={bool(chat_id)}, bool(message_sequence)={bool(message_sequence)}, bool(final_answer)={bool(final_answer)}")
+        if chat_id and message_sequence and final_answer:
+            try:
+                from core.services.chat_service import ChatService
+
+                # Create a fresh ChatService instance for each Celery task
+                # to avoid asyncio event loop issues with singleton pattern
+                chat_service = ChatService()
+
+                # Run the async operation in a new event loop
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                try:
+                    message_id = loop.run_until_complete(
+                        chat_service.add_message(
+                            chat_id=chat_id,
+                            role='assistant',
+                            content=final_answer,
+                            sequence=message_sequence,
+                            metadata={
+                                'model': model,
+                                'processing_time': total_time,
+                                'chunks_processed': len(successful_results),
+                                'total_rows': num_rows,
+                                'answer_styles': answer_styles,
+                                # Store related data (UIDs per chunk) for display
+                                'related_data': all_raw_data_items if all_raw_data_items else [],
+                                'message_type': 'final_answer_with_related_data' if all_raw_data_items else 'text'
+                            }
+                        )
+                    )
+                    print(f"💾 [CHORD-{request_id}] Saved assistant message {message_id} to chat {chat_id} (seq={message_sequence}, related_data_chunks={len(all_raw_data_items) if all_raw_data_items else 0})")
+                finally:
+                    loop.close()
+            except Exception as chat_error:
+                print(f"⚠️ [CHORD-{request_id}] Failed to save assistant message to chat: {chat_error}")
+                import traceback
+                traceback.print_exc()
+                # Don't fail the task - chat history is best-effort
+        else:
+            print(f"⚠️ [CHORD-{request_id}] NOT saving assistant message - conditions not met!")
+            if not chat_id:
+                print(f"   - chat_id is missing or None")
+            if not message_sequence:
+                print(f"   - message_sequence is 0 or None: {message_sequence}")
+            if not final_answer:
+                print(f"   - final_answer is empty or None")
+
         return {
             'status': 'completed',
             'total_time': total_time,
             'records_processed': num_rows,
             'chunks_processed': total_chunks,
             'successful_chunks': len(successful_results),
-            'final_answer_length': len(final_answer)
+            'final_answer_length': len(final_answer) if final_answer else 0,
+            'chat_id': chat_id
         }
         
     except Exception as e:
