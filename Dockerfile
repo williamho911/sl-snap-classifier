@@ -1,6 +1,6 @@
 # Multi-stage Dockerfile for CMRS Classifier
 # Stage 1: Base image with dependencies
-FROM python:3.11-slim as base
+FROM python:3.11-slim AS base
 
 # Set environment variables
 ENV PYTHONUNBUFFERED=1 \
@@ -35,11 +35,11 @@ COPY pyproject.toml poetry.lock ./
 # Create virtual environment and install dependencies
 RUN python -m venv /app/.venv && \
     . /app/.venv/bin/activate && \
-    poetry install --only=main && \
+    poetry install --only=main --no-root && \
     rm -rf $POETRY_CACHE_DIR
 
 # Stage 2: Production image
-FROM python:3.11-slim as production
+FROM python:3.11-slim AS production
 
 # Install system runtime dependencies + supervisor
 RUN apt-get update && apt-get install -y \
@@ -85,10 +85,10 @@ HEALTHCHECK --interval=30s --timeout=30s --start-period=5s --retries=3 \
 CMD ["/bin/bash", "/app/entrypoint-combined.sh"]
 
 # Stage 3: Development image
-FROM base as development
+FROM base AS development
 
 # Install development dependencies
-RUN poetry install
+RUN poetry install --no-root
 
 # Copy application code
 COPY . .
