@@ -392,21 +392,29 @@ Analysis Segments:
 def stream_synthesis_with_gemini(question: str, chunk_results: List[str], query_id: str,
                                 stream_manager, model_name: str = "gemini-2.5-flash",
                                 answer_styles: List[str] = None,
-                                enable_dynamic_thinking: bool = True):
-    """Stream synthesis results in real-time chunks with retry logic and CMRS Guidelines support (sync version for Celery)"""
+                                enable_dynamic_thinking: bool = True) -> str:
+    """
+    Stream synthesis results in real-time chunks with retry logic and CMRS Guidelines support (sync version for Celery).
+
+    Returns:
+        The accumulated full answer text for saving to chat history.
+    """
     if answer_styles is None:
         answer_styles = ["CMRS Guidelines"]
+
+    accumulated_answer = ""  # Accumulate the full answer for return
 
     google_client = get_google_client()
 
     if not google_client:
-        stream_manager.publish_message(query_id, 'answer_chunk',
-                                     f"Synthesis completed: Found {len(chunk_results)} insights across all data segments.")
-        return
+        fallback_msg = f"Synthesis completed: Found {len(chunk_results)} insights across all data segments."
+        stream_manager.publish_message(query_id, 'answer_chunk', fallback_msg)
+        return fallback_msg
 
     if not chunk_results:
-        stream_manager.publish_message(query_id, 'answer_chunk', "No results to synthesize.")
-        return
+        no_results_msg = "No results to synthesize."
+        stream_manager.publish_message(query_id, 'answer_chunk', no_results_msg)
+        return no_results_msg
 
     combined_analysis = "\n\n".join([f"Segment {i+1}: {result}" for i, result in enumerate(chunk_results)])
 
@@ -461,6 +469,8 @@ Analysis Segments:
                 chunk_index = 1
                 for chunk in response_stream:
                     if chunk.text:
+                        # Accumulate for return
+                        accumulated_answer += chunk.text
                         # Stream each chunk as it comes from Gemini
                         stream_manager.publish_message(
                             query_id,
@@ -471,7 +481,7 @@ Analysis Segments:
                         chunk_index += 1
 
                 print(f"[SYNTHESIS] Streaming synthesis completed successfully")
-                return  # Success - exit retry loop
+                return accumulated_answer  # Return accumulated answer
 
             except Exception as streaming_error:
                 print(f"[SYNTHESIS] Streaming failed, trying non-streaming: {streaming_error}")
@@ -484,6 +494,7 @@ Analysis Segments:
                 if response.text:
                     # Split the response into smaller chunks to simulate streaming
                     text = response.text
+                    accumulated_answer = text  # Store full response
                     chunk_size = 100  # Characters per chunk
                     chunk_index = 1
 
@@ -498,7 +509,7 @@ Analysis Segments:
                         chunk_index += 1
 
                     print(f"[SYNTHESIS] Non-streaming synthesis completed successfully")
-                    return  # Success - exit retry loop
+                    return accumulated_answer  # Return accumulated answer
 
         except Exception as e:
             error_str = str(e).lower()
@@ -530,10 +541,11 @@ Analysis Segments:
                 print(f"[SYNTHESIS] {error_message}")
 
                 # Send error message to stream
-                stream_manager.publish_message(query_id, 'answer_chunk',
-                                             f"Analysis completed based on processed data segments. (Synthesis error: {str(e)[:50]})")
-                return
+                fallback_msg = f"Analysis completed based on processed data segments. (Synthesis error: {str(e)[:50]})"
+                stream_manager.publish_message(query_id, 'answer_chunk', fallback_msg)
+                return fallback_msg
 
     # Fallback message if all retries failed
-    stream_manager.publish_message(query_id, 'answer_chunk',
-                                 "Analysis completed based on processed data segments.")
+    fallback_msg = "Analysis completed based on processed data segments."
+    stream_manager.publish_message(query_id, 'answer_chunk', fallback_msg)
+    return fallback_msg

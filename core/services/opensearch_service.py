@@ -1,0 +1,638 @@
+"""
+OpenSearch Service for CMRS
+
+Handles all OpenSearch operations including:
+- Index management (per-tenant indexes)
+- Document indexing (single and bulk)
+- Search and aggregations
+- Filter options queries
+- Chart data aggregations
+
+Index naming convention: {prefix}_{tenant_id}_comments
+Example: cmrs_tenant1_comments
+"""
+
+import os
+import json
+from typing import Any, Dict, List, Optional
+from datetime import datetime
+from pathlib import Path
+
+from opensearchpy import OpenSearch, helpers
+from core.config import config
+
+
+class OpenSearchService:
+    """Service for interacting with OpenSearch."""
+
+    # Path to mapping file
+    MAPPING_FILE = Path(__file__).parent.parent.parent / "opensearch" / "mappings" / "comments_index.json"
+
+    def __init__(self):
+        """Initialize OpenSearch client."""
+        self._client: Optional[OpenSearch] = None
+        self._mapping: Optional[Dict] = None
+
+    @property
+    def client(self) -> OpenSearch:
+        """Lazy initialization of OpenSearch client."""
+        if self._client is None:
+            auth = None
+            if config.OPENSEARCH_USERNAME and config.OPENSEARCH_PASSWORD:
+                auth = (config.OPENSEARCH_USERNAME, config.OPENSEARCH_PASSWORD)
+
+            self._client = OpenSearch(
+                hosts=[{
+                    'host': config.OPENSEARCH_HOST,
+                    'port': config.OPENSEARCH_PORT
+                }],
+                http_auth=auth,
+                use_ssl=config.OPENSEARCH_USE_SSL,
+                verify_certs=config.OPENSEARCH_VERIFY_CERTS,
+                ssl_show_warn=False,
+                timeout=30,
+                max_retries=3,
+                retry_on_timeout=True
+            )
+        return self._client
+
+    @property
+    def mapping(self) -> Dict:
+        """Load mapping from JSON file."""
+        if self._mapping is None:
+            if self.MAPPING_FILE.exists():
+                with open(self.MAPPING_FILE, 'r') as f:
+                    self._mapping = json.load(f)
+            else:
+                raise FileNotFoundError(f"Mapping file not found: {self.MAPPING_FILE}")
+        return self._mapping
+
+    def get_index_name(self, tenant_id: str) -> str:
+        """
+        Get index name for a tenant.
+
+        Args:
+            tenant_id: Tenant identifier
+
+        Returns:
+            Index name in format: {prefix}_{tenant_id}_comments
+        """
+        return f"{config.OPENSEARCH_INDEX_PREFIX}_{tenant_id}_comments"
+
+    def health_check(self) -> Dict[str, Any]:
+        """Check OpenSearch cluster health."""
+        try:
+            return self.client.cluster.health()
+        except Exception as e:
+            return {"status": "error", "error": str(e)}
+
+    def create_index(self, tenant_id: str) -> bool:
+        """
+        Create an index for a tenant with the predefined mapping.
+
+        Args:
+            tenant_id: Tenant identifier
+
+        Returns:
+            True if created, False if already exists
+        """
+        index_name = self.get_index_name(tenant_id)
+
+        try:
+            if not self.client.indices.exists(index=index_name):
+                self.client.indices.create(index=index_name, body=self.mapping)
+                print(f"Created index: {index_name}")
+                return True
+            else:
+                print(f"Index already exists: {index_name}")
+                return False
+        except Exception as e:
+            print(f"Error creating index {index_name}: {e}")
+            raise
+
+    def delete_index(self, tenant_id: str) -> bool:
+        """
+        Delete an index for a tenant.
+
+        Args:
+            tenant_id: Tenant identifier
+
+        Returns:
+            True if deleted, False if didn't exist
+        """
+        index_name = self.get_index_name(tenant_id)
+
+        try:
+            if self.client.indices.exists(index=index_name):
+                self.client.indices.delete(index=index_name)
+                print(f"Deleted index: {index_name}")
+                return True
+            return False
+        except Exception as e:
+            print(f"Error deleting index {index_name}: {e}")
+            raise
+
+    def list_tenant_indexes(self) -> List[str]:
+        """
+        List all tenant indexes.
+
+        Returns:
+            List of index names matching the prefix pattern
+        """
+        try:
+            pattern = f"{config.OPENSEARCH_INDEX_PREFIX}_*_comments"
+            indexes = self.client.indices.get(index=pattern)
+            return list(indexes.keys())
+        except Exception as e:
+            if "index_not_found" in str(e).lower():
+                return []
+            raise
+
+    def index_document(self, tenant_id: str, doc: Dict[str, Any]) -> Dict:
+        """
+        Index a single document.
+
+        Args:
+            tenant_id: Tenant identifier
+            doc: Document to index
+
+        Returns:
+            OpenSearch response
+        """
+        index_name = self.get_index_name(tenant_id)
+
+        try:
+            response = self.client.index(
+                index=index_name,
+                id=doc.get('id'),
+                body=doc,
+                refresh=False
+            )
+            return response
+        except Exception as e:
+            print(f"Error indexing document: {e}")
+            raise
+
+    def bulk_index(self, tenant_id: str, documents: List[Dict[str, Any]],
+                   chunk_size: int = 1000) -> Dict[str, int]:
+        """
+        Bulk index documents for a tenant.
+
+        Args:
+            tenant_id: Tenant identifier
+            documents: List of documents to index
+            chunk_size: Number of documents per bulk request
+
+        Returns:
+            Dict with success and error counts
+        """
+        index_name = self.get_index_name(tenant_id)
+
+        def generate_actions():
+            for doc in documents:
+                yield {
+                    "_index": index_name,
+                    "_id": doc.get('id'),
+                    "_source": doc
+                }
+
+        try:
+            success, errors = helpers.bulk(
+                self.client,
+                generate_actions(),
+                chunk_size=chunk_size,
+                raise_on_error=False,
+                raise_on_exception=False
+            )
+            return {"success": success, "errors": len(errors) if errors else 0}
+        except Exception as e:
+            print(f"Error bulk indexing: {e}")
+            raise
+
+    def transform_comment_for_indexing(self, comment: Dict[str, Any],
+                                       dataset_name: str = None) -> Dict[str, Any]:
+        """
+        Transform a PostgreSQL comment record to OpenSearch document format.
+        Denormalizes JSON fields for efficient filtering/aggregation.
+
+        Args:
+            comment: Comment record from PostgreSQL
+            dataset_name: Dataset name (if not in comment dict)
+
+        Returns:
+            Transformed document ready for indexing
+        """
+        # Extract main sentiment
+        main_sentiment = None
+        sentiment_scores = None
+        if comment.get('sentiment_classification'):
+            sent_class = comment['sentiment_classification']
+            if isinstance(sent_class, list) and len(sent_class) > 0:
+                sent_class = sent_class[0]
+            if isinstance(sent_class, dict):
+                main_sentiment = sent_class.get('main_sentiment')
+                sentiment_scores = sent_class.get('sentiment_scores')
+
+        # Extract main category
+        main_category = None
+        if comment.get('category_classification'):
+            cat_class = comment['category_classification']
+            if isinstance(cat_class, list) and len(cat_class) > 0:
+                main_category = cat_class[0].get('category_name')
+            elif isinstance(cat_class, dict):
+                main_category = cat_class.get('category_name')
+
+        # Extract main product
+        main_product = None
+        if comment.get('product_classification'):
+            prod_class = comment['product_classification']
+            if isinstance(prod_class, list) and len(prod_class) > 0:
+                main_product = prod_class[0].get('product_name')
+            elif isinstance(prod_class, dict):
+                main_product = prod_class.get('product_name')
+
+        # Handle brand_name - keep as array for multi-value keyword field
+        brand_name = None
+        if comment.get('brand_name'):
+            brand = comment['brand_name']
+            if isinstance(brand, list):
+                brand_name = brand  # Keep as array
+            elif isinstance(brand, str):
+                brand_name = [brand]  # Wrap single value in array
+
+        # Format comment_date
+        comment_date = comment.get('comment_date')
+        if comment_date and isinstance(comment_date, datetime):
+            comment_date = comment_date.isoformat()
+
+        return {
+            "id": str(comment.get('id', '')),
+            "dataset_id": str(comment.get('dataset_id', '')),
+            "dataset_name": dataset_name or comment.get('dataset_name', ''),
+            "uid": str(comment.get('uid', '')),
+            "comment_id": str(comment.get('comment_id', '')) if comment.get('comment_id') else None,
+
+            "comment_message": comment.get('comment_message', ''),
+            "original_post_title": comment.get('original_post_title', ''),
+            "comment_date": comment_date,
+            "commenter_name": comment.get('commenter_name'),
+            "country": comment.get('country', ''),
+
+            # Denormalized fields for filtering/aggregation
+            "brand_name": brand_name,
+            "main_sentiment": main_sentiment,
+            "main_category": main_category,
+            "main_product": main_product,
+            "sentiment_scores": sentiment_scores,
+
+            # Original classification data (stored but not indexed)
+            "sentiment_classification": comment.get('sentiment_classification'),
+            "category_classification": comment.get('category_classification'),
+            "product_classification": comment.get('product_classification'),
+            "chunk": comment.get('chunk'),
+
+            "original_sentiment": comment.get('original_sentiment'),
+            "row_number": comment.get('row_number'),
+
+            "created_at": comment.get('created_at').isoformat() if isinstance(comment.get('created_at'), datetime) else comment.get('created_at'),
+            "updated_at": comment.get('updated_at').isoformat() if isinstance(comment.get('updated_at'), datetime) else comment.get('updated_at')
+        }
+
+    def get_filter_options(self, tenant_id: str,
+                           datasets: List[str] = None) -> Dict[str, List[str]]:
+        """
+        Get unique filter options using aggregations.
+        Much faster than PostgreSQL DISTINCT on large datasets.
+
+        Args:
+            tenant_id: Tenant identifier
+            datasets: Optional list of dataset names to filter by
+
+        Returns:
+            Dict with lists of unique values for each filter field
+        """
+        index_name = self.get_index_name(tenant_id)
+
+        query = {"match_all": {}}
+        if datasets:
+            query = {"bool": {"filter": [{"terms": {"dataset_name": datasets}}]}}
+
+        body = {
+            "size": 0,
+            "query": query,
+            "aggs": {
+                "sentiments": {
+                    "terms": {"field": "main_sentiment", "size": 10}
+                },
+                "categories": {
+                    "terms": {"field": "main_category", "size": 100}
+                },
+                "products": {
+                    "terms": {"field": "main_product", "size": 100}
+                },
+                "brands": {
+                    "terms": {"field": "brand_name", "size": 100}
+                },
+                "datasets": {
+                    "terms": {"field": "dataset_name", "size": 1000}
+                },
+                "countries": {
+                    "terms": {"field": "country", "size": 50}
+                }
+            }
+        }
+
+        try:
+            response = self.client.search(index=index_name, body=body)
+            aggs = response.get('aggregations', {})
+
+            return {
+                "sentiments": [b['key'] for b in aggs.get('sentiments', {}).get('buckets', [])],
+                "categories": [b['key'] for b in aggs.get('categories', {}).get('buckets', [])],
+                "products": [b['key'] for b in aggs.get('products', {}).get('buckets', [])],
+                "brands": [b['key'] for b in aggs.get('brands', {}).get('buckets', [])],
+                "datasets": [b['key'] for b in aggs.get('datasets', {}).get('buckets', [])],
+                "countries": [b['key'] for b in aggs.get('countries', {}).get('buckets', [])]
+            }
+        except Exception as e:
+            print(f"Error getting filter options: {e}")
+            raise
+
+    def get_chart_data(self, tenant_id: str, filters: Dict[str, Any] = None) -> Dict[str, Any]:
+        """
+        Get chart aggregation data with filters.
+        Returns sentiment distribution, top categories, top products, and trends.
+
+        Args:
+            tenant_id: Tenant identifier
+            filters: Optional filters dict with keys:
+                - datasets, brands, sentiments, categories, products
+                - start_date, end_date
+
+        Returns:
+            Dict with chart data for sentiment, category, product distributions and trends
+        """
+        index_name = self.get_index_name(tenant_id)
+
+        # Build filter query
+        must_filters = []
+
+        if filters:
+            if filters.get('datasets'):
+                must_filters.append({"terms": {"dataset_name": filters['datasets']}})
+            if filters.get('brands'):
+                must_filters.append({"terms": {"brand_name": filters['brands']}})
+            if filters.get('sentiments'):
+                sentiments = [s.capitalize() for s in filters['sentiments']]
+                must_filters.append({"terms": {"main_sentiment": sentiments}})
+            if filters.get('categories'):
+                must_filters.append({"terms": {"main_category": filters['categories']}})
+            if filters.get('products'):
+                must_filters.append({"terms": {"main_product": filters['products']}})
+            if filters.get('countries'):
+                must_filters.append({"terms": {"country": filters['countries']}})
+
+            # Date range
+            date_range = {}
+            if filters.get('start_date'):
+                date_range["gte"] = filters['start_date']
+            if filters.get('end_date'):
+                date_range["lte"] = filters['end_date']
+            if date_range:
+                must_filters.append({"range": {"comment_date": date_range}})
+
+        query = {"match_all": {}}
+        if must_filters:
+            query = {"bool": {"filter": must_filters}}
+
+        body = {
+            "size": 0,
+            "query": query,
+            "aggs": {
+                "sentiment_distribution": {
+                    "terms": {"field": "main_sentiment", "size": 10}
+                },
+                "top_categories": {
+                    "terms": {"field": "main_category", "size": 10}
+                },
+                "top_products": {
+                    "terms": {"field": "main_product", "size": 10}
+                },
+                "trends_over_time": {
+                    "date_histogram": {
+                        "field": "comment_date",
+                        "calendar_interval": "month",
+                        "format": "yyyy-MM",
+                        "min_doc_count": 0
+                    }
+                }
+            }
+        }
+
+        try:
+            response = self.client.search(index=index_name, body=body)
+            aggs = response.get('aggregations', {})
+            total = response.get('hits', {}).get('total', {}).get('value', 0)
+
+            # Color palettes
+            sentiment_colors = {
+                'Positive': '#28a745',
+                'Negative': '#dc3545',
+                'Neutral': '#ffc107'
+            }
+            category_colors = ['#007bff', '#6610f2', '#6f42c1', '#e83e8c', '#fd7e14',
+                              '#20c997', '#17a2b8', '#ffc107', '#dc3545', '#343a40']
+            product_colors = ['#17a2b8', '#20c997', '#fd7e14', '#e83e8c', '#6f42c1',
+                             '#6610f2', '#007bff', '#ffc107', '#dc3545', '#343a40']
+
+            # Process sentiment data
+            sentiment_buckets = aggs.get('sentiment_distribution', {}).get('buckets', [])
+            sentiment_total = sum(b['doc_count'] for b in sentiment_buckets)
+            sentiment_data = {
+                'labels': [f"{b['key']} ({b['doc_count']/sentiment_total:.2%})" if sentiment_total > 0 else b['key']
+                          for b in sentiment_buckets],
+                'data': [b['doc_count'] for b in sentiment_buckets],
+                'colors': [sentiment_colors.get(b['key'], '#6c757d') for b in sentiment_buckets],
+                'total': sentiment_total
+            }
+
+            # Process category data
+            category_buckets = aggs.get('top_categories', {}).get('buckets', [])
+            category_total = sum(b['doc_count'] for b in category_buckets)
+            category_data = {
+                'labels': [f"{b['key']} ({b['doc_count']/category_total:.2%})" if category_total > 0 else b['key']
+                          for b in category_buckets],
+                'data': [b['doc_count'] for b in category_buckets],
+                'colors': category_colors[:len(category_buckets)],
+                'total': category_total
+            }
+
+            # Process product data
+            product_buckets = aggs.get('top_products', {}).get('buckets', [])
+            product_total = sum(b['doc_count'] for b in product_buckets)
+            product_data = {
+                'labels': [f"{b['key']} ({b['doc_count']/product_total:.2%})" if product_total > 0 else b['key']
+                          for b in product_buckets],
+                'data': [b['doc_count'] for b in product_buckets],
+                'colors': product_colors[:len(product_buckets)],
+                'total': product_total
+            }
+
+            # Process trends data
+            trends_buckets = aggs.get('trends_over_time', {}).get('buckets', [])
+            trends_data = {
+                'labels': [b['key_as_string'] for b in trends_buckets],
+                'data': [b['doc_count'] for b in trends_buckets]
+            }
+
+            return {
+                'sentiment_data': sentiment_data,
+                'category_data': category_data,
+                'product_data': product_data,
+                'trends_data': trends_data,
+                'total_rows': total
+            }
+        except Exception as e:
+            print(f"Error getting chart data: {e}")
+            raise
+
+    def search_comments(self, tenant_id: str, query_text: str = None,
+                        filters: Dict[str, Any] = None, size: int = 100,
+                        from_: int = 0) -> Dict[str, Any]:
+        """
+        Search comments with full-text search and filters.
+
+        Args:
+            tenant_id: Tenant identifier
+            query_text: Text to search in comment_message and original_post_title
+            filters: Optional filters dict
+            size: Number of results to return
+            from_: Offset for pagination
+
+        Returns:
+            Dict with total count, hits, and query time
+        """
+        index_name = self.get_index_name(tenant_id)
+
+        must_clauses = []
+        filter_clauses = []
+
+        # Full-text search
+        if query_text:
+            must_clauses.append({
+                "multi_match": {
+                    "query": query_text,
+                    "fields": ["comment_message", "original_post_title"],
+                    "type": "best_fields",
+                    "fuzziness": "AUTO"
+                }
+            })
+
+        # Filters
+        if filters:
+            if filters.get('datasets'):
+                filter_clauses.append({"terms": {"dataset_name": filters['datasets']}})
+            if filters.get('brands'):
+                filter_clauses.append({"terms": {"brand_name": filters['brands']}})
+            if filters.get('sentiments'):
+                sentiments = [s.capitalize() for s in filters['sentiments']]
+                filter_clauses.append({"terms": {"main_sentiment": sentiments}})
+            if filters.get('categories'):
+                filter_clauses.append({"terms": {"main_category": filters['categories']}})
+            if filters.get('products'):
+                filter_clauses.append({"terms": {"main_product": filters['products']}})
+            if filters.get('countries'):
+                filter_clauses.append({"terms": {"country": filters['countries']}})
+
+        # Build query
+        if must_clauses or filter_clauses:
+            query = {"bool": {}}
+            if must_clauses:
+                query["bool"]["must"] = must_clauses
+            if filter_clauses:
+                query["bool"]["filter"] = filter_clauses
+        else:
+            query = {"match_all": {}}
+
+        body = {
+            "query": query,
+            "size": size,
+            "from": from_,
+            "sort": [{"comment_date": {"order": "desc"}}],
+            "highlight": {
+                "fields": {
+                    "comment_message": {},
+                    "original_post_title": {}
+                }
+            }
+        }
+
+        try:
+            response = self.client.search(index=index_name, body=body)
+            hits = response.get('hits', {})
+
+            return {
+                'total': hits.get('total', {}).get('value', 0),
+                'hits': [
+                    {
+                        **hit['_source'],
+                        '_score': hit.get('_score'),
+                        '_highlight': hit.get('highlight', {})
+                    }
+                    for hit in hits.get('hits', [])
+                ],
+                'took': response.get('took', 0)
+            }
+        except Exception as e:
+            print(f"Error searching comments: {e}")
+            raise
+
+    def get_document_count(self, tenant_id: str) -> int:
+        """
+        Get total document count for a tenant.
+
+        Args:
+            tenant_id: Tenant identifier
+
+        Returns:
+            Number of documents in the index
+        """
+        index_name = self.get_index_name(tenant_id)
+        try:
+            response = self.client.count(index=index_name)
+            return response.get('count', 0)
+        except Exception as e:
+            if "index_not_found" in str(e).lower():
+                return 0
+            print(f"Error getting document count: {e}")
+            raise
+
+    def refresh_index(self, tenant_id: str) -> bool:
+        """
+        Manually refresh an index to make documents searchable immediately.
+
+        Args:
+            tenant_id: Tenant identifier
+
+        Returns:
+            True if successful
+        """
+        index_name = self.get_index_name(tenant_id)
+        try:
+            self.client.indices.refresh(index=index_name)
+            return True
+        except Exception as e:
+            print(f"Error refreshing index: {e}")
+            raise
+
+
+# Singleton instance
+_opensearch_service: Optional[OpenSearchService] = None
+
+
+def get_opensearch_service() -> OpenSearchService:
+    """Get or create OpenSearch service singleton."""
+    global _opensearch_service
+    if _opensearch_service is None:
+        _opensearch_service = OpenSearchService()
+    return _opensearch_service

@@ -97,13 +97,30 @@ class Config(BaseConfig):
     JWT_EXPIRE_MINUTES: int = 60 * 24
     GEMINI_API_KEY: str = "your_gemini_api_key_here"
     
-    # AWS S3 Configuration
-    AWS_ACCESS_KEY_ID: str = "YOUR_AWS_ACCESS_KEY_ID_HERE"
-    AWS_SECRET_ACCESS_KEY: str = "YOUR_AWS_SECRET_ACCESS_KEY_HERE"
-    AWS_S3_ACCESS_KEY_ID: str = "YOUR_AWS_ACCESS_KEY_ID_HERE"
-    AWS_S3_SECRET_ACCESS_KEY: str = "YOUR_AWS_SECRET_ACCESS_KEY_HERE"
-    AWS_S3_BUCKET_REGION: str = "ap-southeast-1"  # Fixed region - ap-southeast-7 doesn't exist
-    AWS_S3_BUCKET_NAME: str = "demo-bucket-cmrs"
+    # AWS S3 Configuration (load from environment)
+    AWS_ACCESS_KEY_ID: Optional[str] = None
+    AWS_SECRET_ACCESS_KEY: Optional[str] = None
+    AWS_S3_ACCESS_KEY_ID: Optional[str] = None
+    AWS_S3_SECRET_ACCESS_KEY: Optional[str] = None
+    AWS_S3_BUCKET_REGION: str = "ap-southeast-1"
+    AWS_S3_BUCKET_NAME: str = ""
+
+    # OpenSearch Configuration
+    OPENSEARCH_HOST: str = "localhost"
+    OPENSEARCH_PORT: int = 9200
+    OPENSEARCH_USE_SSL: bool = False
+    OPENSEARCH_VERIFY_CERTS: bool = False
+    OPENSEARCH_USERNAME: Optional[str] = None
+    OPENSEARCH_PASSWORD: Optional[str] = None
+    OPENSEARCH_INDEX_PREFIX: str = "cmrs"
+    OPENSEARCH_ENABLED: bool = True
+
+    @computed_field
+    @property
+    def opensearch_hosts(self) -> list:
+        """Construct OpenSearch hosts list."""
+        protocol = "https" if self.OPENSEARCH_USE_SSL else "http"
+        return [f"{protocol}://{self.OPENSEARCH_HOST}:{self.OPENSEARCH_PORT}"]
 
 
 config: Config = Config()

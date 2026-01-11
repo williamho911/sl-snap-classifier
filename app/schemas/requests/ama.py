@@ -15,3 +15,7 @@ class AmaRequest(BaseModel):
     answerStyles: List[str] = ["CMRS Guidelines"]  # Multi-select support
     maxWorkersKey: str = "Default 10x"
     enableDynamicThinking: bool = True  # Dynamic thinking budget control
+
+    # Chat history support (optional - for persisting conversations)
+    chatId: Optional[str] = None  # If provided, append to existing chat
+    userId: Optional[str] = None  # Required for chat history feature

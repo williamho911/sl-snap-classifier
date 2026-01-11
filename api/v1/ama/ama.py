@@ -39,30 +39,87 @@ async def ask_question(request: AmaRequest):
     """
     AMA Celery-based processing endpoint
     Line-by-line implementation of cmrs-poc /api/ask-using-celery endpoint
+
+    Now supports chat history persistence:
+    - If userId is provided, chat history will be saved
+    - If chatId is provided, appends to existing chat
+    - If chatId is not provided, creates a new chat
     """
     try:
         # Load Redis components lazily when first needed
         _lazy_load_redis_components()
-        
+
         if not REDIS_AVAILABLE:
             raise HTTPException(status_code=503, detail="Redis/Celery not available")
-        
+
         # Generate unique query ID
         query_id = str(uuid.uuid4())
-        
+
         # Extract filters from request (production format)
         filters = request.context.get('filters', {}) if request.context else {}
         history = request.history if hasattr(request, 'history') and request.history else []
-        
+
         # Clean filters - remove unwanted categories and products
         if 'categories' in filters and isinstance(filters['categories'], list):
             unwanted_categories = {"None", "Unsure", "Irrelevant"}
             filters['categories'] = [cat for cat in filters['categories'] if cat not in unwanted_categories]
-        
+
         if 'products' in filters and isinstance(filters['products'], list):
             unwanted_products = {"HASE Bank", "None"}
             filters['products'] = [prod for prod in filters['products'] if prod not in unwanted_products]
-        
+
+        # Chat history support
+        chat_id = request.chatId
+        user_id = request.userId
+        message_sequence = 1
+        user_message_id = None
+
+        # Debug logging for chat history params
+        print(f"[AMA] 🔍 Request chat history params: chatId={chat_id}, userId={user_id}")
+
+        if user_id:
+            from core.services.chat_service import get_chat_service
+            chat_service = get_chat_service()
+
+            if chat_id:
+                # Continuing existing chat - load history from database
+                print(f"[AMA] Continuing chat {chat_id} for user {user_id}")
+
+                # Get next sequence number
+                message_sequence = await chat_service.get_next_sequence(chat_id)
+                print(f"[AMA] 📊 Got next sequence: {message_sequence}")
+
+                # Load chat history from database (overrides request history)
+                db_history = await chat_service.get_chat_history(chat_id)
+                if db_history:
+                    history = db_history
+                    print(f"[AMA] Loaded {len(history)} messages from chat history")
+            else:
+                # New chat - create it with first question as title
+                print(f"[AMA] Creating new chat for user {user_id}")
+                chat_id = await chat_service.create_chat(
+                    user_id=user_id,
+                    title=request.question,
+                    model=request.model,
+                    filters=filters
+                )
+                print(f"[AMA] Created chat {chat_id}")
+
+            # Save user message immediately
+            user_message_id = await chat_service.add_message(
+                chat_id=chat_id,
+                role='user',
+                content=request.question,
+                sequence=message_sequence
+            )
+            print(f"[AMA] Saved user message {user_message_id} (seq={message_sequence})")
+
+            # Increment sequence for assistant message
+            message_sequence += 1
+            print(f"[AMA] 📤 Will pass to Celery: chat_id={chat_id}, message_sequence={message_sequence}, user_id={user_id}")
+        else:
+            print(f"[AMA] ⚠️ No userId provided - chat history will NOT be saved! chatId={chat_id}")
+
         # Queue the processing task in Celery with production parameters
         from worker.tasks.ama import process_rag_with_celery
         task = process_rag_with_celery.delay(
@@ -75,12 +132,16 @@ async def ask_question(request: AmaRequest):
             include_thinking=request.includeThinking,
             history=history,
             max_workers_key=request.maxWorkersKey,
-            enable_dynamic_thinking=request.enableDynamicThinking  # Dynamic thinking budget
+            enable_dynamic_thinking=request.enableDynamicThinking,  # Dynamic thinking budget
+            # Chat history params (for saving assistant response)
+            chat_id=chat_id,
+            message_sequence=message_sequence,
+            user_id=user_id
         )
-        
+
         # Store query status in Redis
         await stream_manager.set_query_status(
-            query_id, 
+            query_id,
             'queued',
             task_id=task.id,
             question=request.question,
@@ -88,8 +149,8 @@ async def ask_question(request: AmaRequest):
             answer_style=request.answerStyle,
             created_at=time.time()
         )
-        
-        return {
+
+        response = {
             "query_id": query_id,
             "task_id": task.id,
             "status": "queued",
@@ -99,9 +160,18 @@ async def ask_question(request: AmaRequest):
             "answer_style": request.answerStyle,
             "filters": filters
         }
-        
+
+        # Include chat info in response if chat history is enabled
+        if chat_id:
+            response["chat_id"] = chat_id
+        if user_message_id:
+            response["message_id"] = user_message_id
+
+        return response
+
     except Exception as e:
         print(f"❌ Error in AMA ask endpoint: {e}")
+        traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Failed to queue processing: {str(e)}")
 
 

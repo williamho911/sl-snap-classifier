@@ -68,13 +68,37 @@ def get_sqlite_connection():
 
 
 def parse_json_safe(value: str) -> Optional[Any]:
-    """Safely parse JSON string, return None on failure."""
+    """Safely parse JSON or Python dict string, return None on failure."""
     if not value:
         return None
     try:
+        # First try standard JSON
         return json.loads(value)
     except (json.JSONDecodeError, TypeError):
+        pass
+
+    # Try parsing as Python literal (handles single quotes)
+    try:
+        import ast
+        return ast.literal_eval(value)
+    except (ValueError, SyntaxError):
+        pass
+
+    return None
+
+
+def ensure_array_format(data: Any) -> Optional[list]:
+    """
+    Ensure data is in array format for consistent storage.
+    Wraps single objects in an array: {...} -> [{...}]
+    """
+    if data is None:
         return None
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        return [data]
+    return None
 
 
 def parse_datetime_safe(value: str) -> Optional[datetime]:
@@ -216,6 +240,7 @@ def create_datasets_in_postgres(pg_conn, dataset_names: List[str]) -> Dict[str, 
 def check_has_error(row: Dict[str, Any]) -> tuple:
     """
     Check if the row has errors and return (has_error, error_message).
+    Uses parse_json_safe to handle both JSON and Python dict formats.
     """
     errors = []
 
@@ -223,24 +248,21 @@ def check_has_error(row: Dict[str, Any]) -> tuple:
     if not row.get('comment_message') or str(row.get('comment_message', '')).strip() == '':
         errors.append("Missing comment_message")
 
-    # Check for invalid JSON fields
-    try:
-        if row.get('category_classification'):
-            json.loads(row['category_classification']) if isinstance(row['category_classification'], str) else None
-    except json.JSONDecodeError:
-        errors.append("Invalid category_classification JSON")
+    # Check for invalid JSON/dict fields using parse_json_safe (handles both formats)
+    if row.get('category_classification'):
+        parsed = parse_json_safe(row['category_classification'])
+        if parsed is None:
+            errors.append("Invalid category_classification format")
 
-    try:
-        if row.get('sentiment_classification'):
-            json.loads(row['sentiment_classification']) if isinstance(row['sentiment_classification'], str) else None
-    except json.JSONDecodeError:
-        errors.append("Invalid sentiment_classification JSON")
+    if row.get('sentiment_classification'):
+        parsed = parse_json_safe(row['sentiment_classification'])
+        if parsed is None:
+            errors.append("Invalid sentiment_classification format")
 
-    try:
-        if row.get('product_classification'):
-            json.loads(row['product_classification']) if isinstance(row['product_classification'], str) else None
-    except json.JSONDecodeError:
-        errors.append("Invalid product_classification JSON")
+    if row.get('product_classification'):
+        parsed = parse_json_safe(row['product_classification'])
+        if parsed is None:
+            errors.append("Invalid product_classification format")
 
     if errors:
         return True, "; ".join(errors)
@@ -264,6 +286,11 @@ def transform_row(row: Dict[str, Any], dataset_map: Dict[str, str], row_number: 
     category_classification = parse_json_safe(row.get('category_classification'))
     sentiment_classification = parse_json_safe(row.get('sentiment_classification'))
     product_classification = parse_json_safe(row.get('product_classification'))
+
+    # Normalize to array format: {...} -> [{...}]
+    category_classification = ensure_array_format(category_classification)
+    sentiment_classification = ensure_array_format(sentiment_classification)
+    product_classification = ensure_array_format(product_classification)
 
     # Skip rows where any classification field is empty
     if not category_classification or not sentiment_classification or not product_classification:

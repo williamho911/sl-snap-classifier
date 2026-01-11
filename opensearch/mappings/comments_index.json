@@ -1,0 +1,149 @@
+{
+  "settings": {
+    "index": {
+      "number_of_shards": 3,
+      "number_of_replicas": 1,
+      "refresh_interval": "5s",
+      "max_result_window": 100000
+    },
+    "analysis": {
+      "analyzer": {
+        "cjk_standard_analyzer": {
+          "type": "custom",
+          "tokenizer": "standard",
+          "filter": [
+            "lowercase",
+            "cjk_width",
+            "cjk_bigram"
+          ]
+        }
+      }
+    }
+  },
+  "mappings": {
+    "properties": {
+      "id": {
+        "type": "keyword",
+        "doc_values": true
+      },
+      "dataset_id": {
+        "type": "keyword",
+        "doc_values": true
+      },
+      "dataset_name": {
+        "type": "keyword",
+        "doc_values": true
+      },
+      "uid": {
+        "type": "keyword",
+        "doc_values": true
+      },
+      "comment_id": {
+        "type": "keyword",
+        "doc_values": true
+      },
+
+      "comment_message": {
+        "type": "text",
+        "analyzer": "cjk_standard_analyzer",
+        "fields": {
+          "keyword": {
+            "type": "keyword",
+            "ignore_above": 512
+          }
+        }
+      },
+      "original_post_title": {
+        "type": "text",
+        "analyzer": "cjk_standard_analyzer",
+        "fields": {
+          "keyword": {
+            "type": "keyword",
+            "ignore_above": 256
+          }
+        }
+      },
+
+      "comment_date": {
+        "type": "date",
+        "format": "strict_date_optional_time||epoch_millis||yyyy-MM-dd HH:mm:ss||yyyy-MM-dd"
+      },
+
+      "commenter_name": {
+        "type": "keyword",
+        "doc_values": true,
+        "null_value": "Unknown"
+      },
+      "country": {
+        "type": "keyword",
+        "doc_values": true
+      },
+
+      "brand_name": {
+        "type": "keyword",
+        "doc_values": true
+      },
+      "main_sentiment": {
+        "type": "keyword",
+        "doc_values": true
+      },
+      "main_category": {
+        "type": "keyword",
+        "doc_values": true
+      },
+      "main_product": {
+        "type": "keyword",
+        "doc_values": true
+      },
+
+      "sentiment_scores": {
+        "type": "object",
+        "properties": {
+          "Positive": {
+            "type": "float"
+          },
+          "Neutral": {
+            "type": "float"
+          },
+          "Negative": {
+            "type": "float"
+          }
+        }
+      },
+
+      "original_sentiment": {
+        "type": "keyword",
+        "doc_values": true
+      },
+      "row_number": {
+        "type": "integer"
+      },
+
+      "chunk": {
+        "type": "object",
+        "enabled": false
+      },
+      "category_classification": {
+        "type": "object",
+        "enabled": false
+      },
+      "product_classification": {
+        "type": "object",
+        "enabled": false
+      },
+      "sentiment_classification": {
+        "type": "object",
+        "enabled": false
+      },
+
+      "created_at": {
+        "type": "date",
+        "format": "strict_date_optional_time||epoch_millis"
+      },
+      "updated_at": {
+        "type": "date",
+        "format": "strict_date_optional_time||epoch_millis"
+      }
+    }
+  }
+}
