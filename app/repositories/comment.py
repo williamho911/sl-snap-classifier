@@ -273,7 +273,7 @@ class CommentRepository(BaseRepository[Comment]):
             'offset': offset,
             'has_more': (offset + limit) < total_count
         }
-    
+
     def _parse_json_field(self, value) -> Optional[dict]:
         """Parse JSON field with error handling."""
         if pd.isna(value) or value is None or value == '':
@@ -343,7 +343,7 @@ class CommentRepository(BaseRepository[Comment]):
             max_sentiment = max(sentiment_scores, key=lambda k: sentiment_scores.get(k, 0))
             if max_sentiment in allowed:
                 item['main_sentiment'] = max_sentiment
-    
+
     def _parse_brand_name(self, value) -> Optional[List[str]]:
         """
         Parse brand_name field from comma-separated string to array.
@@ -381,25 +381,25 @@ class CommentRepository(BaseRepository[Comment]):
         """Parse datetime field with error handling."""
         if pd.isna(value) or value is None:
             return None
-            
+
         if isinstance(value, datetime):
             return value
-            
+
         if isinstance(value, pd.Timestamp):
             return value.to_pydatetime()
-            
+
         if isinstance(value, str):
             try:
                 # Try to parse string datetime
                 return pd.to_datetime(value).to_pydatetime()
             except (ValueError, TypeError):
                 return None
-        
+
         return None
-    
+
     async def get_by_brand_and_country(
-        self, 
-        brand_name: str, 
+        self,
+        brand_name: str,
         country: str,
         limit: int = 100
     ) -> List[Comment]:
@@ -408,32 +408,32 @@ class CommentRepository(BaseRepository[Comment]):
             Comment.brand_name == brand_name,
             Comment.country == country
         ).order_by(Comment.created_at.desc()).limit(limit)
-        
+
         result = await self.session.execute(query)
         return result.scalars().all()
-    
+
     async def count_by_brand(self, brand_name: str) -> int:
         """Count comments for a specific brand."""
         query = select(Comment).filter(Comment.brand_name == brand_name)
         result = await self.session.execute(query)
         return len(result.scalars().all())
-    
+
     async def get_classification_stats(self, brand_name: Optional[str] = None) -> dict:
         """Get classification statistics."""
         query = select(Comment)
         if brand_name:
             query = query.filter(Comment.brand_name == brand_name)
-            
+
         result = await self.session.execute(query)
         comments = result.scalars().all()
-        
+
         # Calculate statistics
         total_comments = len(comments)
-        
+
         # Category distribution
         categories = {}
         sentiments = {}
-        
+
         for comment in comments:
             # Count categories
             if comment.category_classification:
@@ -444,7 +444,7 @@ class CommentRepository(BaseRepository[Comment]):
                 elif isinstance(category_data, dict):
                     category_name = category_data.get('category_name', 'Unknown')
                     categories[category_name] = categories.get(category_name, 0) + 1
-            
+
             # Count sentiments
             if comment.sentiment_classification:
                 sentiment_data = comment.sentiment_classification
@@ -454,7 +454,7 @@ class CommentRepository(BaseRepository[Comment]):
                 elif isinstance(sentiment_data, dict):
                     main_sentiment = sentiment_data.get('main_sentiment', 'Unknown')
                     sentiments[main_sentiment] = sentiments.get(main_sentiment, 0) + 1
-        
+
         return {
             'total_comments': total_comments,
             'category_distribution': categories,
@@ -984,6 +984,14 @@ class CommentRepository(BaseRepository[Comment]):
         """
         from sqlalchemy import text
 
+        # Parse and adjust dates for inclusive filtering
+        end_date = self._parse_date(filters.get('end_date')) if filters else None
+        if end_date and isinstance(end_date, datetime) and end_date.hour == 0 and end_date.minute == 0 and end_date.second == 0:
+            # Adjust to end of day (23:59:59) for inclusive filtering
+            end_date = end_date.replace(hour=23, minute=59, second=59)
+
+        start_date = self._parse_date(filters.get('start_date')) if filters else None
+
         # Build WHERE clause for filters
         where_conditions = ["1=1"]
         params = {}
@@ -1026,10 +1034,10 @@ class CommentRepository(BaseRepository[Comment]):
                 params['products'] = filters['products']
             if filters.get('start_date'):
                 where_conditions.append("c.comment_date >= :start_date")
-                params['start_date'] = filters['start_date']
+                params['start_date'] = start_date
             if filters.get('end_date'):
                 where_conditions.append("c.comment_date <= :end_date")
-                params['end_date'] = filters['end_date']
+                params['end_date'] = end_date
 
         where_clause = " AND ".join(where_conditions)
 
