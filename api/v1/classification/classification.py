@@ -795,18 +795,14 @@ async def get_job_results(job_id: str):
             try:
                 # Get some basic stats from the database
                 brand_name = result_data.get('brand_name', 'BRAND')
-                
-                # Create database session to get stats
-                async def get_db_stats():
-                    async for session in get_session():
-                        comment_repository = CommentRepository(Comment, session)
-                        stats = await comment_repository.get_classification_stats(brand_name)
-                        return stats
-                
-                import asyncio
-                db_stats = asyncio.run(get_db_stats())
-                response['database_stats'] = db_stats
-                
+
+                # Get database session and fetch stats
+                async for session in get_session():
+                    comment_repository = CommentRepository(Comment, session)
+                    db_stats = await comment_repository.get_classification_stats(brand_name)
+                    response['database_stats'] = db_stats
+                    break
+
             except Exception as db_error:
                 logger.warning(f"Could not fetch database stats: {str(db_error)}")
                 response['database_stats'] = {"error": "Could not fetch stats"}
