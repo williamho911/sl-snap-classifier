@@ -666,26 +666,98 @@ async def queue_s3_classification(
 async def get_job_status(job_id: str):
     """
     Get the current status of a classification job.
-    
+    First checks the database, falls back to Redis (Celery) if not found.
+
     Args:
         job_id: Celery task ID
-        
+
     Returns:
         Dict with job status and progress information
     """
     try:
+        from app.repositories.classification_job import ClassificationJobRepository
+        from app.models.classification_job import ClassificationJob
+
+        # First, try to get job status from database
+        async for session in get_session():
+            job_repo = ClassificationJobRepository(ClassificationJob, session)
+            db_job = await job_repo.find_by_celery_task_id(job_id)
+
+            if db_job:
+                # Found in database - return persisted status
+                response = {
+                    "job_id": job_id,
+                    "status": db_job.status,
+                    "source": "database",
+                    "timestamp": pd.Timestamp.now().isoformat()
+                }
+
+                if db_job.status in ['PENDING']:
+                    response.update({
+                        "message": "Job is waiting to be processed",
+                        "progress": 0
+                    })
+                elif db_job.status in ['STARTED', 'PROGRESS']:
+                    response.update({
+                        "message": f"Processing... {db_job.progress_percentage}% complete",
+                        "progress": db_job.progress_percentage,
+                        "progress_details": {
+                            "total_rows": db_job.total_rows,
+                            "processed_rows": db_job.processed_rows,
+                            "remaining_rows": max(0, (db_job.total_rows or 0) - (db_job.processed_rows or 0)),
+                            "progress_percentage": db_job.progress_percentage,
+                            "current_batch": db_job.current_batch
+                        },
+                        "statistics": {
+                            "total_saved_comments": db_job.total_saved_comments,
+                            "total_batches_processed": db_job.current_batch
+                        }
+                    })
+                elif db_job.status == 'SUCCESS':
+                    response.update({
+                        "message": "Job completed successfully",
+                        "progress": 100,
+                        "progress_details": {
+                            "total_rows": db_job.total_rows,
+                            "processed_rows": db_job.processed_rows,
+                            "remaining_rows": 0,
+                            "progress_percentage": 100
+                        },
+                        "statistics": {
+                            "total_saved_comments": db_job.total_saved_comments,
+                            "total_batches_processed": db_job.total_batches,
+                            "processing_time_seconds": db_job.processing_time_seconds,
+                            "brand_name": db_job.brand_name,
+                            "country": db_job.country
+                        }
+                    })
+                elif db_job.status == 'FAILURE':
+                    response.update({
+                        "message": "Job failed",
+                        "error": db_job.error_message,
+                        "progress": -1
+                    })
+                else:
+                    response.update({
+                        "message": f"Job status: {db_job.status}"
+                    })
+
+                return response
+            break
+
+        # Not found in database - fall back to Redis (Celery)
         from worker.tasks.classification import classify_s3_file_task
         from celery.result import AsyncResult
-        
-        # Get task result
+
         task_result = AsyncResult(job_id, app=classify_s3_file_task.app)
-        
+
         response = {
             "job_id": job_id,
             "status": task_result.status,
+            "source": "redis",
             "timestamp": pd.Timestamp.now().isoformat()
         }
-        
+
         if task_result.status == 'PENDING':
             response.update({
                 "message": "Job is waiting to be processed",
@@ -697,7 +769,7 @@ async def get_job_status(job_id: str):
             processed_rows = info.get('total_processed_rows', 0)
             remaining_rows = info.get('remaining_rows', 0)
             progress_percentage = info.get('progress_percentage', 0)
-            
+
             response.update({
                 "message": info.get('status', 'Processing...'),
                 "progress_details": {
@@ -714,11 +786,11 @@ async def get_job_status(job_id: str):
                     "total_saved_comments": info.get('total_saved_comments', 0),
                     "total_batches_processed": info.get('current', 0)
                 },
-                "progress": progress_percentage  # For backward compatibility
+                "progress": progress_percentage
             })
         elif task_result.status == 'SUCCESS':
             result_data = task_result.result or {}
-            
+
             response.update({
                 "message": "Job completed successfully",
                 "progress": 100,
@@ -748,9 +820,9 @@ async def get_job_status(job_id: str):
                 "message": f"Job status: {task_result.status}",
                 "info": task_result.info
             })
-        
+
         return response
-        
+
     except Exception as e:
         logger.error(f"Error getting job status: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Failed to get job status: {str(e)}")
@@ -760,43 +832,100 @@ async def get_job_status(job_id: str):
 async def get_job_results(job_id: str):
     """
     Get the results of a completed classification job.
-    
+    First checks the database, falls back to Redis (Celery) if not found.
+
     Args:
         job_id: Celery task ID
-        
+
     Returns:
         Dict with detailed job results and statistics
     """
     try:
+        from app.repositories.classification_job import ClassificationJobRepository
+        from app.models.classification_job import ClassificationJob
+
+        # First, try to get job from database
+        async for session in get_session():
+            job_repo = ClassificationJobRepository(ClassificationJob, session)
+            db_job = await job_repo.find_by_celery_task_id(job_id)
+
+            if db_job:
+                # Found in database - return persisted results
+                logger.info(f"Found job {job_id} in database with status: {db_job.status}")
+
+                if db_job.status not in ['SUCCESS', 'FAILURE']:
+                    # Job still running - return current progress
+                    return {
+                        "job_id": job_id,
+                        "status": db_job.status,
+                        "source": "database",
+                        "progress_percentage": db_job.progress_percentage,
+                        "processed_rows": db_job.processed_rows,
+                        "total_rows": db_job.total_rows,
+                        "message": f"Job is still {db_job.status.lower()}"
+                    }
+
+                if db_job.status == 'FAILURE':
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Job failed: {db_job.error_message}"
+                    )
+
+                # Job completed successfully - return full results
+                response = {
+                    "job_id": job_id,
+                    "status": db_job.status,
+                    "source": "database",
+                    "completion_timestamp": db_job.completed_at.isoformat() if db_job.completed_at else None,
+                    "started_at": db_job.started_at.isoformat() if db_job.started_at else None,
+                    "processing_time_seconds": db_job.processing_time_seconds,
+                    "results": db_job.results or {
+                        "total_rows": db_job.total_rows,
+                        "total_processed_rows": db_job.processed_rows,
+                        "total_saved_comments": db_job.total_saved_comments,
+                        "total_batches_processed": db_job.total_batches,
+                        "brand_name": db_job.brand_name,
+                        "country": db_job.country,
+                        "validation_summary": db_job.validation_summary
+                    }
+                }
+
+                # Add validation summary if available
+                if db_job.validation_summary:
+                    response['results']['validation_summary'] = db_job.validation_summary
+
+                return response
+            break
+
+        # Not found in database - fall back to Redis (Celery)
+        logger.info(f"Job {job_id} not found in database, checking Redis")
         from worker.tasks.classification import classify_s3_file_task
         from celery.result import AsyncResult
-        
-        # Get task result
+
         task_result = AsyncResult(job_id, app=classify_s3_file_task.app)
-        
+
         if task_result.status != 'SUCCESS':
             raise HTTPException(
-                status_code=400, 
+                status_code=400,
                 detail=f"Job is not completed successfully. Status: {task_result.status}"
             )
-        
+
         result_data = task_result.result
-        
+
         # Add additional metadata
         response = {
             "job_id": job_id,
             "status": task_result.status,
+            "source": "redis",
             "completion_timestamp": pd.Timestamp.now().isoformat(),
             "results": result_data
         }
-        
+
         # If data was saved to database, get some statistics
         if result_data.get('saved_to_database') and result_data.get('total_saved_comments', 0) > 0:
             try:
-                # Get some basic stats from the database
                 brand_name = result_data.get('brand_name', 'BRAND')
 
-                # Get database session and fetch stats
                 async for session in get_session():
                     comment_repository = CommentRepository(Comment, session)
                     db_stats = await comment_repository.get_classification_stats(brand_name)
@@ -806,9 +935,9 @@ async def get_job_results(job_id: str):
             except Exception as db_error:
                 logger.warning(f"Could not fetch database stats: {str(db_error)}")
                 response['database_stats'] = {"error": "Could not fetch stats"}
-        
+
         return response
-        
+
     except HTTPException:
         raise
     except Exception as e:

@@ -7,6 +7,7 @@ from typing import Optional, Dict, Any
 from celery import current_task
 import traceback
 import logging
+import asyncio
 
 from worker import celery_app
 from core.services.s3_client import S3Client
@@ -15,12 +16,110 @@ from core.config import config
 from app.repositories.comment import CommentRepository
 from app.repositories.dataset import DatasetRepository
 from app.repositories.column_mapping import ColumnMappingRepository
+from app.repositories.classification_job import ClassificationJobRepository
 from core.database import get_session
 from app.models.comment import Comment
 from app.models.dataset import Dataset
 from app.models.column_mapping import ColumnMapping
+from app.models.classification_job import ClassificationJob
 
 logger = logging.getLogger(__name__)
+
+
+def _get_db_session():
+    """Create a new database engine and session for Celery worker."""
+    from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
+    from sqlalchemy.orm import sessionmaker
+
+    engine = create_async_engine(config.database_url, echo=False)
+    async_session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    return engine, async_session
+
+
+def _run_async(coro):
+    """Run async coroutine in a new event loop (safe for Celery workers)."""
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        return loop.run_until_complete(coro)
+    finally:
+        loop.close()
+
+
+async def _create_job_record(
+    celery_task_id: str,
+    s3_file_key: str,
+    dataset_name: Optional[str],
+    batch_size: int,
+    save_to_database: bool
+):
+    """Create a classification job record in the database."""
+    engine, async_session = _get_db_session()
+    try:
+        async with async_session() as session:
+            job_repo = ClassificationJobRepository(ClassificationJob, session)
+            job = await job_repo.create_job(
+                celery_task_id=celery_task_id,
+                s3_file_key=s3_file_key,
+                dataset_name=dataset_name,
+                batch_size=batch_size,
+                save_to_database=save_to_database
+            )
+            return job
+    finally:
+        await engine.dispose()
+
+
+async def _update_job_started(celery_task_id: str, total_rows: int = 0):
+    """Mark job as started in the database."""
+    engine, async_session = _get_db_session()
+    try:
+        async with async_session() as session:
+            job_repo = ClassificationJobRepository(ClassificationJob, session)
+            return await job_repo.mark_started(celery_task_id, total_rows)
+    finally:
+        await engine.dispose()
+
+
+async def _update_job_progress(
+    celery_task_id: str,
+    current_batch: int,
+    processed_rows: int,
+    total_rows: int,
+    total_saved_comments: int = 0
+):
+    """Update job progress in the database."""
+    engine, async_session = _get_db_session()
+    try:
+        async with async_session() as session:
+            job_repo = ClassificationJobRepository(ClassificationJob, session)
+            return await job_repo.update_progress(
+                celery_task_id, current_batch, processed_rows, total_rows, total_saved_comments
+            )
+    finally:
+        await engine.dispose()
+
+
+async def _mark_job_completed(celery_task_id: str, results: dict):
+    """Mark job as completed in the database."""
+    engine, async_session = _get_db_session()
+    try:
+        async with async_session() as session:
+            job_repo = ClassificationJobRepository(ClassificationJob, session)
+            return await job_repo.mark_completed(celery_task_id, results)
+    finally:
+        await engine.dispose()
+
+
+async def _mark_job_failed(celery_task_id: str, error_message: str):
+    """Mark job as failed in the database."""
+    engine, async_session = _get_db_session()
+    try:
+        async with async_session() as session:
+            job_repo = ClassificationJobRepository(ClassificationJob, session)
+            return await job_repo.mark_failed(celery_task_id, error_message)
+    finally:
+        await engine.dispose()
 
 
 def apply_column_mapping(df: pd.DataFrame, column_mapping: Dict[str, str]) -> pd.DataFrame:
@@ -217,6 +316,23 @@ def classify_s3_file_task(
         Dict with processing results and statistics
     """
     try:
+        # Get the Celery task ID
+        celery_task_id = current_task.request.id
+        logger.info(f"Starting classification task: {celery_task_id}")
+
+        # Create job record in database
+        try:
+            _run_async(_create_job_record(
+                celery_task_id=celery_task_id,
+                s3_file_key=s3_file_key,
+                dataset_name=dataset_name,
+                batch_size=batch_size,
+                save_to_database=save_to_database
+            ))
+            logger.info(f"Created job record in database for task: {celery_task_id}")
+        except Exception as job_error:
+            logger.warning(f"Failed to create job record: {str(job_error)}")
+
         # Update task state to PROGRESS
         current_task.update_state(
             state='PROGRESS',
@@ -268,6 +384,12 @@ def classify_s3_file_task(
             if total_rows is None:
                 total_rows = batch_info.get('total_rows', 0)
                 logger.info(f"Total rows in file: {total_rows}")
+
+                # Mark job as started in database
+                try:
+                    _run_async(_update_job_started(celery_task_id, total_rows))
+                except Exception as job_error:
+                    logger.warning(f"Failed to update job started status: {str(job_error)}")
             
             # Extract brand_name and country from the first batch (for prompts)
             # Also collect all unique brands across all batches
@@ -476,7 +598,15 @@ def classify_s3_file_task(
                         'current_batch_size': len(batch_results)
                     }
                 )
-                
+
+                # Update job progress in database
+                try:
+                    _run_async(_update_job_progress(
+                        celery_task_id, batch_count, total_processed_rows, total_rows, total_saved_comments
+                    ))
+                except Exception as job_error:
+                    logger.warning(f"Failed to update job progress: {str(job_error)}")
+
                 # If only processing first batch, break
                 if not process_all_batches:
                     logger.info(f"Processing only first batch as requested")
@@ -517,8 +647,11 @@ def classify_s3_file_task(
         result = {
             'status': 'SUCCESS',
             'message': f'Successfully processed {batch_count} batches',
+            'batches_processed': batch_count,
             'total_batches_processed': batch_count,
+            'total_rows': total_rows,
             'total_rows_classified': len(final_results),
+            'total_processed_rows': total_processed_rows,
             'total_saved_comments': total_saved_comments,
             'brand_name': ', '.join(sorted(all_brands)) if all_brands else brand_name,
             'country': country,
@@ -530,6 +663,13 @@ def classify_s3_file_task(
             'validation_summary': validation_summary
         }
 
+        # Mark job as completed in database
+        try:
+            _run_async(_mark_job_completed(celery_task_id, result))
+            logger.info(f"Marked job as completed in database: {celery_task_id}")
+        except Exception as job_error:
+            logger.warning(f"Failed to mark job as completed: {str(job_error)}")
+
         logger.info(f"S3 Classification Task Completed: {result}")
         return result
         
@@ -537,7 +677,15 @@ def classify_s3_file_task(
         # Log full traceback for debugging
         error_traceback = traceback.format_exc()
         logger.error(f"S3 classification task failed: {str(e)}\n{error_traceback}")
-        
+
+        # Mark job as failed in database
+        try:
+            celery_task_id = current_task.request.id
+            _run_async(_mark_job_failed(celery_task_id, str(e)))
+            logger.info(f"Marked job as failed in database: {celery_task_id}")
+        except Exception as job_error:
+            logger.warning(f"Failed to mark job as failed: {str(job_error)}")
+
         # Update task state to FAILURE with error details
         current_task.update_state(
             state='FAILURE',
@@ -547,5 +695,5 @@ def classify_s3_file_task(
                 'status': 'Task failed'
             }
         )
-        
+
         raise Exception(f"Classification task failed: {str(e)}")
