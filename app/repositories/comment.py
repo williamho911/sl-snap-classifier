@@ -65,7 +65,7 @@ class CommentRepository(BaseRepository[Comment]):
                 comment_message=str(row.get('comment_message', '')) if pd.notna(row.get('comment_message')) else None,
                 commenter_name=str(row.get('commenter_name', '')) if pd.notna(row.get('commenter_name')) else None,
                 comment_date=comment_date,
-                comment_id=int(row.get('comment_id')) if pd.notna(row.get('comment_id')) and row.get('comment_id') != '' else None,
+                comment_id=self._parse_comment_id(row.get('comment_id')),
                 country=str(row.get('country', '')) if pd.notna(row.get('country')) else None,
                 brand_name=brand_name,
                 category_classification=category_classification,
@@ -376,6 +376,40 @@ class CommentRepository(BaseRepository[Comment]):
         brands = [brand for brand in brands if brand]
 
         return brands if brands else None
+
+    def _parse_comment_id(self, value) -> Optional[int]:
+        """
+        Parse comment_id field, handling both numeric and non-numeric values.
+
+        Args:
+            value: Comment ID value from DataFrame (can be int, float, string, or None)
+
+        Returns:
+            Integer comment_id or None if not a valid integer
+        """
+        if pd.isna(value) or value is None or value == '':
+            return None
+
+        # If already an integer, return it
+        if isinstance(value, int):
+            return value
+
+        # If float, convert to int
+        if isinstance(value, float):
+            return int(value)
+
+        # Try to convert string to int
+        try:
+            # Handle string values
+            str_value = str(value).strip()
+            if not str_value:
+                return None
+            # Try to parse as int
+            return int(float(str_value))
+        except (ValueError, TypeError):
+            # If it's not a valid number (e.g., "UID00001"), return None
+            # The uid field will store the string identifier instead
+            return None
 
     def _parse_datetime(self, value) -> Optional[datetime]:
         """Parse datetime field with error handling."""
