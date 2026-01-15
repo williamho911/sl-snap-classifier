@@ -10,13 +10,19 @@ import random
 import time
 from typing import List, Dict, Any, Optional, Tuple
 from dotenv import load_dotenv
+import logging
 
 # New Google GenAI SDK imports (matching cmrs-poc)
 from google import genai
 from google.genai import types
 import google.api_core.exceptions
 
+from core.config import config
+from core.services.api_key_manager import APIKeyManager
+
 load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 # Database configuration
 UID_COLUMN = "uid"
@@ -97,14 +103,21 @@ The **Default answering style** and **Style guidelines** at the top are the base
 
 
 def get_google_client():
-    """Get initialized Google Gemini client using new SDK"""
+    """Get initialized Google Gemini client using new SDK with round-robin key rotation"""
     try:
-        gemini_api_key = os.getenv('GEMINI_API_KEY')
-        if gemini_api_key:
-            return genai.Client(api_key=gemini_api_key)
+        # Initialize API key manager as singleton
+        if not hasattr(get_google_client, '_api_key_manager'):
+            api_keys = config.gemini_api_keys
+            get_google_client._api_key_manager = APIKeyManager(api_keys, provider="gemini")
+
+        # Get next API key in round-robin order
+        api_key = get_google_client._api_key_manager.get_next_key()
+
+        if api_key:
+            return genai.Client(api_key=api_key)
         return None
     except Exception as e:
-        print(f"Error initializing Google client: {e}")
+        logger.error(f"Error initializing Google client: {e}")
         return None
 
 
@@ -175,7 +188,7 @@ def determine_model_complexity_and_route(user_query: str, chat_history: List[Dic
             requires_data = True
 
     except Exception as e:
-        print(f"Routing Error: {e}")
+        logger.error(f"Routing Error: {e}")
         complexity = "complex"  # Fail safe to most capable
         complexity_reason = "Routing error"
         data_reason = "Routing error"
@@ -200,10 +213,10 @@ async def process_chunk_with_ai(chunk_data: List[Dict[str, Any]], chunk_idx: int
             timeout=30
         )
     except asyncio.TimeoutError:
-        print(f"[CHUNK-{chunk_idx}] Timeout after 30 seconds (including retries)")
+        logger.error(f"[CHUNK-{chunk_idx}] Timeout after 30 seconds (including retries)")
         return f"Error processing chunk {chunk_idx + 1}: Timeout after retries"
     except Exception as e:
-        print(f"Chunk {chunk_idx} processing error: {e}")
+        logger.error(f"Chunk {chunk_idx} processing error: {e}")
         return f"Error processing chunk {chunk_idx + 1}: {str(e)}"
 
 
@@ -385,7 +398,7 @@ Analysis Segments:
         return response.text if response.text else "Unable to generate final synthesis."
 
     except Exception as e:
-        print(f"Synthesis error: {e}")
+        logger.error(f"Synthesis error: {e}")
         return f"Error in final synthesis: {str(e)}"
 
 

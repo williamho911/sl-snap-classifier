@@ -2,6 +2,7 @@ import os
 import json
 import csv
 import time
+import logging
 from datetime import datetime
 import threading
 import concurrent.futures
@@ -13,6 +14,9 @@ from google.genai import types
 import google.api_core.exceptions
 
 from core.config import config
+from core.services.api_key_manager import APIKeyManager
+
+logger = logging.getLogger(__name__)
 
 
 def get_google_client(api_key):
@@ -21,18 +25,25 @@ def get_google_client(api_key):
 
 
 class GeminiClient:
+    # Singleton instance of API key manager (shared across all GeminiClient instances)
+    _api_key_manager = None
+
     def __init__(self):
         # Load environment variables exactly as in notebook
         load_dotenv()
-        
-        gemini_api_key = config.GEMINI_API_KEY
-        if not gemini_api_key:
-            raise ValueError("GEMINI_API_KEY not found. Make sure it is set in your .env file or environment.")
-        
+
+        # Initialize API key manager if not already done
+        if GeminiClient._api_key_manager is None:
+            api_keys = config.gemini_api_keys
+            GeminiClient._api_key_manager = APIKeyManager(api_keys, provider="gemini")
+
+        # Get next API key in round-robin order
+        api_key = GeminiClient._api_key_manager.get_next_key()
+
         # The Gemini client is initialized here - exactly as in notebook
-        self.client = get_google_client(gemini_api_key)
+        self.client = get_google_client(api_key)
         self.MODEL_NAME = 'gemini-2.5-flash'
-        
+
         # Quotas for Gemini 2.5 Flash based on service tiers - exactly as in notebook
         # Source: https://ai.google.dev/gemini-api/docs/rate-limits
         self.MODEL_QUOTAS_BY_TIER = {
@@ -40,7 +51,7 @@ class GeminiClient:
             "tier_2": {"rpm": 2000, "rpd": 100000},
             "tier_3": {"rpm": 10000, "rpd": None},
         }
-        
+
         if not self.client:
             raise ConnectionError("Failed to initialize Google Gemini client.")
 
@@ -78,7 +89,7 @@ class GeminiClient:
             writer.writeheader()
 
         log_writer_lock = threading.Lock()
-        
+
         # Map internal classification names to the desired final CSV column names
         column_mapping = {
             "sentiment": "sentiment_classification",
@@ -101,7 +112,7 @@ class GeminiClient:
                         }
                         writer.writerow(row_to_write)
                 except Exception as e:
-                    print(f"\nError writing to log for uid {uid}: {e}")
+                    logger.error(f"Error writing to log for uid {uid}: {e}")
 
         def assemble_final_file():
             """Reads the entire log, processes it, and overwrites the final output file."""
@@ -122,11 +133,11 @@ class GeminiClient:
                     # Ensure 'uid' columns are the same type before merging
                     df_to_process['uid'] = df_to_process['uid'].astype(str)
                     pivoted_df['uid'] = pivoted_df['uid'].astype(str)
-                    
+
                     final_df = pd.merge(df_to_process, pivoted_df, on='uid', how='left')
                     final_df.to_csv(output_filename, index=False, encoding='utf-8')
             except Exception as e:
-                print(f"\nCould not update final file: {e}")
+                logger.error(f"Could not update final file: {e}")
 
         def process_single_task(row_data, prompt):
             """Processes a single row for a single classification task with retries."""
@@ -139,7 +150,7 @@ class GeminiClient:
                     return True, response_data, None
                 except google.api_core.exceptions.ResourceExhausted as e:
                     wait_time = (attempt + 1) * 10
-                    print(f"\nRate limit hit. Waiting {wait_time}s...")
+                    logger.warning(f"Rate limit hit. Waiting {wait_time}s...")
                     time.sleep(wait_time)
                 except Exception as e:
                     if attempt < 2: time.sleep(3)
@@ -150,12 +161,12 @@ class GeminiClient:
         initial_total_rows = len(df_to_process)
         total_tasks = initial_total_rows * len(classifications)
 
-        print(f"\n--- Starting Multi-Classification Pipeline ---")
-        print(f"Total rows: {initial_total_rows}, Total tasks: {total_tasks}")
-        print(f"Log file: {log_filename}")
-        print(f"Final output: {output_filename} (will be updated in real-time)")
-        print("-" * 30)
-        
+        logger.info(f"--- Starting Multi-Classification Pipeline ---")
+        logger.info(f"Total rows: {initial_total_rows}, Total tasks: {total_tasks}")
+        logger.info(f"Log file: {log_filename}")
+        logger.info(f"Final output: {output_filename} (will be updated in real-time)")
+        logger.info("-" * 30)
+
         # Create the initial empty output file so it exists from the start
         assemble_final_file()
 
@@ -164,8 +175,8 @@ class GeminiClient:
                 executor.submit(process_single_task, df_to_process.iloc[i], prompt): (df_to_process.iloc[i], name)
                 for i in range(initial_total_rows) for name, prompt in classifications.items()
             }
-            
-            print(f"✅ All {len(future_to_info)} tasks submitted. Waiting for completion...\n")
+
+            logger.info(f"✅ All {len(future_to_info)} tasks submitted. Waiting for completion...")
 
             for i, future in enumerate(concurrent.futures.as_completed(future_to_info), 1):
                 original_row, classification_name = future_to_info[future]
@@ -175,38 +186,38 @@ class GeminiClient:
                         append_to_log(original_row['uid'], classification_name, data_or_error)
                         total_tasks_successfully_processed += 1
                     else:
-                        print(f"\n❌ Error on row index {original_row.name} for '{classification_name}': {data_or_error}")
+                        logger.error(f"❌ Error on row index {original_row.name} for '{classification_name}': {data_or_error}")
                         append_to_log(original_row['uid'], classification_name, {"error": data_or_error})
-                    
+
                     # Update the final file after every single completed task
                     assemble_final_file()
 
                 except Exception as e:
-                    print(f"\nCritical error retrieving result for row index {original_row.name}, task '{classification_name}': {e}")
-                
+                    logger.error(f"Critical error retrieving result for row index {original_row.name}, task '{classification_name}': {e}")
+
                 progress_text = f"Progress: {i}/{total_tasks} tasks processed. ({total_tasks_successfully_processed} successful)"
-                print(f"\r{progress_text}", end="")
+                logger.debug(progress_text)
 
         # --- 4. Final Assembly & Cleanup ---
-        print("\n\n" + "-" * 30)
-        print("✅ All tasks complete. Performing final cleanup...")
-            
+        logger.info("-" * 30)
+        logger.info("✅ All tasks complete. Performing final cleanup...")
+
         try:
             os.remove(log_filename)
-            print(f"✅ Temporary log file '{log_filename}' has been removed.")
+            logger.info(f"✅ Temporary log file '{log_filename}' has been removed.")
         except Exception as e:
-            print(f"Warning: Could not remove temporary log file: {e}")
+            logger.warning(f"Warning: Could not remove temporary log file: {e}")
 
-        print(f"\n\n--- Pipeline Finished ---")
-        print(f"Total successful tasks: {total_tasks_successfully_processed} out of {total_tasks}.")
-        print(f"Final results are in: {output_filename}")
-        
+        logger.info("--- Pipeline Finished ---")
+        logger.info(f"Total successful tasks: {total_tasks_successfully_processed} out of {total_tasks}.")
+        logger.info(f"Final results are in: {output_filename}")
+
         return output_filename
 
     def get_classification_prompts(self, brand_name: str, custom_sentiment_prompt: str = None, custom_category_prompt: str = None, custom_product_prompt: str = None):
         """
         Get the exact classification prompts from the notebook.
-        
+
         Args:
             brand_name: Brand name to replace in prompts
             custom_sentiment_prompt: Optional custom sentiment prompt from client
@@ -225,14 +236,14 @@ class GeminiClient:
             }
         ]
         """
-        
+
         # Use custom sentiment prompt if provided, otherwise use default
         if custom_sentiment_prompt:
             sentiment_prompt = custom_sentiment_prompt
         else:
             sentiment_prompt = """
-            Using the data provided (each line formatted as 'uid', 'original_post_title', 'original_sentiment', 'comment_message', 'commenter_name', 'comment_date', 'comment_id', 'country', 'brand_name'), 
-            perform sentiment analysis and spaminess detection. 
+            Using the data provided (each line formatted as 'uid', 'original_post_title', 'original_sentiment', 'comment_message', 'commenter_name', 'comment_date', 'comment_id', 'country', 'brand_name'),
+            perform sentiment analysis and spaminess detection.
 
             Return a JSON list with the following fields:
             - uid: Unique identifier
@@ -249,13 +260,13 @@ class GeminiClient:
                 }
             ]
             """
-        
+
         # Use custom category prompt if provided, otherwise use default
         if custom_category_prompt:
             categories_prompt_template = custom_category_prompt
         else:
             categories_prompt_template = """
-            Using the provided data (formatted as 'uid', 'original_post_title', 'original_sentiment', 'comment_message', 'commenter_name', 'comment_date', 'comment_id', 'country', 'brand_name'), choose the most relevant category based on the specified financial topics and their criteria. Include the category ID for the classification. If the discussion does not fit any category, classify it as "Unsure" 
+            Using the provided data (formatted as 'uid', 'original_post_title', 'original_sentiment', 'comment_message', 'commenter_name', 'comment_date', 'comment_id', 'country', 'brand_name'), choose the most relevant category based on the specified financial topics and their criteria. Include the category ID for the classification. If the discussion does not fit any category, classify it as "Unsure"
 
             ### **Categories:**
 
@@ -285,7 +296,7 @@ class GeminiClient:
                 }
             ]
             """
-        
+
         # Use custom product prompt if provided, otherwise use default
         if custom_product_prompt:
             product_prompt_template = custom_product_prompt
@@ -332,5 +343,5 @@ class GeminiClient:
             "category": categories_prompt_template.replace('{brand_name}', brand_name),
             "product": product_prompt_template.replace('{brand_name}', brand_name)
         }
-        
+
         return classifications_to_run
