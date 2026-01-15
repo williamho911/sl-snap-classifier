@@ -100,9 +100,10 @@ def standardize_excel_dataframe(df: pd.DataFrame, brand_name: str, country: str)
     df_filtered['country'] = country
     df_filtered['brand_name'] = brand_name
     
-    # Add a unique ID column if it doesn't already exist - exactly as in notebook
+    # Add a unique ID column if it doesn't already exist
+    # Format UIDs as UID00001, UID00002, etc. for consistency with AI output
     if 'uid' not in df_filtered.columns:
-        df_filtered.insert(0, 'uid', range(1, len(df_filtered) + 1))
+        df_filtered.insert(0, 'uid', [f"UID{i:05d}" for i in range(1, len(df_filtered) + 1)])
     
     # Ensure column names are correctly referenced - exactly as in notebook
     required_columns = ['uid', 'original_post_title', 'original_sentiment', 
@@ -300,7 +301,48 @@ async def health_check(gemini_client: GeminiClient = Depends(get_gemini_client))
             "error": str(e),
             "error_type": type(e).__name__
         }
-    
+
+    # 4. OpenSearch Health Check
+    try:
+        from core.services.opensearch_service import get_opensearch_service
+
+        if config.OPENSEARCH_ENABLED:
+            start_time = time.time()
+            opensearch_service = get_opensearch_service()
+            os_health = opensearch_service.health_check()
+            os_time = round((time.time() - start_time) * 1000, 2)
+
+            if os_health.get("status") == "error":
+                overall_healthy = False
+                health_status["checks"]["opensearch"] = {
+                    "status": "unhealthy",
+                    "error": os_health.get("error"),
+                    "response_time_ms": os_time,
+                    "node": config.OPENSEARCH_NODE or f"{config.OPENSEARCH_HOST}:{config.OPENSEARCH_PORT}"
+                }
+            else:
+                health_status["checks"]["opensearch"] = {
+                    "status": "healthy",
+                    "cluster_status": os_health.get("status"),
+                    "cluster_name": os_health.get("cluster_name"),
+                    "number_of_nodes": os_health.get("number_of_nodes"),
+                    "response_time_ms": os_time,
+                    "node": config.OPENSEARCH_NODE or f"{config.OPENSEARCH_HOST}:{config.OPENSEARCH_PORT}"
+                }
+        else:
+            health_status["checks"]["opensearch"] = {
+                "status": "disabled",
+                "message": "OpenSearch is disabled via OPENSEARCH_ENABLED=false"
+            }
+    except Exception as e:
+        overall_healthy = False
+        health_status["checks"]["opensearch"] = {
+            "status": "unhealthy",
+            "error": str(e),
+            "error_type": type(e).__name__,
+            "node": config.OPENSEARCH_NODE or f"{config.OPENSEARCH_HOST}:{config.OPENSEARCH_PORT}"
+        }
+
     # Set overall status
     health_status["status"] = "healthy" if overall_healthy else "unhealthy"
     health_status["overall_healthy"] = overall_healthy

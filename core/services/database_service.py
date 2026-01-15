@@ -231,6 +231,43 @@ async def fetch_comments_from_postgres(
             await engine.dispose()
 
 
+def normalize_uids_for_lookup(uids: List[str]) -> List[str]:
+    """
+    Normalize UIDs to handle both new format (UID00001) and legacy format (1, 2, 3).
+
+    Returns a list of all possible UID formats to search for.
+    """
+    import re
+    all_uids = set()
+
+    for uid in uids:
+        if not uid:
+            continue
+        uid_str = str(uid).strip()
+        all_uids.add(uid_str)  # Add original
+
+        # If it has UID prefix, also add the plain number version
+        if uid_str.upper().startswith('UID'):
+            # Extract number part
+            num_part = re.sub(r'^UID', '', uid_str, flags=re.IGNORECASE)
+            num_part = num_part.lstrip('0') or '0'  # Remove leading zeros, keep at least '0'
+            all_uids.add(num_part)
+            # Also add with leading zeros stripped but as string
+            try:
+                all_uids.add(str(int(num_part)))
+            except ValueError:
+                pass
+        else:
+            # If it's a plain number, also add the UID format
+            try:
+                num = int(uid_str)
+                all_uids.add(f"UID{num:05d}")
+            except ValueError:
+                pass
+
+    return list(all_uids)
+
+
 async def lookup_comments_by_uids(
     uids: List[str],
     dataset_name: Optional[str] = None
@@ -239,6 +276,9 @@ async def lookup_comments_by_uids(
     Lookup comments by their UIDs from PostgreSQL database.
 
     Designed to work in standalone context (API endpoint or Celery worker).
+
+    Handles both new UID format (UID00001) and legacy format (1, 2, 3) for
+    backward compatibility.
 
     Args:
         uids: List of UID strings to lookup
@@ -254,7 +294,9 @@ async def lookup_comments_by_uids(
     from app.models.comment import Comment
     from app.models.dataset import Dataset
 
-    print(f"🔍 [POSTGRES] Looking up UIDs: {uids}, dataset: {dataset_name}")
+    # Normalize UIDs to search for both formats (new: UID00001, legacy: 1)
+    normalized_uids = normalize_uids_for_lookup(uids)
+    print(f"🔍 [POSTGRES] Looking up UIDs: {uids[:5]}... (normalized to {len(normalized_uids)} variants), dataset: {dataset_name}")
 
     # Create a standalone async engine and session
     engine = create_async_engine(config.database_url, pool_recycle=3600)
@@ -266,9 +308,9 @@ async def lookup_comments_by_uids(
 
     async with async_session_factory() as db_session:
         try:
-            # Build base query - filter by UIDs and valid records only
+            # Build base query - filter by normalized UIDs and valid records only
             query = select(Comment).filter(
-                Comment.uid.in_(uids),
+                Comment.uid.in_(normalized_uids),
                 Comment.has_error == False
             )
 

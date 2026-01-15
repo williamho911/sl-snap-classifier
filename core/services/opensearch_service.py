@@ -41,19 +41,34 @@ class OpenSearchService:
             if config.OPENSEARCH_USERNAME and config.OPENSEARCH_PASSWORD:
                 auth = (config.OPENSEARCH_USERNAME, config.OPENSEARCH_PASSWORD)
 
-            self._client = OpenSearch(
-                hosts=[{
-                    'host': config.OPENSEARCH_HOST,
-                    'port': config.OPENSEARCH_PORT
-                }],
-                http_auth=auth,
-                use_ssl=config.OPENSEARCH_USE_SSL,
-                verify_certs=config.OPENSEARCH_VERIFY_CERTS,
-                ssl_show_warn=False,
-                timeout=30,
-                max_retries=3,
-                retry_on_timeout=True
-            )
+            # Use OPENSEARCH_NODE (full URL) if provided, otherwise use HOST:PORT
+            if config.OPENSEARCH_NODE:
+                # Parse URL to determine if SSL is needed
+                use_ssl = config.OPENSEARCH_NODE.startswith('https://')
+                self._client = OpenSearch(
+                    hosts=[config.OPENSEARCH_NODE],
+                    http_auth=auth,
+                    use_ssl=use_ssl,
+                    verify_certs=config.OPENSEARCH_VERIFY_CERTS,
+                    ssl_show_warn=False,
+                    timeout=30,
+                    max_retries=3,
+                    retry_on_timeout=True
+                )
+            else:
+                self._client = OpenSearch(
+                    hosts=[{
+                        'host': config.OPENSEARCH_HOST,
+                        'port': config.OPENSEARCH_PORT
+                    }],
+                    http_auth=auth,
+                    use_ssl=config.OPENSEARCH_USE_SSL,
+                    verify_certs=config.OPENSEARCH_VERIFY_CERTS,
+                    ssl_show_warn=False,
+                    timeout=30,
+                    max_retries=3,
+                    retry_on_timeout=True
+                )
         return self._client
 
     @property

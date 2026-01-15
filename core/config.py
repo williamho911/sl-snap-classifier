@@ -147,6 +147,8 @@ class Config(BaseConfig):
     AWS_S3_BUCKET_NAME: str = ""
 
     # OpenSearch Configuration
+    # Can use either OPENSEARCH_NODE (full URL) or individual HOST/PORT
+    OPENSEARCH_NODE: Optional[str] = None  # e.g., https://vpc-xxx.es.amazonaws.com
     OPENSEARCH_HOST: str = "localhost"
     OPENSEARCH_PORT: int = 9200
     OPENSEARCH_USE_SSL: bool = False
@@ -160,6 +162,10 @@ class Config(BaseConfig):
     @property
     def opensearch_hosts(self) -> list:
         """Construct OpenSearch hosts list."""
+        # If OPENSEARCH_NODE is provided, use it directly
+        if self.OPENSEARCH_NODE:
+            return [self.OPENSEARCH_NODE]
+        # Otherwise construct from individual components
         protocol = "https" if self.OPENSEARCH_USE_SSL else "http"
         return [f"{protocol}://{self.OPENSEARCH_HOST}:{self.OPENSEARCH_PORT}"]
 
