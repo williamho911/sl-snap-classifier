@@ -1,26 +1,24 @@
 #!/usr/bin/env python3
 """
 AI processing service for cmrs-classifier
-Mirrors functionality from cmrs-poc/fastapi_server_utils.py
+Uses LiteLLM for unified multi-provider LLM access.
 """
 
 import asyncio
-import os
 import random
 import time
 from typing import List, Dict, Any, Optional, Tuple
-from dotenv import load_dotenv
 import logging
 
-# New Google GenAI SDK imports (matching cmrs-poc)
-from google import genai
-from google.genai import types
-import google.api_core.exceptions
-
 from core.config import config
-from core.services.api_key_manager import APIKeyManager
-
-load_dotenv()
+from core.services.litellm_client import (
+    llm_completion,
+    llm_acompletion,
+    llm_completion_stream,
+    llm_route_query,
+    resolve_model_alias,
+    get_available_models,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -30,16 +28,10 @@ SENTIMENT_COLUMN = "sentiment_classification"
 CATEGORY_CLASSIFICATION_COLUMN = "category_classification"
 PRODUCT_CLASSIFICATION_COLUMN = "product_classification"
 
-# Model aliases (matching cmrs-poc)
-MODEL_ALIASES = {
-    "Auto Routing": "Auto Routing",
-    "gemini-3-pro-preview": "Advanced Thinking (preview)",
-    "gemini-2.5-pro": "Thinking",
-    "gemini-2.5-flash": "Fast",
-    "gemini-2.5-flash-lite": "Basic"
-}
+# Model aliases - now fetched from config via litellm_client
+MODEL_ALIASES = get_available_models()
 
-# CMRS Guidelines prompt (exact copy from cmrs-poc)
+# CMRS Guidelines prompt
 CMRS_GUIDELINES = """
 ---
 
@@ -102,110 +94,20 @@ The **Default answering style** and **Style guidelines** at the top are the base
 """
 
 
-def get_google_client():
-    """Get initialized Google Gemini client using new SDK with round-robin key rotation"""
-    try:
-        # Initialize API key manager as singleton
-        if not hasattr(get_google_client, '_api_key_manager'):
-            api_keys = config.gemini_api_keys
-            get_google_client._api_key_manager = APIKeyManager(api_keys, provider="gemini")
-
-        # Get next API key in round-robin order
-        api_key = get_google_client._api_key_manager.get_next_key()
-
-        if api_key:
-            return genai.Client(api_key=api_key)
-        return None
-    except Exception as e:
-        logger.error(f"Error initializing Google client: {e}")
-        return None
-
-
-def determine_model_complexity_and_route(user_query: str, chat_history: List[Dict], client) -> Tuple[str, str, str, str, bool]:
+def determine_model_complexity_and_route(user_query: str, chat_history: List[Dict]) -> Tuple[str, str, str, str, bool]:
     """
     Auto Routing function - Analyzes query complexity and data requirement using Flash Lite.
     Returns: (model_id, model_alias, complexity_reason, data_reason, requires_data)
 
-    Exact copy from cmrs-poc/app.py (beta-poc-feature-llm-routers branch)
+    Uses LiteLLM's unified interface for routing.
     """
-    if not client:
-        # Fallback if no client available
-        return "gemini-2.5-pro", "Thinking (Fallback)", "No client available", "No client available", True
-
-    is_first_question = len(chat_history) == 0
-    history_context = ""
-    if not is_first_question:
-        # Provide last 2 user/assistant exchanges for context
-        relevant_history = chat_history[-4:]
-        history_context = "\n".join([f"{m['role']}: {str(m.get('content', ''))[:200]}..." for m in relevant_history])
-
-    system_prompt = f"""Analyze the user query to determine complexity and data requirements.
-
-    1. Complexity Level (select one):
-       - 'complex': Deep reasoning, synthesis, creative writing, high-stakes tasks. Examples: "Analyze the sentiment trends over the last quarter and suggest 3 strategic improvements based on negative feedback", "Compare product A vs B in detail".
-       - 'medium': Standard retrieval, summarization, moderate formatting. Examples: "List the top 5 complaints", "Summarize the positive feedback for product X".
-       - 'simple': Basic lookups, greetings, short queries. Examples: "Hi", "What data do you have?", "Thank you".
-
-    2. Data Requirement (True/False):
-       - True: Queries requiring retrieval from the dataset (aggregations, specific details, new filters). Examples: "How many negative comments?", "Show me feedback about delivery".
-       - False: Greetings, formatting changes, summarization of previous answer, clarifications, style adjustments, questions answerable by chat history alone. CRITICAL: If the user asks to summarize, rewrite, or extract insights from the previous conversation/findings (e.g., "Summarize the dining insights", "Make that shorter", "Give me one phrase about X based on above"), select FALSE. Examples: "Hello", "Make the previous answer shorter", "Translate that to Spanish", "Summarize those insights for me".
-       - HYBRID RULE: If the user refers to previous context BUT asks for a comparison with new data or a new topic not previously discussed/retrieved, select TRUE. Example: "How does that compare to the data from 2023?", "Okay, now show me the positive ones instead."
-
-    Context:
-    Recent History:
-    {history_context}
-
-    Query: {user_query}
-
-    Respond in format: level|data_needed(True/False)|Complexity Reason (max 5 words)|Data Reason (max 5 words)
-    Example: simple|False|Basic greeting|No new data needed
-    """
-
-    try:
-        # Use Flash Lite with thinking disabled (budget=0) for speed
-        # Router must stay at 0 budget (off) using types.ThinkingConfig
-        response = client.models.generate_content(
-            model="models/gemini-2.5-flash-lite",
-            config=types.GenerateContentConfig(
-                temperature=0.0,
-                thinking_config=types.ThinkingConfig(thinking_budget=0)
-            ),
-            contents=[{"role": "user", "parts": [{"text": system_prompt}]}]
-        )
-        response_text = response.text.strip() if response.text else "complex|True|Defaulting|Defaulting"
-
-        parts = response_text.split("|")
-        if len(parts) >= 4:
-            complexity = parts[0].strip().lower()
-            data_needed_str = parts[1].strip().lower()
-            complexity_reason = parts[2].strip()
-            data_reason = parts[3].strip()
-            requires_data = "true" in data_needed_str
-        else:
-            complexity = "complex"
-            complexity_reason = "Parsing error"
-            data_reason = "Parsing error"
-            requires_data = True
-
-    except Exception as e:
-        logger.error(f"Routing Error: {e}")
-        complexity = "complex"  # Fail safe to most capable
-        complexity_reason = "Routing error"
-        data_reason = "Routing error"
-        requires_data = True
-
-    if "simple" in complexity:
-        return "gemini-2.5-flash-lite", "Basic", complexity_reason, data_reason, requires_data
-    elif "medium" in complexity:
-        return "gemini-2.5-flash", "Fast", complexity_reason, data_reason, requires_data
-    else:
-        return "gemini-2.5-pro", "Thinking", complexity_reason, data_reason, requires_data
+    return llm_route_query(user_query, chat_history)
 
 
 async def process_chunk_with_ai(chunk_data: List[Dict[str, Any]], chunk_idx: int,
-                               question: str, model_name: str = "gemini-2.5-flash",
+                               question: str, model_name: str = "gemini/gemini-2.5-flash",
                                enable_dynamic_thinking: bool = True) -> str:
-    """Process a single chunk with AI model with timeout protection (supports Gemini, GPT, etc.)"""
+    """Process a single chunk with AI model with timeout protection via LiteLLM."""
     try:
         # Set conservative timeout: 30 seconds (includes retry delays)
         return await asyncio.wait_for(
@@ -223,31 +125,13 @@ async def process_chunk_with_ai(chunk_data: List[Dict[str, Any]], chunk_idx: int
 async def _process_chunk_with_ai_internal(chunk_data: List[Dict[str, Any]], chunk_idx: int,
                                          question: str, model_name: str,
                                          enable_dynamic_thinking: bool = True) -> str:
-    """Internal chunk processing function without timeout wrapper"""
-    # Handle different model types
-    if model_name.startswith("gemini"):
-        return await _process_chunk_with_gemini(chunk_data, chunk_idx, question, model_name, enable_dynamic_thinking)
-    elif model_name.startswith("gpt") or model_name.startswith("o1"):
-        return await _process_chunk_with_openai(chunk_data, chunk_idx, question, model_name)
-    elif model_name.startswith("groq"):
-        return await _process_chunk_with_groq(chunk_data, chunk_idx, question, model_name)
-    else:
-        # Default to Gemini for unknown models
-        return await _process_chunk_with_gemini(chunk_data, chunk_idx, question, model_name, enable_dynamic_thinking)
-
-
-async def _process_chunk_with_gemini(chunk_data: List[Dict[str, Any]], chunk_idx: int,
-                                    question: str, model_name: str,
-                                    enable_dynamic_thinking: bool = True) -> str:
-    """Process chunk with Gemini model using new SDK with ThinkingConfig"""
+    """Internal chunk processing function using LiteLLM."""
+    # Resolve model alias to LiteLLM model ID
+    resolved_model = resolve_model_alias(model_name)
 
     # Conservative retry configuration
-    max_retries = 1  # 1 retries (2 total attempts)
+    max_retries = 1  # 1 retry (2 total attempts)
     base_delay = 5   # 5 seconds base delay
-
-    google_client = get_google_client()
-    if not google_client:
-        return f"Gemini client not available for chunk {chunk_idx + 1}"
 
     # Prepare data once (outside retry loop)
     cols_to_send = [UID_COLUMN, 'comment_message', SENTIMENT_COLUMN]
@@ -259,7 +143,7 @@ async def _process_chunk_with_gemini(chunk_data: List[Dict[str, Any]], chunk_idx
 
     chunk_csv = '\n'.join(csv_rows)
 
-    # Create prompt once
+    # Create system prompt
     system_prompt = f"""Analyze this data segment and answer the user's question: {question}
 
 Provide a concise analysis based on the data provided. Include specific UIDs when referencing data points.
@@ -267,104 +151,70 @@ Provide a concise analysis based on the data provided. Include specific UIDs whe
 Data:
 {chunk_csv}"""
 
-    # Thinking Budget Logic (exact copy from cmrs-poc)
-    # Note: gemini-2.5-pro REQUIRES thinking mode (budget > 0 or -1)
-    # Only flash/flash-lite models support budget=0
-    api_model_name = model_name
+    # Determine thinking budget based on model
     if "-no-thinking" in model_name:
-        api_model_name = model_name.replace("-no-thinking", "")
-        t_budget = 0  # Force off for specific no-thinking models
+        enable_thinking = False
+        thinking_budget = 0
     elif "pro" in model_name.lower():
         # Pro models require thinking - use 1024 as minimum when disabled, -1 for dynamic
-        t_budget = -1 if enable_dynamic_thinking else 1024
+        enable_thinking = enable_dynamic_thinking
+        thinking_budget = -1 if enable_dynamic_thinking else 1024
     else:
         # Flash/Flash-lite models can disable thinking
-        t_budget = -1 if enable_dynamic_thinking else 0
+        enable_thinking = enable_dynamic_thinking
+        thinking_budget = -1 if enable_dynamic_thinking else 0
 
     # Retry loop
-    for attempt in range(max_retries + 1):  # 0, 1 (2 total attempts)
+    for attempt in range(max_retries + 1):
         try:
-            # Call Gemini with user-selected model using new SDK
-            config = types.GenerateContentConfig(
+            response = await llm_acompletion(
+                model=resolved_model,
+                prompt=question,
+                system_prompt=system_prompt,
                 temperature=0.7,
-                system_instruction=system_prompt,
-                thinking_config=types.ThinkingConfig(thinking_budget=t_budget)
+                enable_thinking=enable_thinking,
+                thinking_budget=thinking_budget,
             )
 
-            response = google_client.models.generate_content(
-                model=f"models/{api_model_name}",
-                contents=[{"role": "user", "parts": [{"text": question}]}],
-                config=config
-            )
-
-            return response.text if response.text else f"No response for chunk {chunk_idx + 1}"
+            return response if response else f"No response for chunk {chunk_idx + 1}"
 
         except Exception as e:
             error_str = str(e).lower()
 
-            # Check if it's a retryable error (quota, rate limits, internal errors)
+            # Check if it's a retryable error
             is_retryable_error = any([
-                # 429 Quota/Rate limit errors
                 '429' in error_str,
                 'quota exceeded' in error_str,
                 'rate limit' in error_str,
                 'resource_exhausted' in error_str,
                 'too_many_requests' in error_str,
-
-                # 500 Internal server errors (often temporary)
                 '500' in error_str and 'internal error' in error_str,
                 'an internal error has occurred' in error_str,
                 'internal server error' in error_str
             ])
 
             if is_retryable_error and attempt < max_retries:
-                # Conservative exponential backoff: 5s, 10s
-                delay = base_delay * (2 ** attempt) + random.uniform(0, 2)  # Small jitter
-
-                # Determine error type for logging
+                delay = base_delay * (2 ** attempt) + random.uniform(0, 2)
                 error_type = "500 internal" if "500" in error_str else "429 quota"
                 print(f"[CHUNK-{chunk_idx}] {error_type} error, retry {attempt + 1}/{max_retries} in {delay:.1f}s")
-
-                # Async sleep for retry delay
                 await asyncio.sleep(delay)
                 continue
             else:
-                # Non-retryable error OR max retries reached
                 if attempt == max_retries:
                     print(f"[CHUNK-{chunk_idx}] Max retries reached, giving up: {str(e)[:100]}...")
                 else:
                     print(f"[CHUNK-{chunk_idx}] Non-retryable error: {str(e)[:100]}...")
 
-                return f"Error processing chunk {chunk_idx + 1} with Gemini: {str(e)}"
+                return f"Error processing chunk {chunk_idx + 1}: {str(e)}"
 
-    # This should never be reached
-    return f"Error processing chunk {chunk_idx + 1} with Gemini: Max retries exceeded"
-
-
-async def _process_chunk_with_openai(chunk_data: List[Dict[str, Any]], chunk_idx: int,
-                                    question: str, model_name: str) -> str:
-    """Process chunk with OpenAI model"""
-    # For now, return a placeholder - can be implemented later
-    return f"OpenAI processing for chunk {chunk_idx + 1} using {model_name} - {len(chunk_data)} records analyzed"
-
-
-async def _process_chunk_with_groq(chunk_data: List[Dict[str, Any]], chunk_idx: int,
-                                  question: str, model_name: str) -> str:
-    """Process chunk with Groq model"""
-    # For now, return a placeholder - can be implemented later
-    return f"Groq processing for chunk {chunk_idx + 1} using {model_name} - {len(chunk_data)} records analyzed"
+    return f"Error processing chunk {chunk_idx + 1}: Max retries exceeded"
 
 
 async def synthesize_results_with_gemini(question: str, chunk_results: List[str],
-                                        model_name: str = "gemini-2.5-flash",
+                                        model_name: str = "gemini/gemini-2.5-flash",
                                         enable_dynamic_thinking: bool = True) -> str:
-    """Synthesize final answer from chunk results"""
+    """Synthesize final answer from chunk results using LiteLLM."""
     try:
-        google_client = get_google_client()
-
-        if not google_client:
-            return f"Synthesis completed: Found {len(chunk_results)} insights across all data segments."
-
         if not chunk_results:
             return "No results to synthesize."
 
@@ -377,25 +227,28 @@ Synthesize the key insights, patterns, and findings across all segments. Provide
 Analysis Segments:
 {combined_analysis}"""
 
-        # Thinking Budget Logic
-        t_budget = -1 if enable_dynamic_thinking else 0
-        api_model_name = model_name
+        # Resolve model and determine thinking settings
+        resolved_model = resolve_model_alias(model_name)
+
         if "-no-thinking" in model_name:
-            api_model_name = model_name.replace("-no-thinking", "")
-            t_budget = 0
+            enable_thinking = False
+            thinking_budget = 0
+        elif "pro" in model_name.lower():
+            enable_thinking = enable_dynamic_thinking
+            thinking_budget = -1 if enable_dynamic_thinking else 1024
+        else:
+            enable_thinking = enable_dynamic_thinking
+            thinking_budget = -1 if enable_dynamic_thinking else 0
 
-        config = types.GenerateContentConfig(
+        response = await llm_acompletion(
+            model=resolved_model,
+            prompt=synthesis_prompt,
             temperature=0.5,
-            thinking_config=types.ThinkingConfig(thinking_budget=t_budget)
+            enable_thinking=enable_thinking,
+            thinking_budget=thinking_budget,
         )
 
-        response = google_client.models.generate_content(
-            model=f"models/{api_model_name}",
-            contents=[{"role": "user", "parts": [{"text": synthesis_prompt}]}],
-            config=config
-        )
-
-        return response.text if response.text else "Unable to generate final synthesis."
+        return response if response else "Unable to generate final synthesis."
 
     except Exception as e:
         logger.error(f"Synthesis error: {e}")
@@ -403,11 +256,13 @@ Analysis Segments:
 
 
 def stream_synthesis_with_gemini(question: str, chunk_results: List[str], query_id: str,
-                                stream_manager, model_name: str = "gemini-2.5-flash",
+                                stream_manager, model_name: str = "gemini/gemini-2.5-flash",
                                 answer_styles: List[str] = None,
                                 enable_dynamic_thinking: bool = True) -> str:
     """
-    Stream synthesis results in real-time chunks with retry logic and CMRS Guidelines support (sync version for Celery).
+    Stream synthesis results in real-time chunks with retry logic and CMRS Guidelines support.
+
+    Uses LiteLLM for unified provider access with streaming support.
 
     Returns:
         The accumulated full answer text for saving to chat history.
@@ -415,14 +270,7 @@ def stream_synthesis_with_gemini(question: str, chunk_results: List[str], query_
     if answer_styles is None:
         answer_styles = ["CMRS Guidelines"]
 
-    accumulated_answer = ""  # Accumulate the full answer for return
-
-    google_client = get_google_client()
-
-    if not google_client:
-        fallback_msg = f"Synthesis completed: Found {len(chunk_results)} insights across all data segments."
-        stream_manager.publish_message(query_id, 'answer_chunk', fallback_msg)
-        return fallback_msg
+    accumulated_answer = ""
 
     if not chunk_results:
         no_results_msg = "No results to synthesize."
@@ -440,79 +288,71 @@ Synthesize the key insights, patterns, and findings across all segments. Provide
 Analysis Segments:
 {combined_analysis}"""
 
-    # Add CMRS Guidelines if selected (exact copy from cmrs-poc)
+    # Add CMRS Guidelines if selected
     if "CMRS Guidelines" in answer_styles:
         synthesis_prompt = f"**YOUR PRIMARY OBJECTIVE IS TO FOLLOW THESE GUIDELINES TO STRUCTURE YOUR ANSWER:**\n{CMRS_GUIDELINES}\n\n---\n\n{synthesis_prompt}"
 
-    # Retry configuration for synthesis (more aggressive than chunk processing)
-    max_retries = 3  # 4 total attempts (0, 1, 2, 3)
-    base_delay = 30  # Start with 30 seconds based on the 27s retry hint from Gemini
+    # Retry configuration
+    max_retries = 3
+    base_delay = 30
 
-    # Thinking Budget Logic
-    # Note: gemini-2.5-pro REQUIRES thinking mode (budget > 0 or -1)
-    api_model_name = model_name
+    # Resolve model and determine thinking settings
+    resolved_model = resolve_model_alias(model_name)
+
     if "-no-thinking" in model_name:
-        api_model_name = model_name.replace("-no-thinking", "")
-        t_budget = 0
+        enable_thinking = False
+        thinking_budget = 0
     elif "pro" in model_name.lower():
-        # Pro models require thinking - use 1024 as minimum when disabled, -1 for dynamic
-        t_budget = -1 if enable_dynamic_thinking else 1024
+        enable_thinking = enable_dynamic_thinking
+        thinking_budget = -1 if enable_dynamic_thinking else 1024
     else:
-        # Flash/Flash-lite models can disable thinking
-        t_budget = -1 if enable_dynamic_thinking else 0
+        enable_thinking = enable_dynamic_thinking
+        thinking_budget = -1 if enable_dynamic_thinking else 0
 
-    config = types.GenerateContentConfig(
-        temperature=0.5,
-        thinking_config=types.ThinkingConfig(thinking_budget=t_budget)
-    )
-
-    # Retry loop for synthesis
+    # Retry loop
     for attempt in range(max_retries + 1):
         try:
-            print(f"[SYNTHESIS] Attempt {attempt + 1}/{max_retries + 1} for model {api_model_name}")
+            print(f"[SYNTHESIS] Attempt {attempt + 1}/{max_retries + 1} for model {resolved_model}")
 
-            # Try streaming first
+            # Try streaming
             try:
-                response_stream = google_client.models.generate_content_stream(
-                    model=f"models/{api_model_name}",
-                    contents=[{"role": "user", "parts": [{"text": synthesis_prompt}]}],
-                    config=config
-                )
-
                 chunk_index = 1
-                for chunk in response_stream:
-                    if chunk.text:
-                        # Accumulate for return
-                        accumulated_answer += chunk.text
-                        # Stream each chunk as it comes from Gemini
-                        stream_manager.publish_message(
-                            query_id,
-                            'answer_chunk',
-                            chunk.text,
-                            chunk_index=chunk_index
-                        )
-                        chunk_index += 1
+                for text_chunk in llm_completion_stream(
+                    model=resolved_model,
+                    prompt=synthesis_prompt,
+                    temperature=0.5,
+                    enable_thinking=enable_thinking,
+                    thinking_budget=thinking_budget,
+                ):
+                    accumulated_answer += text_chunk
+                    stream_manager.publish_message(
+                        query_id,
+                        'answer_chunk',
+                        text_chunk,
+                        chunk_index=chunk_index
+                    )
+                    chunk_index += 1
 
                 print(f"[SYNTHESIS] Streaming synthesis completed successfully")
-                return accumulated_answer  # Return accumulated answer
+                return accumulated_answer
 
             except Exception as streaming_error:
                 print(f"[SYNTHESIS] Streaming failed, trying non-streaming: {streaming_error}")
                 # Fallback to non-streaming
-                response = google_client.models.generate_content(
-                    model=f"models/{api_model_name}",
-                    contents=[{"role": "user", "parts": [{"text": synthesis_prompt}]}],
-                    config=config
+                response = llm_completion(
+                    model=resolved_model,
+                    prompt=synthesis_prompt,
+                    temperature=0.5,
+                    enable_thinking=enable_thinking,
+                    thinking_budget=thinking_budget,
                 )
-                if response.text:
-                    # Split the response into smaller chunks to simulate streaming
-                    text = response.text
-                    accumulated_answer = text  # Store full response
-                    chunk_size = 100  # Characters per chunk
+                if response:
+                    accumulated_answer = response
+                    chunk_size = 100
                     chunk_index = 1
 
-                    for i in range(0, len(text), chunk_size):
-                        chunk_text = text[i:i + chunk_size]
+                    for i in range(0, len(response), chunk_size):
+                        chunk_text = response[i:i + chunk_size]
                         stream_manager.publish_message(
                             query_id,
                             'answer_chunk',
@@ -522,12 +362,11 @@ Analysis Segments:
                         chunk_index += 1
 
                     print(f"[SYNTHESIS] Non-streaming synthesis completed successfully")
-                    return accumulated_answer  # Return accumulated answer
+                    return accumulated_answer
 
         except Exception as e:
             error_str = str(e).lower()
 
-            # Check if it's a retryable error (429, 500, quota, etc.)
             is_retryable = any([
                 '429' in error_str,
                 '500' in error_str,
@@ -541,24 +380,18 @@ Analysis Segments:
             ])
 
             if is_retryable and attempt < max_retries:
-                # Calculate delay (30s, 60s, 120s)
                 delay = base_delay * (2 ** attempt)
-
-                # Use provided delay or calculated delay
                 print(f"[SYNTHESIS] Retry {attempt + 1}/{max_retries} in {delay}s due to: {str(e)[:50]}...")
-                time.sleep(delay)  # Use sync sleep in Celery context
+                time.sleep(delay)
                 continue
             else:
-                # Non-retryable error OR max retries reached
                 error_message = f"Synthesis failed after {attempt + 1} attempts: {str(e)[:100]}"
                 print(f"[SYNTHESIS] {error_message}")
 
-                # Send error message to stream
                 fallback_msg = f"Analysis completed based on processed data segments. (Synthesis error: {str(e)[:50]})"
                 stream_manager.publish_message(query_id, 'answer_chunk', fallback_msg)
                 return fallback_msg
 
-    # Fallback message if all retries failed
     fallback_msg = "Analysis completed based on processed data segments."
     stream_manager.publish_message(query_id, 'answer_chunk', fallback_msg)
     return fallback_msg
