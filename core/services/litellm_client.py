@@ -8,6 +8,7 @@ OpenAI, Anthropic, etc.) through LiteLLM with built-in key rotation support.
 import asyncio
 import logging
 import os
+import threading
 from typing import Any, AsyncGenerator, Dict, Generator, List, Optional, Union
 
 import litellm
@@ -20,12 +21,16 @@ logger = logging.getLogger(__name__)
 # Suppress LiteLLM's verbose logging
 litellm.suppress_debug_info = True
 
-# Key rotation state (simple round-robin)
+# Key rotation state (simple round-robin) with thread safety
 _key_indices: Dict[str, int] = {}
+_key_indices_lock = threading.Lock()
 
 
 def _get_next_api_key(provider: str) -> Optional[str]:
     """Get the next API key for a provider using round-robin rotation.
+
+    Thread-safe implementation using a lock to prevent race conditions
+    in multi-threaded environments (e.g., Celery worker threads).
 
     Args:
         provider: Provider name (gemini, openrouter, openai, anthropic)
@@ -37,10 +42,11 @@ def _get_next_api_key(provider: str) -> Optional[str]:
     if not keys:
         return None
 
-    # Round-robin rotation
-    current_index = _key_indices.get(provider, 0)
-    key = keys[current_index % len(keys)]
-    _key_indices[provider] = (current_index + 1) % len(keys)
+    # Thread-safe round-robin rotation
+    with _key_indices_lock:
+        current_index = _key_indices.get(provider, 0)
+        key = keys[current_index % len(keys)]
+        _key_indices[provider] = (current_index + 1) % len(keys)
 
     return key
 
