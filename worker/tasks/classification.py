@@ -272,9 +272,31 @@ def standardize_excel_dataframe(df: pd.DataFrame, brand_name: str, country: str)
     if 'brand_name' not in df_filtered.columns:
         df_filtered['brand_name'] = brand_name
     
-    # Add a unique ID column if it doesn't already exist - exactly as in notebook
+    # Add a unique ID column if it doesn't already exist
+    # Format UIDs as UID00001, UID00002, etc. for consistency with AI output
     if 'uid' not in df_filtered.columns:
-        df_filtered.insert(0, 'uid', range(1, len(df_filtered) + 1))
+        df_filtered.insert(0, 'uid', [f"UID{i:05d}" for i in range(1, len(df_filtered) + 1)])
+    else:
+        # Format existing UIDs to UID00001 format if they're plain numbers
+        def format_uid(val):
+            if pd.isna(val) or val is None:
+                return None
+            val_str = str(val).strip()
+            # If already has UID prefix, normalize it
+            if val_str.upper().startswith('UID'):
+                # Extract number part and reformat
+                num_part = ''.join(filter(str.isdigit, val_str))
+                if num_part:
+                    return f"UID{int(num_part):05d}"
+                return val_str.upper()
+            # If it's a plain number, add UID prefix
+            try:
+                num = int(float(val_str))
+                return f"UID{num:05d}"
+            except (ValueError, TypeError):
+                # Keep original value if not a number
+                return val_str
+        df_filtered['uid'] = df_filtered['uid'].apply(format_uid)
     
     # Ensure column names are correctly referenced - exactly as in notebook
     required_columns = ['uid', 'original_post_title', 'original_sentiment', 

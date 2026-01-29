@@ -49,7 +49,16 @@ def is_quota_error(chunk_result: str) -> bool:
 
 
 def extract_mentioned_uids(answer_text: str, available_uids: list) -> list:
-    """Extract UIDs that are mentioned in the answer text using various UID patterns"""
+    """
+    Extract UIDs that are mentioned in the answer text using various UID patterns.
+
+    Handles multiple formats:
+    - UID00001, UID00003 (alphanumeric with UID prefix - most common)
+    - '2', '7', '10' (numbers in quotes - Excel row numbers)
+    - **123** (bold numbers)
+    - UIDs 1690, 1691 (explicit UID lists with space)
+    - (Row 3), (Row 5) (row number references)
+    """
     if not answer_text:
         return []
 
@@ -57,35 +66,81 @@ def extract_mentioned_uids(answer_text: str, available_uids: list) -> list:
 
     import re
 
-    # Pattern 1: **number** (original pattern)
+    # Pattern 1: Full UID with prefix (e.g., UID00001, UID123) - MOST COMMON FORMAT
+    # This captures the full UID including the "UID" prefix for database matching
+    uid_full_pattern = r'(UID\d+)'
+    uid_full_matches = re.findall(uid_full_pattern, answer_text, re.IGNORECASE)
+
+    # Pattern 2: UID followed by space and digits (e.g., UID 3, UID 14) - row numbers
+    uid_spaced_pattern = r'UID\s+(\d+)'
+    uid_spaced_matches = re.findall(uid_spaced_pattern, answer_text, re.IGNORECASE)
+
+    # Pattern 3: Numbers in single quotes (e.g., '2', '7', '10')
+    quoted_pattern = r"'(\d+)'"
+    quoted_matches = re.findall(quoted_pattern, answer_text)
+
+    # Pattern 4: **number** (bold numbers)
     bold_pattern = r'\*\*(\d+)\*\*'
     bold_matches = re.findall(bold_pattern, answer_text)
 
-    # Pattern 2: UIDs followed by numbers (e.g., "UIDs 1690, 1691, 1864:")
+    # Pattern 5: (Row X) format - extract the row number
+    row_pattern = r'\(Row\s+(\d+)\)'
+    row_matches = re.findall(row_pattern, answer_text, re.IGNORECASE)
+
+    # Pattern 6: UIDs followed by numbers with space (e.g., "UIDs 1690, 1691:")
     uids_pattern = r'UIDs?\s+([0-9,\s&]+?)(?::|$|\)|\n)'
     uids_matches = re.findall(uids_pattern, answer_text, re.IGNORECASE)
 
-    # Pattern 3: Parenthetical UIDs (e.g., "(UIDs **500**, **601**, **777**)" or "(UID: **40354**)")
-    paren_pattern = r'\(UIDs?[:\s]*([^)]+)\)'
+    # Pattern 7: Parenthetical UIDs with separator (e.g., "(UIDs: 500, 601)" or "(UID 123)")
+    paren_pattern = r'\(UIDs?[:\s]+([^)]+)\)'
     paren_matches = re.findall(paren_pattern, answer_text, re.IGNORECASE)
+
+    # Add full UID matches (keep the full format like "UID00001" for database matching)
+    for uid_full in uid_full_matches:
+        uid_str = uid_full.upper()  # Normalize to uppercase
+        if uid_str not in mentioned_uids:
+            mentioned_uids.append(uid_str)
+
+    # Add spaced UID matches (UID 3 -> "3")
+    for uid_num in uid_spaced_matches:
+        if uid_num not in mentioned_uids:
+            mentioned_uids.append(uid_num)
+
+    # Add quoted number matches
+    for uid_num in quoted_matches:
+        if uid_num not in mentioned_uids:
+            mentioned_uids.append(uid_num)
 
     # Add bold pattern matches
     for uid_num in bold_matches:
         if uid_num not in mentioned_uids:
             mentioned_uids.append(uid_num)
 
+    # Add row number matches
+    for uid_num in row_matches:
+        if uid_num not in mentioned_uids:
+            mentioned_uids.append(uid_num)
+
     # Process UIDs pattern matches (handle comma/ampersand separated lists)
+    # But skip numbers that are part of UID prefixes
     for match in uids_matches:
-        # Split by comma, ampersand, or whitespace and extract numbers
-        numbers = re.findall(r'\d+', match)
+        clean_match = re.sub(r'UID\d+', '', match, flags=re.IGNORECASE)
+        numbers = re.findall(r'\d+', clean_match)
         for uid_num in numbers:
             if uid_num not in mentioned_uids:
                 mentioned_uids.append(uid_num)
 
     # Process parenthetical matches
     for match in paren_matches:
-        # Extract all numbers from the parenthetical content
-        numbers = re.findall(r'\d+', match)
+        # First extract full UIDs
+        full_uids = re.findall(r'(UID\d+)', match, flags=re.IGNORECASE)
+        for uid in full_uids:
+            uid_upper = uid.upper()
+            if uid_upper not in mentioned_uids:
+                mentioned_uids.append(uid_upper)
+        # Then extract remaining numbers (after removing UID patterns)
+        clean_match = re.sub(r'UID\d+', '', match, flags=re.IGNORECASE)
+        numbers = re.findall(r'\d+', clean_match)
         for uid_num in numbers:
             if uid_num not in mentioned_uids:
                 mentioned_uids.append(uid_num)

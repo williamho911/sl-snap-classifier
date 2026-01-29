@@ -106,9 +106,10 @@ async def classify_excel_file(
         df_filtered['country'] = country
         df_filtered['brand_name'] = brand_name
         
-        # Add a unique ID column if it doesn't already exist - exactly as in notebook
+        # Add a unique ID column if it doesn't already exist
+        # Format UIDs as UID00001, UID00002, etc. for consistency with AI output
         if 'uid' not in df_filtered.columns:
-            df_filtered.insert(0, 'uid', range(1, len(df_filtered) + 1))
+            df_filtered.insert(0, 'uid', [f"UID{i:05d}" for i in range(1, len(df_filtered) + 1)])
         
         # Ensure column names are correctly referenced - exactly as in notebook
         required_columns = ['uid', 'original_post_title', 'original_sentiment', 
@@ -204,9 +205,9 @@ async def test_notebook_format(
         df_test['country'] = country
         df_test['brand_name'] = brand_name
         
-        # Add unique ID exactly as in notebook
+        # Add unique ID with UID prefix format
         if 'uid' not in df_test.columns:
-            df_test.insert(0, 'uid', range(1, len(df_test) + 1))
+            df_test.insert(0, 'uid', [f"UID{i:05d}" for i in range(1, len(df_test) + 1)])
         
         # Get classification prompts
         classifications_to_run = gemini_client.get_classification_prompts(brand_name)
