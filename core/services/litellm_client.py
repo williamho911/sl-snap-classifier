@@ -446,8 +446,14 @@ def llm_completion_stream(
         )
 
         for chunk in response:
-            if chunk.choices and chunk.choices[0].delta.content:
-                yield chunk.choices[0].delta.content
+            if not chunk.choices:
+                continue
+            delta = getattr(chunk.choices[0], 'delta', None)
+            if delta is None:
+                continue
+            content = getattr(delta, 'content', None)
+            if content:
+                yield content
 
     except Exception as e:
         logger.error(f"LiteLLM streaming error for model {resolved_model}: {e}")
@@ -506,8 +512,14 @@ async def llm_acompletion_stream(
         )
 
         async for chunk in response:
-            if chunk.choices and chunk.choices[0].delta.content:
-                yield chunk.choices[0].delta.content
+            if not chunk.choices:
+                continue
+            delta = getattr(chunk.choices[0], 'delta', None)
+            if delta is None:
+                continue
+            content = getattr(delta, 'content', None)
+            if content:
+                yield content
 
     except Exception as e:
         logger.error(f"LiteLLM async streaming error for model {resolved_model}: {e}")
