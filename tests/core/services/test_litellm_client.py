@@ -6,19 +6,22 @@ Tests cover:
 - Provider extraction
 - LiteLLM completion calls (mocked)
 - Configuration integration
+- Error sanitization
+- Retry logic with key rotation
+- Lazy initialization
 """
 
 import pytest
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch, MagicMock, call
 
 
 class TestModelAliasResolution:
     """Test cases for model alias resolution."""
 
-    @patch('core.services.litellm_client.config')
+    @patch('core.services.llm_utils.config')
     def test_resolve_known_alias(self, mock_config):
         """Test resolving a known model alias when gemini is available."""
-        from core.services.litellm_client import resolve_model_alias
+        from core.services.llm_utils import resolve_model_alias
 
         mock_config.MODEL_ALIASES = {
             "Fast": ["gemini/gemini-2.5-flash", "openrouter/openai/gpt-4o-mini"],
@@ -28,10 +31,10 @@ class TestModelAliasResolution:
         result = resolve_model_alias("Fast")
         assert result == "gemini/gemini-2.5-flash"
 
-    @patch('core.services.litellm_client.config')
+    @patch('core.services.llm_utils.config')
     def test_resolve_thinking_alias(self, mock_config):
         """Test resolving the Thinking alias when gemini is available."""
-        from core.services.litellm_client import resolve_model_alias
+        from core.services.llm_utils import resolve_model_alias
 
         mock_config.MODEL_ALIASES = {
             "Thinking": ["gemini/gemini-2.5-pro-exp-03-25", "openrouter/anthropic/claude-3.5-sonnet"],
@@ -41,10 +44,10 @@ class TestModelAliasResolution:
         result = resolve_model_alias("Thinking")
         assert result == "gemini/gemini-2.5-pro-exp-03-25"
 
-    @patch('core.services.litellm_client.config')
+    @patch('core.services.llm_utils.config')
     def test_resolve_alias_fallback_when_primary_unavailable(self, mock_config):
         """Test that alias falls back to second model when first provider unavailable."""
-        from core.services.litellm_client import resolve_model_alias
+        from core.services.llm_utils import resolve_model_alias
 
         mock_config.MODEL_ALIASES = {
             "Fast": ["gemini/gemini-2.5-flash", "openrouter/openai/gpt-4o-mini"],
@@ -55,10 +58,10 @@ class TestModelAliasResolution:
         result = resolve_model_alias("Fast")
         assert result == "openrouter/openai/gpt-4o-mini"
 
-    @patch('core.services.litellm_client.config')
+    @patch('core.services.llm_utils.config')
     def test_resolve_direct_model_id(self, mock_config):
         """Test that direct model IDs are returned as-is when provider available."""
-        from core.services.litellm_client import resolve_model_alias
+        from core.services.llm_utils import resolve_model_alias
 
         mock_config.MODEL_ALIASES = {}
         mock_config.is_provider_available.return_value = True
@@ -66,10 +69,10 @@ class TestModelAliasResolution:
         result = resolve_model_alias("gemini/gemini-2.5-flash")
         assert result == "gemini/gemini-2.5-flash"
 
-    @patch('core.services.litellm_client.config')
+    @patch('core.services.llm_utils.config')
     def test_resolve_unknown_returns_input(self, mock_config):
         """Test that unknown aliases return input as-is."""
-        from core.services.litellm_client import resolve_model_alias
+        from core.services.llm_utils import resolve_model_alias
 
         mock_config.MODEL_ALIASES = {}
         mock_config.is_provider_available.return_value = True
@@ -77,10 +80,10 @@ class TestModelAliasResolution:
         result = resolve_model_alias("unknown-model")
         assert result == "unknown-model"
 
-    @patch('core.services.litellm_client.config')
+    @patch('core.services.llm_utils.config')
     def test_resolve_raw_gemini_model_adds_prefix(self, mock_config):
         """Test that raw gemini model names get the gemini/ prefix."""
-        from core.services.litellm_client import resolve_model_alias
+        from core.services.llm_utils import resolve_model_alias
 
         mock_config.MODEL_ALIASES = {}
         mock_config.is_provider_available.return_value = True
@@ -88,10 +91,10 @@ class TestModelAliasResolution:
         result = resolve_model_alias("gemini-2.5-flash-lite")
         assert result == "gemini/gemini-2.5-flash-lite"
 
-    @patch('core.services.litellm_client.config')
+    @patch('core.services.llm_utils.config')
     def test_resolve_raw_gemini_flash(self, mock_config):
         """Test that gemini-2.5-flash gets the prefix."""
-        from core.services.litellm_client import resolve_model_alias
+        from core.services.llm_utils import resolve_model_alias
 
         mock_config.MODEL_ALIASES = {}
         mock_config.is_provider_available.return_value = True
@@ -99,10 +102,10 @@ class TestModelAliasResolution:
         result = resolve_model_alias("gemini-2.5-flash")
         assert result == "gemini/gemini-2.5-flash"
 
-    @patch('core.services.litellm_client.config')
+    @patch('core.services.llm_utils.config')
     def test_resolve_raw_gemini_pro(self, mock_config):
         """Test that gemini-2.5-pro gets the prefix."""
-        from core.services.litellm_client import resolve_model_alias
+        from core.services.llm_utils import resolve_model_alias
 
         mock_config.MODEL_ALIASES = {}
         mock_config.is_provider_available.return_value = True
@@ -381,6 +384,156 @@ class TestRouteQuery:
 
         assert alias == "Thinking"
         assert complexity_reason == "Routing error"
+
+
+class TestErrorSanitization:
+    """Test cases for error message sanitization."""
+
+    def test_sanitize_rate_limit_error(self):
+        """Test that rate limit errors are sanitized."""
+        from core.services.litellm_client import sanitize_error_message
+
+        error = Exception("Error 429: Rate limit exceeded for key AIza...")
+        result = sanitize_error_message(error)
+        assert "rate limit" in result.lower()
+        assert "AIza" not in result
+
+    def test_sanitize_quota_error(self):
+        """Test that quota errors are sanitized."""
+        from core.services.litellm_client import sanitize_error_message
+
+        error = Exception("Quota exceeded for project my-secret-project")
+        result = sanitize_error_message(error)
+        assert "rate limit" in result.lower()
+        assert "my-secret-project" not in result
+
+    def test_sanitize_auth_error(self):
+        """Test that authentication errors are sanitized."""
+        from core.services.litellm_client import sanitize_error_message
+
+        error = Exception("401 Unauthorized: Invalid API key sk-...")
+        result = sanitize_error_message(error)
+        assert "authentication" in result.lower()
+        assert "sk-" not in result
+
+    def test_sanitize_internal_error(self):
+        """Test that internal errors are sanitized."""
+        from core.services.litellm_client import sanitize_error_message
+
+        error = Exception("500 Internal Server Error at /api/v1/completions")
+        result = sanitize_error_message(error)
+        assert "temporarily unavailable" in result.lower()
+        assert "/api/v1" not in result
+
+    def test_sanitize_generic_error(self):
+        """Test that generic errors don't leak details."""
+        from core.services.litellm_client import sanitize_error_message
+
+        error = Exception("Connection failed to internal-service.vpc.local:8080")
+        result = sanitize_error_message(error)
+        assert "internal-service" not in result
+        assert "vpc.local" not in result
+
+
+class TestRetryableErrorDetection:
+    """Test cases for retryable error detection."""
+
+    def test_rate_limit_is_retryable(self):
+        """Test that rate limit errors are detected as retryable."""
+        from core.services.litellm_client import _is_retryable_error, _is_rate_limit_error
+
+        error = Exception("Error 429: Rate limit exceeded")
+        assert _is_retryable_error(error) is True
+        assert _is_rate_limit_error(error) is True
+
+    def test_quota_is_retryable(self):
+        """Test that quota errors are detected as retryable."""
+        from core.services.litellm_client import _is_retryable_error, _is_rate_limit_error
+
+        error = Exception("Quota exceeded")
+        assert _is_retryable_error(error) is True
+        assert _is_rate_limit_error(error) is True
+
+    def test_internal_error_is_retryable(self):
+        """Test that 500 errors are detected as retryable."""
+        from core.services.litellm_client import _is_retryable_error, _is_rate_limit_error
+
+        error = Exception("500 Internal Server Error")
+        assert _is_retryable_error(error) is True
+        assert _is_rate_limit_error(error) is False  # Not a rate limit, just retryable
+
+    def test_auth_error_not_retryable(self):
+        """Test that auth errors are not retryable."""
+        from core.services.litellm_client import _is_retryable_error
+
+        error = Exception("401 Unauthorized")
+        assert _is_retryable_error(error) is False
+
+
+class TestRetryWithKeyRotation:
+    """Test cases for retry logic with key rotation."""
+
+    @patch('core.services.litellm_client.completion')
+    @patch('core.services.litellm_client.get_next_api_key')
+    @patch('core.services.litellm_client.time.sleep')
+    def test_retry_rotates_keys_on_rate_limit(self, mock_sleep, mock_get_key, mock_completion):
+        """Test that retry logic rotates to next key on rate limit error."""
+        # First call fails with rate limit, second succeeds
+        mock_completion.side_effect = [
+            Exception("429 Rate limit exceeded"),
+            MagicMock(choices=[MagicMock(message=MagicMock(content="Success"))])
+        ]
+        mock_get_key.side_effect = ["key1", "key2"]
+
+        from core.services.litellm_client import llm_completion
+
+        result = llm_completion(
+            model="gemini/gemini-2.5-flash",
+            prompt="Hello",
+            max_retries=3
+        )
+
+        assert result == "Success"
+        assert mock_get_key.call_count == 2  # Called twice - once per attempt
+        assert mock_completion.call_count == 2
+
+    @patch('core.services.litellm_client.completion')
+    @patch('core.services.litellm_client.get_next_api_key')
+    def test_no_retry_on_non_retryable_error(self, mock_get_key, mock_completion):
+        """Test that non-retryable errors don't trigger retry."""
+        mock_completion.side_effect = Exception("401 Unauthorized")
+        mock_get_key.return_value = "key1"
+
+        from core.services.litellm_client import llm_completion
+
+        with pytest.raises(Exception, match="401"):
+            llm_completion(
+                model="gemini/gemini-2.5-flash",
+                prompt="Hello",
+                max_retries=3
+            )
+
+        assert mock_completion.call_count == 1  # Only one attempt
+
+
+class TestLazyInitialization:
+    """Test cases for lazy initialization."""
+
+    @patch('core.services.llm_utils.setup_litellm_keys')
+    def test_ensure_initialized_calls_setup_once(self, mock_setup):
+        """Test that ensure_initialized only calls setup once."""
+        import core.services.llm_utils as utils
+
+        # Reset initialization state
+        utils.reset_initialization()
+
+        # Call multiple times
+        utils.ensure_initialized()
+        utils.ensure_initialized()
+        utils.ensure_initialized()
+
+        # Should only be called once
+        assert mock_setup.call_count == 1
 
 
 if __name__ == '__main__':

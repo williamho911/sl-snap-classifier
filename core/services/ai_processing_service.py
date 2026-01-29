@@ -5,8 +5,6 @@ Uses LiteLLM for unified multi-provider LLM access.
 """
 
 import asyncio
-import random
-import time
 from typing import List, Dict, Any, Optional, Tuple
 import logging
 
@@ -18,6 +16,7 @@ from core.services.litellm_client import (
     llm_route_query,
     resolve_model_alias,
     get_available_models,
+    sanitize_error_message,
 )
 
 logger = logging.getLogger(__name__)
@@ -187,15 +186,14 @@ async def process_chunk_with_ai(chunk_data: List[Dict[str, Any]], chunk_idx: int
 async def _process_chunk_with_ai_internal(chunk_data: List[Dict[str, Any]], chunk_idx: int,
                                          question: str, model_name: str,
                                          enable_dynamic_thinking: bool = True) -> str:
-    """Internal chunk processing function using LiteLLM."""
+    """Internal chunk processing function using LiteLLM.
+
+    Note: Retry logic and thinking budget handling are now managed by litellm_client.
+    """
     # Resolve model alias to LiteLLM model ID
     resolved_model = resolve_model_alias(model_name)
 
-    # Conservative retry configuration
-    max_retries = 1  # 1 retry (2 total attempts)
-    base_delay = 5   # 5 seconds base delay
-
-    # Prepare data once (outside retry loop)
+    # Prepare data
     cols_to_send = [UID_COLUMN, 'comment_message', SENTIMENT_COLUMN]
     csv_rows = []
 
@@ -211,69 +209,35 @@ async def _process_chunk_with_ai_internal(chunk_data: List[Dict[str, Any]], chun
         chunk_csv=chunk_csv
     )
 
-    # Determine thinking budget based on model
-    if "-no-thinking" in model_name:
-        enable_thinking = False
-        thinking_budget = 0
-    elif "pro" in model_name.lower():
-        # Pro models require thinking - use 1024 as minimum when disabled, -1 for dynamic
-        enable_thinking = enable_dynamic_thinking
-        thinking_budget = -1 if enable_dynamic_thinking else 1024
-    else:
-        # Flash/Flash-lite models can disable thinking
-        enable_thinking = enable_dynamic_thinking
-        thinking_budget = -1 if enable_dynamic_thinking else 0
+    # Determine if thinking should be disabled via model name suffix
+    enable_thinking = enable_dynamic_thinking and "-no-thinking" not in model_name
 
-    # Retry loop
-    for attempt in range(max_retries + 1):
-        try:
-            response = await llm_acompletion(
-                model=resolved_model,
-                prompt=question,
-                system_prompt=system_prompt,
-                temperature=0.7,
-                enable_thinking=enable_thinking,
-                thinking_budget=thinking_budget,
-            )
+    try:
+        # litellm_client handles retry logic and thinking budget internally
+        response = await llm_acompletion(
+            model=resolved_model,
+            prompt=question,
+            system_prompt=system_prompt,
+            temperature=0.7,
+            enable_thinking=enable_thinking,
+            # thinking_budget is auto-determined by litellm_client based on model
+        )
 
-            return response if response else f"No response for chunk {chunk_idx + 1}"
+        return response if response else f"No response for chunk {chunk_idx + 1}"
 
-        except Exception as e:
-            error_str = str(e).lower()
-
-            # Check if it's a retryable error
-            is_retryable_error = any([
-                '429' in error_str,
-                'quota exceeded' in error_str,
-                'rate limit' in error_str,
-                'resource_exhausted' in error_str,
-                'too_many_requests' in error_str,
-                '500' in error_str and 'internal error' in error_str,
-                'an internal error has occurred' in error_str,
-                'internal server error' in error_str
-            ])
-
-            if is_retryable_error and attempt < max_retries:
-                delay = base_delay * (2 ** attempt) + random.uniform(0, 2)
-                error_type = "500 internal" if "500" in error_str else "429 quota"
-                print(f"[CHUNK-{chunk_idx}] {error_type} error, retry {attempt + 1}/{max_retries} in {delay:.1f}s")
-                await asyncio.sleep(delay)
-                continue
-            else:
-                if attempt == max_retries:
-                    print(f"[CHUNK-{chunk_idx}] Max retries reached, giving up: {str(e)[:100]}...")
-                else:
-                    print(f"[CHUNK-{chunk_idx}] Non-retryable error: {str(e)[:100]}...")
-
-                return f"Error processing chunk {chunk_idx + 1}: {str(e)}"
-
-    return f"Error processing chunk {chunk_idx + 1}: Max retries exceeded"
+    except Exception as e:
+        # Log full error internally, return sanitized message
+        logger.error(f"[CHUNK-{chunk_idx}] Error: {e}")
+        return f"Error processing chunk {chunk_idx + 1}: {sanitize_error_message(e)}"
 
 
 async def synthesize_results_with_gemini(question: str, chunk_results: List[str],
                                         model_name: str = "gemini/gemini-2.5-flash",
                                         enable_dynamic_thinking: bool = True) -> str:
-    """Synthesize final answer from chunk results using LiteLLM."""
+    """Synthesize final answer from chunk results using LiteLLM.
+
+    Note: Thinking budget handling is now managed by litellm_client.
+    """
     try:
         if not chunk_results:
             return "No results to synthesize."
@@ -286,32 +250,22 @@ async def synthesize_results_with_gemini(question: str, chunk_results: List[str]
             combined_analysis=combined_analysis
         )
 
-        # Resolve model and determine thinking settings
-        resolved_model = resolve_model_alias(model_name)
+        # Determine if thinking should be disabled via model name suffix
+        enable_thinking = enable_dynamic_thinking and "-no-thinking" not in model_name
 
-        if "-no-thinking" in model_name:
-            enable_thinking = False
-            thinking_budget = 0
-        elif "pro" in model_name.lower():
-            enable_thinking = enable_dynamic_thinking
-            thinking_budget = -1 if enable_dynamic_thinking else 1024
-        else:
-            enable_thinking = enable_dynamic_thinking
-            thinking_budget = -1 if enable_dynamic_thinking else 0
-
+        # litellm_client handles thinking budget internally based on model
         response = await llm_acompletion(
-            model=resolved_model,
+            model=model_name,  # resolve_model_alias is called internally
             prompt=synthesis_prompt,
             temperature=0.5,
             enable_thinking=enable_thinking,
-            thinking_budget=thinking_budget,
         )
 
         return response if response else "Unable to generate final synthesis."
 
     except Exception as e:
         logger.error(f"Synthesis error: {e}")
-        return f"Error in final synthesis: {str(e)}"
+        return f"Error in final synthesis: {sanitize_error_message(e)}"
 
 
 def stream_synthesis_with_gemini(question: str, chunk_results: List[str], query_id: str,
@@ -319,9 +273,10 @@ def stream_synthesis_with_gemini(question: str, chunk_results: List[str], query_
                                 answer_styles: List[str] = None,
                                 enable_dynamic_thinking: bool = True) -> str:
     """
-    Stream synthesis results in real-time chunks with retry logic and CMRS Guidelines support.
+    Stream synthesis results in real-time chunks with CMRS Guidelines support.
 
     Uses LiteLLM for unified provider access with streaming support.
+    Note: Retry logic and thinking budget handling are now managed by litellm_client.
 
     Returns:
         The accumulated full answer text for saving to chat history.
@@ -348,105 +303,69 @@ def stream_synthesis_with_gemini(question: str, chunk_results: List[str], query_
     if "CMRS Guidelines" in answer_styles:
         synthesis_prompt = f"**YOUR PRIMARY OBJECTIVE IS TO FOLLOW THESE GUIDELINES TO STRUCTURE YOUR ANSWER:**\n{CMRS_GUIDELINES}\n\n---\n\n{synthesis_prompt}"
 
-    # Retry configuration
-    max_retries = 3
-    base_delay = 30
+    # Determine if thinking should be disabled via model name suffix
+    enable_thinking = enable_dynamic_thinking and "-no-thinking" not in model_name
 
-    # Resolve model and determine thinking settings
-    resolved_model = resolve_model_alias(model_name)
+    try:
+        logger.info(f"[SYNTHESIS] Starting streaming synthesis with model {model_name}")
 
-    if "-no-thinking" in model_name:
-        enable_thinking = False
-        thinking_budget = 0
-    elif "pro" in model_name.lower():
-        enable_thinking = enable_dynamic_thinking
-        thinking_budget = -1 if enable_dynamic_thinking else 1024
-    else:
-        enable_thinking = enable_dynamic_thinking
-        thinking_budget = -1 if enable_dynamic_thinking else 0
-
-    # Retry loop
-    for attempt in range(max_retries + 1):
+        # Try streaming - litellm_client handles retry and thinking budget internally
         try:
-            print(f"[SYNTHESIS] Attempt {attempt + 1}/{max_retries + 1} for model {resolved_model}")
+            chunk_index = 1
+            for text_chunk in llm_completion_stream(
+                model=model_name,  # resolve_model_alias is called internally
+                prompt=synthesis_prompt,
+                temperature=0.5,
+                enable_thinking=enable_thinking,
+            ):
+                accumulated_answer += text_chunk
+                stream_manager.publish_message(
+                    query_id,
+                    'answer_chunk',
+                    text_chunk,
+                    chunk_index=chunk_index
+                )
+                chunk_index += 1
 
-            # Try streaming
-            try:
+            logger.info("[SYNTHESIS] Streaming synthesis completed successfully")
+            return accumulated_answer
+
+        except Exception as streaming_error:
+            logger.warning(f"[SYNTHESIS] Streaming failed, trying non-streaming: {sanitize_error_message(streaming_error)}")
+
+            # Fallback to non-streaming
+            response = llm_completion(
+                model=model_name,
+                prompt=synthesis_prompt,
+                temperature=0.5,
+                enable_thinking=enable_thinking,
+            )
+            if response:
+                accumulated_answer = response
+                chunk_size = 100
                 chunk_index = 1
-                for text_chunk in llm_completion_stream(
-                    model=resolved_model,
-                    prompt=synthesis_prompt,
-                    temperature=0.5,
-                    enable_thinking=enable_thinking,
-                    thinking_budget=thinking_budget,
-                ):
-                    accumulated_answer += text_chunk
+
+                for i in range(0, len(response), chunk_size):
+                    chunk_text = response[i:i + chunk_size]
                     stream_manager.publish_message(
                         query_id,
                         'answer_chunk',
-                        text_chunk,
+                        chunk_text,
                         chunk_index=chunk_index
                     )
                     chunk_index += 1
 
-                print(f"[SYNTHESIS] Streaming synthesis completed successfully")
+                logger.info("[SYNTHESIS] Non-streaming synthesis completed successfully")
                 return accumulated_answer
 
-            except Exception as streaming_error:
-                print(f"[SYNTHESIS] Streaming failed, trying non-streaming: {streaming_error}")
-                # Fallback to non-streaming
-                response = llm_completion(
-                    model=resolved_model,
-                    prompt=synthesis_prompt,
-                    temperature=0.5,
-                    enable_thinking=enable_thinking,
-                    thinking_budget=thinking_budget,
-                )
-                if response:
-                    accumulated_answer = response
-                    chunk_size = 100
-                    chunk_index = 1
+    except Exception as e:
+        # Log full error internally
+        logger.error(f"[SYNTHESIS] Error: {e}")
 
-                    for i in range(0, len(response), chunk_size):
-                        chunk_text = response[i:i + chunk_size]
-                        stream_manager.publish_message(
-                            query_id,
-                            'answer_chunk',
-                            chunk_text,
-                            chunk_index=chunk_index
-                        )
-                        chunk_index += 1
-
-                    print(f"[SYNTHESIS] Non-streaming synthesis completed successfully")
-                    return accumulated_answer
-
-        except Exception as e:
-            error_str = str(e).lower()
-
-            is_retryable = any([
-                '429' in error_str,
-                '500' in error_str,
-                'quota exceeded' in error_str,
-                'rate limit' in error_str,
-                'resource_exhausted' in error_str,
-                'too_many_requests' in error_str,
-                'internal error' in error_str,
-                'service unavailable' in error_str,
-                'overloaded' in error_str
-            ])
-
-            if is_retryable and attempt < max_retries:
-                delay = base_delay * (2 ** attempt)
-                print(f"[SYNTHESIS] Retry {attempt + 1}/{max_retries} in {delay}s due to: {str(e)[:50]}...")
-                time.sleep(delay)
-                continue
-            else:
-                error_message = f"Synthesis failed after {attempt + 1} attempts: {str(e)[:100]}"
-                print(f"[SYNTHESIS] {error_message}")
-
-                fallback_msg = f"Analysis completed based on processed data segments. (Synthesis error: {str(e)[:50]})"
-                stream_manager.publish_message(query_id, 'answer_chunk', fallback_msg)
-                return fallback_msg
+        # Return sanitized error message to user
+        fallback_msg = f"Analysis completed based on processed data segments. ({sanitize_error_message(e)})"
+        stream_manager.publish_message(query_id, 'answer_chunk', fallback_msg)
+        return fallback_msg
 
     fallback_msg = "Analysis completed based on processed data segments."
     stream_manager.publish_message(query_id, 'answer_chunk', fallback_msg)
