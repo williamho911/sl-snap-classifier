@@ -74,16 +74,33 @@ def get_provider_from_model(model: str) -> str:
         model: LiteLLM model string (e.g., "gemini/gemini-2.5-flash", "openrouter/anthropic/claude-3")
 
     Returns:
-        Provider name (e.g., "gemini", "openrouter", "openai")
+        Provider name (e.g., "gemini", "openrouter", "openai", "anthropic")
     """
     if "/" in model:
         return model.split("/")[0].lower()
-    # Default to openai for models without provider prefix
+    # Default to openai for models without provider prefix (e.g., "gpt-4-turbo")
     return "openai"
 
 
+def _get_first_available_model(models: List[str]) -> Optional[str]:
+    """Get the first model from a list whose provider is available.
+
+    Args:
+        models: List of model IDs in priority order
+
+    Returns:
+        First available model ID, or None if no providers available
+    """
+    for model in models:
+        provider = get_provider_from_model(model)
+        if config.is_provider_available(provider):
+            return model
+
+    return None
+
+
 def resolve_model_alias(model_or_alias: str) -> str:
-    """Resolve a model alias to its LiteLLM model ID.
+    """Resolve a model alias to its LiteLLM model ID, with automatic fallback.
 
     Args:
         model_or_alias: Either a display name alias, raw model name, or direct LiteLLM model ID
@@ -91,36 +108,97 @@ def resolve_model_alias(model_or_alias: str) -> str:
     Returns:
         LiteLLM-compatible model ID (with proper provider prefix)
     """
-    # Already has provider prefix (e.g., "gemini/gemini-2.5-flash") - return as-is
-    if "/" in model_or_alias:
-        return model_or_alias
-
-    # Check if it's a display name alias in our config (e.g., "Basic" -> "gemini/gemini-2.5-flash-lite")
+    # Check if it's a display name alias in our config (e.g., "Basic" -> list of models)
     if model_or_alias in config.MODEL_ALIASES:
-        return config.MODEL_ALIASES[model_or_alias]
+        models = config.MODEL_ALIASES[model_or_alias]
+        # Handle both list format and legacy string format
+        if isinstance(models, list):
+            available = _get_first_available_model(models)
+            if available:
+                if available != models[0]:
+                    logger.info(f"Using fallback model {available} for alias '{model_or_alias}'")
+                return available
+            # No provider available, return first model anyway (will fail at API call)
+            logger.warning(f"No provider available for alias '{model_or_alias}', using {models[0]}")
+            return models[0]
+        else:
+            # Legacy string format - resolve and check availability
+            return _resolve_single_model(models)
 
+    # Not an alias, resolve as single model
+    return _resolve_single_model(model_or_alias)
+
+
+def _resolve_single_model(model: str) -> str:
+    """Resolve a single model string and check provider availability.
+
+    Args:
+        model: Model ID or raw model name
+
+    Returns:
+        Resolved model ID with fallback if needed
+    """
+    resolved = model
+
+    # Already has provider prefix (e.g., "gemini/gemini-2.5-flash") - use as-is
+    if "/" in model:
+        resolved = model
     # Handle raw model names from frontend (e.g., "gemini-2.5-flash-lite")
-    # These need the "gemini/" prefix for LiteLLM to use Google AI Studio (API key) instead of Vertex AI
-    if model_or_alias.startswith("gemini-"):
-        return f"gemini/{model_or_alias}"
+    elif model.startswith("gemini-"):
+        resolved = f"gemini/{model}"
+    # Handle GPT models - use openrouter prefix if available, else direct OpenAI
+    elif model.startswith("gpt-"):
+        if config.is_provider_available("openrouter"):
+            resolved = f"openrouter/openai/{model}"
+        else:
+            resolved = model  # Direct OpenAI
 
-    # Handle GPT models - use openrouter prefix if OPENROUTER_API_KEY is set, else direct OpenAI
-    if model_or_alias.startswith("gpt-"):
-        if config.OPENROUTER_API_KEY:
-            return f"openrouter/openai/{model_or_alias}"
-        return model_or_alias  # Direct OpenAI
+    # Check if provider is available
+    provider = get_provider_from_model(resolved)
+    if not config.is_provider_available(provider):
+        # Try to find a fallback from available providers
+        available_providers = config.get_available_providers()
+        if available_providers:
+            fallback = _get_default_model_for_provider(available_providers[0])
+            logger.info(f"Provider '{provider}' unavailable, using fallback {fallback} instead of {resolved}")
+            return fallback
+        else:
+            logger.warning(f"No providers available for model {resolved}")
 
-    # Return as-is for other models
-    return model_or_alias
+    return resolved
+
+
+def _get_default_model_for_provider(provider: str) -> str:
+    """Get the default model for a provider.
+
+    Args:
+        provider: Provider name
+
+    Returns:
+        Default model ID for the provider
+    """
+    defaults = {
+        "gemini": "gemini/gemini-2.5-flash",
+        "openrouter": "openrouter/google/gemini-2.5-flash",
+        "openai": "gpt-4-turbo",
+        "anthropic": "anthropic/claude-3-5-sonnet-20241022",
+    }
+    return defaults.get(provider, "gemini/gemini-2.5-flash")
 
 
 def get_available_models() -> Dict[str, str]:
-    """Get all available model aliases and their LiteLLM IDs.
+    """Get all available model aliases and their primary LiteLLM IDs.
 
     Returns:
-        Dict mapping display names to LiteLLM model IDs
+        Dict mapping display names to primary LiteLLM model IDs
     """
-    return config.MODEL_ALIASES.copy()
+    result = {}
+    for alias, models in config.MODEL_ALIASES.items():
+        if isinstance(models, list):
+            result[alias] = models[0] if models else ""
+        else:
+            result[alias] = models
+    return result
 
 
 def _build_messages(
@@ -446,8 +524,9 @@ def llm_route_query(
     Returns:
         Tuple of (model_id, model_alias, complexity_reason, data_reason, requires_data)
     """
-    # Use the fastest available model for routing (Basic/Flash-Lite)
-    router_model = "gemini/gemini-2.5-flash-lite"
+    # Use the fastest available model for routing
+    # Try gemini first, fall back to other providers
+    router_model = resolve_model_alias("Basic")  # This will auto-fallback if gemini unavailable
 
     is_first_question = not chat_history or len(chat_history) == 0
     history_context = ""
@@ -509,10 +588,13 @@ def llm_route_query(
         data_reason = "Routing error"
         requires_data = True
 
-    # Map complexity to model
+    # Map complexity to model (using resolve_model_alias for automatic fallback)
     if "simple" in complexity:
-        return "gemini/gemini-2.5-flash-lite", "Basic", complexity_reason, data_reason, requires_data
+        model = resolve_model_alias("Basic")
+        return model, "Basic", complexity_reason, data_reason, requires_data
     elif "medium" in complexity:
-        return "gemini/gemini-2.5-flash", "Fast", complexity_reason, data_reason, requires_data
+        model = resolve_model_alias("Fast")
+        return model, "Fast", complexity_reason, data_reason, requires_data
     else:
-        return "gemini/gemini-2.5-pro-exp-03-25", "Thinking", complexity_reason, data_reason, requires_data
+        model = resolve_model_alias("Thinking")
+        return model, "Thinking", complexity_reason, data_reason, requires_data

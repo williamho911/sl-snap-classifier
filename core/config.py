@@ -100,34 +100,39 @@ class Config(BaseConfig):
     # =============================================================================
     # LLM Provider Configuration (via LiteLLM)
     # =============================================================================
-    DEFAULT_LLM_PROVIDER: str = "gemini"
     GEMINI_API_KEY: str = ""
     OPENROUTER_API_KEY: str = ""
     OPENAI_API_KEY: str = ""
     ANTHROPIC_API_KEY: str = ""
 
-    # Unified model aliases map (provider-agnostic display names -> LiteLLM model IDs)
+    # Model aliases map (display names -> prioritized model list)
+    # Each alias maps to a list of equivalent models in priority order (first available wins)
     # LiteLLM format: "provider/model-name" or just "model-name" for OpenAI
     MODEL_ALIASES: dict = {
-        # Display Name -> LiteLLM model ID
-        "Auto Routing": "auto",  # Special: handled by routing logic
-        "Advanced Thinking (preview)": "gemini/gemini-2.5-pro-preview-05-06",
-        "Thinking": "gemini/gemini-2.5-pro-exp-03-25",
-        "Fast": "gemini/gemini-2.5-flash",
-        "Basic": "gemini/gemini-2.5-flash-lite",
-        # OpenRouter models (examples)
-        "Claude 3.5 Sonnet": "openrouter/anthropic/claude-3.5-sonnet",
-        "Claude 3 Opus": "openrouter/anthropic/claude-3-opus",
-        "GPT-4o": "openrouter/openai/gpt-4o",
-        # Direct OpenAI (if configured)
-        "GPT-4 Turbo": "gpt-4-turbo",
+        "Auto Routing": ["auto"],  # Special: handled by routing logic
+        "Advanced Thinking (preview)": [
+            "gemini/gemini-2.5-pro-preview-05-06",
+            "openrouter/google/gemini-2.5-pro-preview-05-06",
+        ],
+        "Thinking": [
+            "gemini/gemini-2.5-pro-exp-03-25",
+            "openrouter/google/gemini-2.5-pro-exp-03-25",
+        ],
+        "Fast": [
+            "gemini/gemini-2.5-flash",
+            "openrouter/google/gemini-2.5-flash",
+        ],
+        "Basic": [
+            "gemini/gemini-2.5-flash-lite",
+            "openrouter/google/gemini-2.5-flash",  # flash-lite not on openrouter, use flash
+        ],
     }
 
     @computed_field
     @property
     def gemini_api_keys(self) -> list[str]:
         """Parse comma-separated Gemini API keys for LiteLLM rotation."""
-        return self._parse_api_keys(self.GEMINI_API_KEY, "GEMINI_API_KEY")
+        return self._parse_api_keys(self.GEMINI_API_KEY, "GEMINI_API_KEY", required=False)
 
     @computed_field
     @property
@@ -193,6 +198,34 @@ class Config(BaseConfig):
             "anthropic": self.anthropic_api_keys,
         }
         return provider_map.get(provider.lower(), [])
+
+    def get_available_providers(self) -> list[str]:
+        """Get list of providers that have API keys configured.
+
+        Returns:
+            List of provider names with valid API keys
+        """
+        providers = []
+        if self.gemini_api_keys:
+            providers.append("gemini")
+        if self.openrouter_api_keys:
+            providers.append("openrouter")
+        if self.openai_api_keys:
+            providers.append("openai")
+        if self.anthropic_api_keys:
+            providers.append("anthropic")
+        return providers
+
+    def is_provider_available(self, provider: str) -> bool:
+        """Check if a provider has API keys configured.
+
+        Args:
+            provider: Provider name (gemini, openrouter, openai, anthropic)
+
+        Returns:
+            True if provider has at least one API key configured
+        """
+        return len(self.get_api_keys_for_provider(provider)) > 0
 
     # AWS S3 Configuration (load from environment)
     AWS_ACCESS_KEY_ID: Optional[str] = None

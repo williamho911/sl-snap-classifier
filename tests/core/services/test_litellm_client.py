@@ -15,51 +15,97 @@ from unittest.mock import patch, MagicMock, AsyncMock
 class TestModelAliasResolution:
     """Test cases for model alias resolution."""
 
-    def test_resolve_known_alias(self):
-        """Test resolving a known model alias."""
+    @patch('core.services.litellm_client.config')
+    def test_resolve_known_alias(self, mock_config):
+        """Test resolving a known model alias when gemini is available."""
         from core.services.litellm_client import resolve_model_alias
+
+        mock_config.MODEL_ALIASES = {
+            "Fast": ["gemini/gemini-2.5-flash", "openrouter/openai/gpt-4o-mini"],
+        }
+        mock_config.is_provider_available.return_value = True
 
         result = resolve_model_alias("Fast")
         assert result == "gemini/gemini-2.5-flash"
 
-    def test_resolve_thinking_alias(self):
-        """Test resolving the Thinking alias."""
+    @patch('core.services.litellm_client.config')
+    def test_resolve_thinking_alias(self, mock_config):
+        """Test resolving the Thinking alias when gemini is available."""
         from core.services.litellm_client import resolve_model_alias
+
+        mock_config.MODEL_ALIASES = {
+            "Thinking": ["gemini/gemini-2.5-pro-exp-03-25", "openrouter/anthropic/claude-3.5-sonnet"],
+        }
+        mock_config.is_provider_available.return_value = True
 
         result = resolve_model_alias("Thinking")
         assert result == "gemini/gemini-2.5-pro-exp-03-25"
 
-    def test_resolve_direct_model_id(self):
-        """Test that direct model IDs are returned as-is."""
+    @patch('core.services.litellm_client.config')
+    def test_resolve_alias_fallback_when_primary_unavailable(self, mock_config):
+        """Test that alias falls back to second model when first provider unavailable."""
         from core.services.litellm_client import resolve_model_alias
+
+        mock_config.MODEL_ALIASES = {
+            "Fast": ["gemini/gemini-2.5-flash", "openrouter/openai/gpt-4o-mini"],
+        }
+        # Gemini unavailable, openrouter available
+        mock_config.is_provider_available.side_effect = lambda p: p == "openrouter"
+
+        result = resolve_model_alias("Fast")
+        assert result == "openrouter/openai/gpt-4o-mini"
+
+    @patch('core.services.litellm_client.config')
+    def test_resolve_direct_model_id(self, mock_config):
+        """Test that direct model IDs are returned as-is when provider available."""
+        from core.services.litellm_client import resolve_model_alias
+
+        mock_config.MODEL_ALIASES = {}
+        mock_config.is_provider_available.return_value = True
 
         result = resolve_model_alias("gemini/gemini-2.5-flash")
         assert result == "gemini/gemini-2.5-flash"
 
-    def test_resolve_unknown_returns_input(self):
+    @patch('core.services.litellm_client.config')
+    def test_resolve_unknown_returns_input(self, mock_config):
         """Test that unknown aliases return input as-is."""
         from core.services.litellm_client import resolve_model_alias
+
+        mock_config.MODEL_ALIASES = {}
+        mock_config.is_provider_available.return_value = True
 
         result = resolve_model_alias("unknown-model")
         assert result == "unknown-model"
 
-    def test_resolve_raw_gemini_model_adds_prefix(self):
+    @patch('core.services.litellm_client.config')
+    def test_resolve_raw_gemini_model_adds_prefix(self, mock_config):
         """Test that raw gemini model names get the gemini/ prefix."""
         from core.services.litellm_client import resolve_model_alias
+
+        mock_config.MODEL_ALIASES = {}
+        mock_config.is_provider_available.return_value = True
 
         result = resolve_model_alias("gemini-2.5-flash-lite")
         assert result == "gemini/gemini-2.5-flash-lite"
 
-    def test_resolve_raw_gemini_flash(self):
+    @patch('core.services.litellm_client.config')
+    def test_resolve_raw_gemini_flash(self, mock_config):
         """Test that gemini-2.5-flash gets the prefix."""
         from core.services.litellm_client import resolve_model_alias
+
+        mock_config.MODEL_ALIASES = {}
+        mock_config.is_provider_available.return_value = True
 
         result = resolve_model_alias("gemini-2.5-flash")
         assert result == "gemini/gemini-2.5-flash"
 
-    def test_resolve_raw_gemini_pro(self):
+    @patch('core.services.litellm_client.config')
+    def test_resolve_raw_gemini_pro(self, mock_config):
         """Test that gemini-2.5-pro gets the prefix."""
         from core.services.litellm_client import resolve_model_alias
+
+        mock_config.MODEL_ALIASES = {}
+        mock_config.is_provider_available.return_value = True
 
         result = resolve_model_alias("gemini-2.5-pro")
         assert result == "gemini/gemini-2.5-pro"
