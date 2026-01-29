@@ -6,6 +6,7 @@ This document explains the migration of cmrs-classifier from Google GenAI SDK to
 
 - Unified LLM access via LiteLLM (one API for many providers)
 - Native key rotation: comma-separated keys per provider
+- **Key rotation is handled by the cmrs-classifier wrapper, not by LiteLLM itself.**
 - Consistent streaming and completion interfaces
 - Unified model alias map across providers
 
@@ -31,12 +32,9 @@ This document explains the migration of cmrs-classifier from Google GenAI SDK to
 
 ## Environment Variables
 
-LiteLLM reads provider keys from env. Comma-separated values enable native rotation.
+LiteLLM reads provider keys from env. Comma-separated values enable rotation. **Key rotation is performed by the cmrs-classifier wrapper, not by LiteLLM itself.**
 
 ```
-# Default provider
-DEFAULT_LLM_PROVIDER=gemini
-
 # Provider keys (comma-separated for rotation)
 GEMINI_API_KEY=key1,key2
 OPENROUTER_API_KEY=router_key1,router_key2
@@ -46,7 +44,7 @@ ANTHROPIC_API_KEY=
 
 Notes:
 - Keys are parsed by `core/config.Config` and also exported to `os.environ` by the LiteLLM wrapper.
-- Rotation is handled internally by LiteLLM—no custom manager required.
+- **Rotation is handled by the cmrs-classifier wrapper via round-robin, not by LiteLLM.**
 
 ## Unified Model Aliases
 
@@ -146,6 +144,7 @@ poetry run pytest tests/core/services/test_litellm_client.py -v
 - Missing keys: `core/config.Config` will raise if required keys (e.g., GEMINI_API_KEY) are unset
 - Streaming differences: LiteLLM uses OpenAI-style `delta.content`; wrapper normalizes usage
 - Thinking mode: ensure you use aliases or pass `enable_thinking`/`thinking_budget` for Gemini
+- **API key rotation is performed by the cmrs-classifier wrapper, not by LiteLLM.**
 
 ## References
 

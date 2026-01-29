@@ -82,7 +82,7 @@ worker: ## Start celery worker for classification tasks
 	$(eval include .env)
 	$(eval export $(sh sed 's/=.*//' .env))
 
-	poetry run celery -A worker worker -l info --concurrency=20 --pool=threads --queues=classification-queue,test-queue,ama-queue
+	poetry run celery -A worker worker -l info --concurrency=20 --queues=classification-queue,test-queue,ama-queue
 
 .PHONY: celery-worker
 celery-worker: worker ## Alias for worker command
