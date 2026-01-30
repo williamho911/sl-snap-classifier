@@ -1,14 +1,15 @@
 # LiteLLM Migration Guide (January 2026)
 
-This document explains the migration of cmrs-classifier from Google GenAI SDK to LiteLLM, enabling unified multi-provider support (Gemini, OpenRouter, OpenAI, Anthropic) with native API key rotation.
+This document explains the migration of cmrs-classifier from Google GenAI SDK to LiteLLM, enabling unified multi-provider support (Gemini, OpenRouter, OpenAI, Anthropic).
 
 ## Overview
 
 - Unified LLM access via LiteLLM (one API for many providers)
-- Native key rotation: comma-separated keys per provider
-- **Key rotation is handled by the cmrs-classifier wrapper, not by LiteLLM itself.**
+- **API key rotation**: comma-separated keys per provider, handled by cmrs-classifier wrapper (thread-safe round-robin)
+- **Provider fallback**: each model alias maps to a prioritized list of equivalent models; first available provider wins
+- All API keys are optional — app starts as long as at least one provider is configured
 - Consistent streaming and completion interfaces
-- Unified model alias map across providers
+- Focused on Gemini models with OpenRouter fallback
 
 ## What Changed
 
@@ -16,25 +17,29 @@ This document explains the migration of cmrs-classifier from Google GenAI SDK to
   - Added: `litellm`
   - Removed: `google-genai`, `google-generativeai`
 - Environment variables:
-  - Added: `DEFAULT_LLM_PROVIDER`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`
-  - Kept: `GEMINI_API_KEY` (now used by LiteLLM)
+  - Removed: `DEFAULT_LLM_PROVIDER` (no longer needed)
+  - Kept: `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`
+  - All keys are now **optional** (app starts without them, fails only when LLM call is made)
 - Config:
-  - Added unified `MODEL_ALIASES` and multi-provider key parsing in `core/config.py`
+  - `MODEL_ALIASES` now maps to **lists** of models (primary + fallbacks) in `core/config.py`
+  - Added `is_provider_available()` and `get_available_providers()` helpers
 - Services:
   - New LiteLLM wrapper: `core/services/litellm_client.py`
+  - Thread-safe key rotation with `threading.Lock`
+  - Automatic provider fallback in `resolve_model_alias()`
   - Updated: `core/services/gemini_client.py`, `core/services/ai_processing_service.py`
 - Tests:
   - Added: `tests/core/services/test_litellm_client.py`
-  - Removed: key-rotation tests for custom manager
+  - Tests mock `config` to verify fallback behavior
 - Removed files:
   - `core/services/api_key_manager.py`
   - `docs/API_KEY_ROTATION_README.md`, `docs/API_KEY_ROTATION_SUMMARY.md`
 
 ## Environment Variables
 
-LiteLLM reads provider keys from env. Comma-separated values enable rotation. **Key rotation is performed by the cmrs-classifier wrapper, not by LiteLLM itself.**
+Comma-separated values enable key rotation within each provider.
 
-```
+```bash
 # Provider keys (comma-separated for rotation)
 GEMINI_API_KEY=key1,key2
 OPENROUTER_API_KEY=router_key1,router_key2
@@ -43,37 +48,57 @@ ANTHROPIC_API_KEY=
 ```
 
 Notes:
-- Keys are parsed by `core/config.Config` and also exported to `os.environ` by the LiteLLM wrapper.
-- **Rotation is handled by the cmrs-classifier wrapper via round-robin, not by LiteLLM.**
+- All keys are **optional** — configure at least one provider
+- Keys are parsed by `core/config.Config` and exported to `os.environ` for LiteLLM
+- **Rotation is thread-safe** (uses `threading.Lock` for Celery worker compatibility)
 
-## Unified Model Aliases
+## Model Aliases with Fallback
 
-Model aliases are defined in `core/config.py` (`MODEL_ALIASES`). Examples:
+Model aliases are defined in `core/config.py` (`MODEL_ALIASES`). Each alias maps to a **list** of equivalent models in priority order:
 
+```python
+MODEL_ALIASES = {
+    "Auto Routing": ["auto"],  # Special: handled by routing logic
+    "Advanced Thinking (preview)": [
+        "gemini/gemini-2.5-pro-preview-05-06",
+        "openrouter/google/gemini-2.5-pro-preview-05-06",
+    ],
+    "Thinking": [
+        "gemini/gemini-2.5-pro-exp-03-25",
+        "openrouter/google/gemini-2.5-pro-exp-03-25",
+    ],
+    "Fast": [
+        "gemini/gemini-2.5-flash",
+        "openrouter/google/gemini-2.5-flash",
+    ],
+    "Basic": [
+        "gemini/gemini-2.5-flash-lite",
+        "openrouter/google/gemini-2.5-flash",  # fallback (flash-lite not on openrouter)
+    ],
+}
 ```
-"Auto Routing" -> "auto" (handled by routing helper)
-"Advanced Thinking (preview)" -> "gemini/gemini-2.5-pro-preview-05-06"
-"Thinking" -> "gemini/gemini-2.5-pro-exp-03-25"
-"Fast" -> "gemini/gemini-2.5-flash"
-"Basic" -> "gemini/gemini-2.5-flash-lite"
-"Claude 3.5 Sonnet" -> "openrouter/anthropic/claude-3.5-sonnet"
-"Claude 3 Opus" -> "openrouter/anthropic/claude-3-opus"
-"GPT-4o" -> "openrouter/openai/gpt-4o"
-"GPT-4 Turbo" -> "gpt-4-turbo"
-```
 
-Use aliases with the LiteLLM wrapper; it resolves to provider-specific IDs.
+The wrapper tries each model in order until it finds one whose provider has API keys configured.
 
-## New LiteLLM Wrapper
+## LiteLLM Wrapper
 
 File: `core/services/litellm_client.py`
 
-- `llm_completion(model, prompt, ...)` — sync
-- `llm_acompletion(model, prompt, ...)` — async
+### Functions
+
+- `llm_completion(model, prompt, ...)` — sync completion
+- `llm_acompletion(model, prompt, ...)` — async completion
 - `llm_completion_stream(model, prompt, ...)` — sync streaming generator
 - `llm_acompletion_stream(model, prompt, ...)` — async streaming generator
-- `llm_route_query(user_query, chat_history)` — fast router using a lite model
-- Handles Gemini thinking via `extra_body`:
+- `llm_route_query(user_query, chat_history)` — auto-routing using Basic model
+- `resolve_model_alias(model_or_alias)` — resolves alias to first available model
+
+### Features
+
+- **Thread-safe key rotation**: `_key_indices` protected by `threading.Lock`
+- **Automatic fallback**: if primary provider unavailable, uses next in list
+- **Defensive streaming**: guards against missing `delta`/`content` attributes
+- **Gemini thinking mode**: via `extra_body`:
   - Pro models: `thinking_budget = -1` (dynamic) or `1024` when disabled
   - Flash/Lite: `thinking_budget = -1` (dynamic) or `0` to disable
 
@@ -85,7 +110,7 @@ Synchronous completion:
 from core.services.litellm_client import llm_completion
 
 text = llm_completion(
-    model="Fast",  # alias -> gemini/gemini-2.5-flash
+    model="Fast",  # alias -> gemini/gemini-2.5-flash (or openrouter fallback)
     prompt="Summarize this feedback",
     temperature=0.7,
 )
@@ -97,7 +122,7 @@ Async completion:
 from core.services.litellm_client import llm_acompletion
 
 resp = await llm_acompletion(
-    model="Thinking",  # alias -> gemini/gemini-2.5-pro-exp-03-25
+    model="Thinking",
     prompt="Deep analysis of complaints",
     enable_thinking=True,
 )
@@ -125,15 +150,16 @@ model_id, alias, comp_reason, data_reason, needs_data = llm_route_query(
 
 ## Migration Checklist
 
-1. Update env: set `GEMINI_API_KEY`, optionally other provider keys
-2. Install deps:
+1. Update env: set at least one of `GEMINI_API_KEY` or `OPENROUTER_API_KEY`
+2. Remove `DEFAULT_LLM_PROVIDER` from `.env` (no longer used)
+3. Install deps:
 
 ```bash
 poetry lock
 poetry install
 ```
 
-3. Run tests:
+4. Run tests:
 
 ```bash
 poetry run pytest tests/core/services/test_litellm_client.py -v
@@ -141,12 +167,16 @@ poetry run pytest tests/core/services/test_litellm_client.py -v
 
 ## Troubleshooting
 
-- Missing keys: `core/config.Config` will raise if required keys (e.g., GEMINI_API_KEY) are unset
-- Streaming differences: LiteLLM uses OpenAI-style `delta.content`; wrapper normalizes usage
-- Thinking mode: ensure you use aliases or pass `enable_thinking`/`thinking_budget` for Gemini
-- **API key rotation is performed by the cmrs-classifier wrapper, not by LiteLLM.**
+| Issue | Solution |
+|-------|----------|
+| No LLM calls work | Configure at least one provider's API key |
+| Primary model fails | Check fallback is configured in `MODEL_ALIASES` |
+| Uneven key rotation | Ensure you're using latest code with `threading.Lock` |
+| Streaming `AttributeError` | Update to latest wrapper with defensive `getattr` guards |
+| Thinking mode issues | Use aliases or pass `enable_thinking`/`thinking_budget` for Gemini |
 
 ## References
 
 - LiteLLM: https://docs.litellm.ai
 - Gemini: https://ai.google.dev
+- OpenRouter: https://openrouter.ai/docs
