@@ -514,14 +514,28 @@ class CommentRepository(BaseRepository[Comment]):
 
         try:
             # Extract unique category names using PostgreSQL JSON functions
+            # Handle both array format [{"category_name": "..."}] and object format {"category_name": "..."}
             category_query = text("""
-                SELECT DISTINCT elem->>'category_name' as category_name
-                FROM comments,
-                     jsonb_array_elements(category_classification::jsonb) as elem
-                WHERE category_classification IS NOT NULL
-                  AND elem->>'category_name' IS NOT NULL
-                  AND elem->>'category_name' != ''
-                  AND elem->>'category_name' !~ '^[0-9]+$'
+                SELECT DISTINCT category_name FROM (
+                    -- Array format
+                    SELECT elem->>'category_name' as category_name
+                    FROM comments,
+                         jsonb_array_elements(category_classification::jsonb) as elem
+                    WHERE category_classification IS NOT NULL
+                      AND jsonb_typeof(category_classification::jsonb) = 'array'
+                      AND elem->>'category_name' IS NOT NULL
+                      AND elem->>'category_name' != ''
+                      AND elem->>'category_name' !~ '^[0-9]+$'
+                    UNION
+                    -- Object format
+                    SELECT category_classification->>'category_name' as category_name
+                    FROM comments
+                    WHERE category_classification IS NOT NULL
+                      AND jsonb_typeof(category_classification::jsonb) = 'object'
+                      AND category_classification->>'category_name' IS NOT NULL
+                      AND category_classification->>'category_name' != ''
+                      AND category_classification->>'category_name' !~ '^[0-9]+$'
+                ) combined
             """)
             result = await self.session.execute(category_query)
             for row in result:
@@ -529,14 +543,28 @@ class CommentRepository(BaseRepository[Comment]):
                     categories_set.add(row.category_name.strip())
 
             # Extract unique product names using PostgreSQL JSON functions
+            # Handle both array format [{"product_name": "..."}] and object format {"product_name": "..."}
             product_query = text("""
-                SELECT DISTINCT elem->>'product_name' as product_name
-                FROM comments,
-                     jsonb_array_elements(product_classification::jsonb) as elem
-                WHERE product_classification IS NOT NULL
-                  AND elem->>'product_name' IS NOT NULL
-                  AND elem->>'product_name' != ''
-                  AND elem->>'product_name' != 'None'
+                SELECT DISTINCT product_name FROM (
+                    -- Array format
+                    SELECT elem->>'product_name' as product_name
+                    FROM comments,
+                         jsonb_array_elements(product_classification::jsonb) as elem
+                    WHERE product_classification IS NOT NULL
+                      AND jsonb_typeof(product_classification::jsonb) = 'array'
+                      AND elem->>'product_name' IS NOT NULL
+                      AND elem->>'product_name' != ''
+                      AND elem->>'product_name' != 'None'
+                    UNION
+                    -- Object format
+                    SELECT product_classification->>'product_name' as product_name
+                    FROM comments
+                    WHERE product_classification IS NOT NULL
+                      AND jsonb_typeof(product_classification::jsonb) = 'object'
+                      AND product_classification->>'product_name' IS NOT NULL
+                      AND product_classification->>'product_name' != ''
+                      AND product_classification->>'product_name' != 'None'
+                ) combined
             """)
             result = await self.session.execute(product_query)
             for row in result:
@@ -756,21 +784,33 @@ class CommentRepository(BaseRepository[Comment]):
             params['sentiments'] = capitalized_sentiments
 
         # Category filter - check if any category in the JSON array matches
+        # Handle both array format [{"category_name": "..."}] and object format {"category_name": "..."}
         if categories:
             where_conditions.append("""
-                EXISTS (
-                    SELECT 1 FROM jsonb_array_elements(c.category_classification::jsonb) as cat
-                    WHERE cat->>'category_name' = ANY(:categories)
+                (
+                    (jsonb_typeof(c.category_classification::jsonb) = 'array' AND EXISTS (
+                        SELECT 1 FROM jsonb_array_elements(c.category_classification::jsonb) as cat
+                        WHERE cat->>'category_name' = ANY(:categories)
+                    ))
+                    OR
+                    (jsonb_typeof(c.category_classification::jsonb) = 'object' AND
+                        c.category_classification->>'category_name' = ANY(:categories))
                 )
             """)
             params['categories'] = categories
 
         # Product filter - check if any product in the JSON array matches
+        # Handle both array format [{"product_name": "..."}] and object format {"product_name": "..."}
         if products:
             where_conditions.append("""
-                EXISTS (
-                    SELECT 1 FROM jsonb_array_elements(c.product_classification::jsonb) as prod
-                    WHERE prod->>'product_name' = ANY(:products)
+                (
+                    (jsonb_typeof(c.product_classification::jsonb) = 'array' AND EXISTS (
+                        SELECT 1 FROM jsonb_array_elements(c.product_classification::jsonb) as prod
+                        WHERE prod->>'product_name' = ANY(:products)
+                    ))
+                    OR
+                    (jsonb_typeof(c.product_classification::jsonb) = 'object' AND
+                        c.product_classification->>'product_name' = ANY(:products))
                 )
             """)
             params['products'] = products
@@ -1050,19 +1090,31 @@ class CommentRepository(BaseRepository[Comment]):
                 params['sentiments'] = capitalized_sentiments
             if filters.get('categories'):
                 # Filter by category - check if any category in the array matches
+                # Handle both array format [{"category_name": "..."}] and object format {"category_name": "..."}
                 where_conditions.append("""
-                    EXISTS (
-                        SELECT 1 FROM jsonb_array_elements(c.category_classification::jsonb) as cat
-                        WHERE cat->>'category_name' = ANY(:categories)
+                    (
+                        (jsonb_typeof(c.category_classification::jsonb) = 'array' AND EXISTS (
+                            SELECT 1 FROM jsonb_array_elements(c.category_classification::jsonb) as cat
+                            WHERE cat->>'category_name' = ANY(:categories)
+                        ))
+                        OR
+                        (jsonb_typeof(c.category_classification::jsonb) = 'object' AND
+                            c.category_classification->>'category_name' = ANY(:categories))
                     )
                 """)
                 params['categories'] = filters['categories']
             if filters.get('products'):
                 # Filter by product - check if any product in the array matches
+                # Handle both array format [{"product_name": "..."}] and object format {"product_name": "..."}
                 where_conditions.append("""
-                    EXISTS (
-                        SELECT 1 FROM jsonb_array_elements(c.product_classification::jsonb) as prod
-                        WHERE prod->>'product_name' = ANY(:products)
+                    (
+                        (jsonb_typeof(c.product_classification::jsonb) = 'array' AND EXISTS (
+                            SELECT 1 FROM jsonb_array_elements(c.product_classification::jsonb) as prod
+                            WHERE prod->>'product_name' = ANY(:products)
+                        ))
+                        OR
+                        (jsonb_typeof(c.product_classification::jsonb) = 'object' AND
+                            c.product_classification->>'product_name' = ANY(:products))
                     )
                 """)
                 params['products'] = filters['products']
@@ -1117,17 +1169,36 @@ class CommentRepository(BaseRepository[Comment]):
         }
 
         # Category distribution (top 10)
+        # Handle both array format [{"category_name": "..."}] and object format {"category_name": "..."}
         category_query = text(f"""
-            SELECT
-                elem->>'category_name' as category,
-                COUNT(*) as count
-            FROM comments c
-            LEFT JOIN datasets d ON c.dataset_id = d.id,
-            jsonb_array_elements(c.category_classification::jsonb) as elem
-            WHERE {where_clause}
-              AND c.category_classification IS NOT NULL
-              AND elem->>'category_name' IS NOT NULL
-              AND elem->>'category_name' != ''
+            SELECT category, SUM(count) as count FROM (
+                -- Array format: extract from jsonb_array_elements
+                SELECT
+                    elem->>'category_name' as category,
+                    COUNT(*) as count
+                FROM comments c
+                LEFT JOIN datasets d ON c.dataset_id = d.id,
+                jsonb_array_elements(c.category_classification::jsonb) as elem
+                WHERE {where_clause}
+                  AND c.category_classification IS NOT NULL
+                  AND jsonb_typeof(c.category_classification::jsonb) = 'array'
+                  AND elem->>'category_name' IS NOT NULL
+                  AND elem->>'category_name' != ''
+                GROUP BY elem->>'category_name'
+                UNION ALL
+                -- Object format: extract directly
+                SELECT
+                    c.category_classification->>'category_name' as category,
+                    COUNT(*) as count
+                FROM comments c
+                LEFT JOIN datasets d ON c.dataset_id = d.id
+                WHERE {where_clause}
+                  AND c.category_classification IS NOT NULL
+                  AND jsonb_typeof(c.category_classification::jsonb) = 'object'
+                  AND c.category_classification->>'category_name' IS NOT NULL
+                  AND c.category_classification->>'category_name' != ''
+                GROUP BY c.category_classification->>'category_name'
+            ) combined
             GROUP BY category
             ORDER BY count DESC
             LIMIT 10
@@ -1146,18 +1217,38 @@ class CommentRepository(BaseRepository[Comment]):
         }
 
         # Product distribution (top 10)
+        # Handle both array format [{"product_name": "..."}] and object format {"product_name": "..."}
         product_query = text(f"""
-            SELECT
-                elem->>'product_name' as product,
-                COUNT(*) as count
-            FROM comments c
-            LEFT JOIN datasets d ON c.dataset_id = d.id,
-            jsonb_array_elements(c.product_classification::jsonb) as elem
-            WHERE {where_clause}
-              AND c.product_classification IS NOT NULL
-              AND elem->>'product_name' IS NOT NULL
-              AND elem->>'product_name' != ''
-              AND elem->>'product_name' != 'None'
+            SELECT product, SUM(count) as count FROM (
+                -- Array format: extract from jsonb_array_elements
+                SELECT
+                    elem->>'product_name' as product,
+                    COUNT(*) as count
+                FROM comments c
+                LEFT JOIN datasets d ON c.dataset_id = d.id,
+                jsonb_array_elements(c.product_classification::jsonb) as elem
+                WHERE {where_clause}
+                  AND c.product_classification IS NOT NULL
+                  AND jsonb_typeof(c.product_classification::jsonb) = 'array'
+                  AND elem->>'product_name' IS NOT NULL
+                  AND elem->>'product_name' != ''
+                  AND elem->>'product_name' != 'None'
+                GROUP BY elem->>'product_name'
+                UNION ALL
+                -- Object format: extract directly
+                SELECT
+                    c.product_classification->>'product_name' as product,
+                    COUNT(*) as count
+                FROM comments c
+                LEFT JOIN datasets d ON c.dataset_id = d.id
+                WHERE {where_clause}
+                  AND c.product_classification IS NOT NULL
+                  AND jsonb_typeof(c.product_classification::jsonb) = 'object'
+                  AND c.product_classification->>'product_name' IS NOT NULL
+                  AND c.product_classification->>'product_name' != ''
+                  AND c.product_classification->>'product_name' != 'None'
+                GROUP BY c.product_classification->>'product_name'
+            ) combined
             GROUP BY product
             ORDER BY count DESC
             LIMIT 10
