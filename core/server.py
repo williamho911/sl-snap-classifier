@@ -87,6 +87,11 @@ def init_cache() -> None:
     Cache.init(backend=RedisBackend(), key_maker=CustomKeyMaker())
 
 
+def init_llm() -> None:
+    """Initialize and validate LLM provider configuration."""
+    config.validate_llm_providers()
+
+
 def create_app() -> FastAPI:
     app_ = FastAPI(
         title="FastAPI Boilerplate",
@@ -101,6 +106,7 @@ def create_app() -> FastAPI:
     init_demo_routes(app_=app_)
     init_listeners(app_=app_)
     init_cache()
+    init_llm()
     return app_
 
 

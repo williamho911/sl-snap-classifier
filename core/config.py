@@ -96,19 +96,73 @@ class Config(BaseConfig):
     SECRET_KEY: str = "super-secret-key"
     JWT_ALGORITHM: str = "HS256"
     JWT_EXPIRE_MINUTES: int = 60 * 24
-    GEMINI_API_KEY: str = "your_gemini_api_key_here"
+
+    # =============================================================================
+    # LLM Provider Configuration (via LiteLLM)
+    # =============================================================================
+    GEMINI_API_KEY: str = ""
+    OPENROUTER_API_KEY: str = ""
+    OPENAI_API_KEY: str = ""
+    ANTHROPIC_API_KEY: str = ""
+
+    # Model aliases map (display names -> prioritized model list)
+    # Each alias maps to a list of equivalent models in priority order (first available wins)
+    # LiteLLM format: "provider/model-name" or just "model-name" for OpenAI
+    MODEL_ALIASES: dict = {
+        "Auto Routing": ["auto"],  # Special: handled by routing logic
+        "Advanced Thinking (preview)": [
+            "gemini/gemini-2.5-pro-preview-05-06",
+            "openrouter/google/gemini-2.5-pro-preview-05-06",
+        ],
+        "Thinking": [
+            "gemini/gemini-2.5-pro-exp-03-25",
+            "openrouter/google/gemini-2.5-pro-exp-03-25",
+        ],
+        "Fast": [
+            "gemini/gemini-2.5-flash",
+            "openrouter/google/gemini-2.5-flash",
+        ],
+        "Basic": [
+            "gemini/gemini-2.5-flash-lite",
+            "openrouter/google/gemini-2.5-flash",  # flash-lite not on openrouter, use flash
+        ],
+    }
 
     @computed_field
     @property
     def gemini_api_keys(self) -> list[str]:
-        """Parse comma-separated Gemini API keys from environment variable lazily.
+        """Parse comma-separated Gemini API keys for LiteLLM rotation."""
+        return self._parse_api_keys(self.GEMINI_API_KEY, "GEMINI_API_KEY", required=False)
 
-        If an override has been set via the setter, that value is returned.
-        Otherwise, the value is parsed from the GEMINI_API_KEY environment variable.
+    @computed_field
+    @property
+    def openrouter_api_keys(self) -> list[str]:
+        """Parse comma-separated OpenRouter API keys for LiteLLM rotation."""
+        return self._parse_api_keys(self.OPENROUTER_API_KEY, "OPENROUTER_API_KEY", required=False)
+
+    @computed_field
+    @property
+    def openai_api_keys(self) -> list[str]:
+        """Parse comma-separated OpenAI API keys for LiteLLM rotation."""
+        return self._parse_api_keys(self.OPENAI_API_KEY, "OPENAI_API_KEY", required=False)
+
+    @computed_field
+    @property
+    def anthropic_api_keys(self) -> list[str]:
+        """Parse comma-separated Anthropic API keys for LiteLLM rotation."""
+        return self._parse_api_keys(self.ANTHROPIC_API_KEY, "ANTHROPIC_API_KEY", required=False)
+
+    def _parse_api_keys(self, raw: str, env_var_name: str, required: bool = True) -> list[str]:
+        """Parse comma-separated API keys from environment variable.
+
+        Args:
+            raw: Raw environment variable value
+            env_var_name: Name of the environment variable (for error messages)
+            required: If True, raise ValueError when no keys found
+
+        Returns:
+            List of parsed API keys
         """
-        if hasattr(self, "_gemini_api_keys_override") and self._gemini_api_keys_override is not None:
-            return self._gemini_api_keys_override
-
         # Allow unittest.mock.patch attribute setup to retrieve a harmless original
         # value without triggering validation errors.
         try:
@@ -118,25 +172,74 @@ class Config(BaseConfig):
         except Exception:
             pass
 
-        raw = self.GEMINI_API_KEY
         if not raw:
-            raise ValueError("GEMINI_API_KEY is not set in .env file or environment.")
+            if required:
+                raise ValueError(f"{env_var_name} is not set in .env file or environment.")
+            return []
+
         keys = [key.strip() for key in raw.split(",") if key.strip()]
-        if not keys:
-            raise ValueError("GEMINI_API_KEY contains no valid keys after parsing.")
-        self._gemini_api_keys = keys
-        return self._gemini_api_keys
+        if not keys and required:
+            raise ValueError(f"{env_var_name} contains no valid keys after parsing.")
+        return keys
 
-    @gemini_api_keys.setter
-    def gemini_api_keys(self, value: list[str]) -> None:
-        """Allow tests to override API keys via patching."""
-        self._gemini_api_keys_override = value
+    def get_api_keys_for_provider(self, provider: str) -> list[str]:
+        """Get API keys for a specific provider.
 
-    @gemini_api_keys.deleter
-    def gemini_api_keys(self) -> None:
-        """Support deletion to restore original behavior after patching."""
-        if hasattr(self, "_gemini_api_keys_override"):
-            self._gemini_api_keys_override = None
+        Args:
+            provider: Provider name (gemini, openrouter, openai, anthropic)
+
+        Returns:
+            List of API keys for the provider
+        """
+        provider_map = {
+            "gemini": self.gemini_api_keys,
+            "openrouter": self.openrouter_api_keys,
+            "openai": self.openai_api_keys,
+            "anthropic": self.anthropic_api_keys,
+        }
+        return provider_map.get(provider.lower(), [])
+
+    def get_available_providers(self) -> list[str]:
+        """Get list of providers that have API keys configured.
+
+        Returns:
+            List of provider names with valid API keys
+        """
+        providers = []
+        if self.gemini_api_keys:
+            providers.append("gemini")
+        if self.openrouter_api_keys:
+            providers.append("openrouter")
+        if self.openai_api_keys:
+            providers.append("openai")
+        if self.anthropic_api_keys:
+            providers.append("anthropic")
+        return providers
+
+    def is_provider_available(self, provider: str) -> bool:
+        """Check if a provider has API keys configured.
+
+        Args:
+            provider: Provider name (gemini, openrouter, openai, anthropic)
+
+        Returns:
+            True if provider has at least one API key configured
+        """
+        return len(self.get_api_keys_for_provider(provider)) > 0
+
+    def validate_llm_providers(self) -> None:
+        """Validate that at least one LLM provider is configured.
+
+        Raises:
+            ValueError: If no LLM provider API keys are configured
+        """
+        available = self.get_available_providers()
+        if not available:
+            raise ValueError(
+                "No LLM provider API keys configured. "
+                "Set at least one of: GEMINI_API_KEY, OPENROUTER_API_KEY, "
+                "OPENAI_API_KEY, or ANTHROPIC_API_KEY in your .env file."
+            )
 
     # AWS S3 Configuration (load from environment)
     AWS_ACCESS_KEY_ID: Optional[str] = None

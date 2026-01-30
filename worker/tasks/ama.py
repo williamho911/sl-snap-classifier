@@ -22,9 +22,9 @@ def is_quota_error(chunk_result: str) -> bool:
     """
     if not chunk_result or not isinstance(chunk_result, str):
         return False
-    
+
     error_text = chunk_result.lower()
-    
+
     # Check for API error patterns (quota, internal errors, etc.)
     error_indicators = [
         # 429 Quota errors
@@ -34,17 +34,17 @@ def is_quota_error(chunk_result: str) -> bool:
         ('error processing chunk' in error_text and '429' in error_text),
         ('please check your plan and billing details' in error_text),
         ('retry_delay' in error_text and 'quota_metric' in error_text),
-        
+
         # 500 Internal server errors
         ('500' in error_text and 'internal error' in error_text),
         ('error processing chunk' in error_text and '500' in error_text),
         ('an internal error has occurred' in error_text)
     ]
-    
+
     # Return True if any error pattern is found
     if any(error_indicators):
         return True
-    
+
     return False
 
 
@@ -204,25 +204,25 @@ def process_rag_with_celery(
         # Import stream manager from Redis service
         from core.services.redis_stream_manager import RedisStreamManager
         stream_manager = RedisStreamManager()
-        
+
         # Run async operations in sync context (like cmrs-poc does)
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
-        
+
         try:
             # Check if task is already processing to prevent duplicates
             existing_status = loop.run_until_complete(stream_manager.get_query_status(query_id))
             if existing_status and existing_status.get('status') in ['processing', 'completed']:
                 print(f"⚠️ [CELERY-{request_id}] Task {query_id} already {existing_status.get('status')}, skipping")
                 return {'status': 'skipped', 'reason': f"Task already {existing_status.get('status')}"}
-            
+
             # Update status to processing
-            loop.run_until_complete(stream_manager.set_query_status(query_id, 'processing', 
+            loop.run_until_complete(stream_manager.set_query_status(query_id, 'processing',
                                            task_id=self.request.id,
                                            created_at=start_time))
         finally:
             loop.close()
-        
+
         print(f"✅ [CELERY-{request_id}] Production RAG processing started for query {query_id}")
 
         # Set default answer_styles if not provided
@@ -236,10 +236,9 @@ def process_rag_with_celery(
         data_reason = None
 
         if model == "Auto Routing":
-            from core.services.ai_processing_service import get_google_client, determine_model_complexity_and_route
-            google_client = get_google_client()
+            from core.services.ai_processing_service import determine_model_complexity_and_route
             active_model, routed_alias, complexity_reason, data_reason, requires_data = determine_model_complexity_and_route(
-                question, history or [], google_client
+                question, history or []
             )
             print(f"🛠 [CELERY-{request_id}] Auto Routing: {routed_alias} (Complexity: {complexity_reason}, Data: {data_reason})")
 
@@ -267,7 +266,7 @@ def process_rag_with_celery(
         DEFAULT_MAX_WORKERS_KEY = "Default 10x"
         MAX_ROWS_FOR_LLM_PROCESSING = 800
         UID_COLUMN = "uid"
-        
+
         # Load data using PostgreSQL database
         print(f"⚡ [CELERY-{request_id}] Loading data from PostgreSQL with filters: {filters}")
 
@@ -284,7 +283,7 @@ def process_rag_with_celery(
             )
         finally:
             loop.close()
-        
+
         if not data_list:
             print(f"❌ [CELERY-{request_id}] No data found with current filters")
             # Run async operation in sync context
@@ -309,11 +308,11 @@ def process_rag_with_celery(
 
         # Convert to DataFrame for processing (exact copy from cmrs-poc)
         filtered_data = pd.DataFrame(data_list)
-        
+
         # Production worker calculation logic (exact copy from cmrs-poc)
         num_rows = len(filtered_data)
         max_workers_setting = MAX_WORKER_OPTIONS.get(max_workers_key, MAX_WORKER_OPTIONS[DEFAULT_MAX_WORKERS_KEY])
-        
+
         if max_workers_setting == "Dynamic":
             cpu_cores = os.cpu_count() or 4
             max_static_limit = max(v for v in MAX_WORKER_OPTIONS.values() if isinstance(v, int))
@@ -327,22 +326,22 @@ def process_rag_with_celery(
             chunk_size = MAX_ROWS_FOR_LLM_PROCESSING
             total_chunks = (num_rows + chunk_size - 1) // chunk_size
             workers_count = min(max_workers_limit, total_chunks)
-        
+
         # 🛡️ TEMPORARY MITIGATION: Hard limit to prevent resource starvation (exact copy from cmrs-poc)
         MAX_CHUNKS_LIMIT = 119  # TODO: Remove this when proper queueing/batching is implemented
         original_total_chunks = total_chunks
-        
+
         if total_chunks > MAX_CHUNKS_LIMIT:
             total_chunks = MAX_CHUNKS_LIMIT
             workers_count = min(workers_count, total_chunks)
             discarded_chunks = original_total_chunks - total_chunks
             discarded_rows = discarded_chunks * chunk_size
-            
+
             print(f"🛡️ [CELERY-{request_id}] CHUNK LIMIT: {original_total_chunks} chunks → {total_chunks} chunks (discarded {discarded_chunks} chunks, ~{discarded_rows} rows)")
             print(f"⚠️ [CELERY-{request_id}] NOTE: This is temporary mitigation - proper batching will be implemented later")
-        
+
         print(f"⚡ [CELERY-{request_id}] PRODUCTION LOGIC: {num_rows} rows → {total_chunks} chunks → {workers_count} workers (chunk_size: {chunk_size})")
-        
+
         print(f"🚀 [CELERY-{request_id}] Starting PARALLEL chunk processing with Celery groups")
 
         # Check for cancellation before launching chord
@@ -376,12 +375,12 @@ def process_rag_with_celery(
             query_id, question, active_model, start_time, num_rows, total_chunks, answer_styles, enable_dynamic_thinking,
             chat_id, message_sequence, user_id
         )
-        
+
         # Execute chord: parallel tasks → callback when all complete
         chord_job = chord(chunk_signatures)(callback_sig)
-        
+
         print(f"🎯 [CELERY-{request_id}] Chord launched - parallel chunks will process, then callback will handle results")
-        
+
         # The main task exits here - chord callback will handle the rest
         # This avoids the "Never call result.get() within a task!" error
         return {
@@ -389,12 +388,12 @@ def process_rag_with_celery(
             'message': f'Launched chord with {total_chunks} parallel tasks',
             'chord_id': str(chord_job.id) if hasattr(chord_job, 'id') else 'unknown'
         }
-        
+
     except Exception as e:
         error_msg = f"Production RAG processing error: {str(e)}"
         print(f"❌ [CELERY-{request_id}] {error_msg}")
         traceback.print_exc()
-        
+
         try:
             stream_manager = RedisStreamManager()
             loop = asyncio.new_event_loop()
@@ -405,7 +404,7 @@ def process_rag_with_celery(
                 loop.close()
         except:
             pass
-        
+
         raise
 
 
@@ -452,10 +451,10 @@ def process_single_chunk_parallel(self, chunk_data: List[Dict[str, Any]], chunk_
             )
         finally:
             loop.close()
-        
+
         # Extract UIDs for result metadata
         chunk_uids = [str(record.get('uid', '')) for record in chunk_data if 'uid' in record]
-        
+
         processing_time = time.time() - start_time
         print(f"✅ [CHUNK-{task_id}] Completed chunk {chunk_idx} in {processing_time:.2f}s on worker {worker_id}")
 
@@ -486,12 +485,12 @@ def process_single_chunk_parallel(self, chunk_data: List[Dict[str, Any]], chunk_
             "worker_id": worker_id,
             "task_id": task_id
         }
-        
+
     except Exception as e:
         error_msg = f"Parallel chunk {chunk_idx} error on worker {worker_id}: {str(e)}"
         print(f"❌ [CHUNK-{task_id}] {error_msg}")
         traceback.print_exc()
-        
+
         return {
             "chunk_index": chunk_idx,
             "result": f"Error in chunk {chunk_idx}: {str(e)}",
@@ -559,27 +558,27 @@ def combine_chunk_results(self, chunk_results: List[Dict[str, Any]], query_id: s
                 chunk_uids = result_data.get('UIDs', [])
                 worker_id = result_data.get('worker_id', 'unknown')
                 processing_time = result_data.get('processing_time', 0)
-                
+
                 # Check for quota errors before adding to results
                 if is_quota_error(chunk_result):
                     print(f"⚠️  [CHORD-{request_id}] Filtering out quota error chunk {chunk_index} from {worker_id} - not sending to frontend")
                     # Skip this chunk entirely - don't add to results or send to stream
                     continue
-                
+
                 successful_results.append(chunk_result)
-                
+
                 # Extract only UIDs that are actually mentioned in the answer
                 mentioned_uids = extract_mentioned_uids(chunk_result, chunk_uids)
-                
+
                 # Create raw data item matching Streamlit format with mentioned UIDs only
                 raw_data_item = {
                     "answer": chunk_result,
                     "UIDs": mentioned_uids  # Only UIDs mentioned in the answer, not all 800
                 }
                 all_raw_data_items.append(raw_data_item)
-                
+
                 print(f"📊 [CHORD-{request_id}] Chunk {chunk_index}: {len(chunk_uids)} total UIDs → {len(mentioned_uids)} mentioned UIDs")
-                
+
                 print(f"✅ [CHORD-{request_id}] Processing chunk {chunk_index} from {worker_id} ({processing_time:.2f}s) [Sequential: {sequential_index}/{total_chunks}]")
 
                 # Send raw data chunk to frontend in Streamlit-compatible format
@@ -593,21 +592,21 @@ def combine_chunk_results(self, chunk_results: List[Dict[str, Any]], query_id: s
             else:
                 # Handle error case
                 print(f"❌ [CHORD-{request_id}] Error in chunk {sequential_index}: {result_data.get('result', 'Unknown error') if result_data else 'No result'}")
-        
+
         print(f"🎯 [CHORD-{request_id}] Successfully combined {len(successful_results)} chunk results")
-        
-        stream_manager.publish_message(query_id, 'analysis_complete', 
+
+        stream_manager.publish_message(query_id, 'analysis_complete',
                                      f'Processing completed: {len(successful_results)} data segments')
-        
+
         # Send complete raw data collection in Streamlit-compatible format
         if all_raw_data_items:
             # Calculate total mentioned UIDs across all chunks
             total_mentioned_uids = sum(len(item.get('UIDs', [])) for item in all_raw_data_items)
-            
+
             # Send the raw data array directly, matching Streamlit's format
             stream_manager.publish_message(query_id, 'raw_data_complete', json.dumps(all_raw_data_items))
             print(f"📊 [CHORD-{request_id}] Sent complete raw data: {len(all_raw_data_items)} chunks, {total_mentioned_uids} mentioned UIDs (from {num_rows} total records)")
-        
+
         # Generate final synthesis if we have results
         final_answer = ""
         if successful_results:
@@ -636,11 +635,11 @@ def combine_chunk_results(self, chunk_results: List[Dict[str, Any]], query_id: s
                 print(f"⚠️ [CHORD-{request_id}] Synthesis error: {e}")
                 final_answer = "Analysis completed based on processed data segments."
                 stream_manager.publish_message(query_id, 'answer_chunk', final_answer)
-        
+
         # Complete processing (exact pattern from cmrs-poc)
         total_time = time.time() - start_time
         print(f"✅ [CHORD-{request_id}] Processing completed in {total_time:.2f}s")
-        
+
         # Run async status update in sync context
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
@@ -652,7 +651,7 @@ def combine_chunk_results(self, chunk_results: List[Dict[str, Any]], query_id: s
             )
         finally:
             loop.close()
-        
+
         # Add buffer delay to ensure all answer chunks are delivered before completion event (exact copy from cmrs-poc)
         print(f"🔄 [CHORD-{request_id}] Adding 3-second buffer to ensure all answer chunks are delivered...")
         time.sleep(3.0)
@@ -718,12 +717,12 @@ def combine_chunk_results(self, chunk_results: List[Dict[str, Any]], query_id: s
             'final_answer_length': len(final_answer) if final_answer else 0,
             'chat_id': chat_id
         }
-        
+
     except Exception as e:
         error_msg = f"Chord callback error: {str(e)}"
         print(f"❌ [CHORD-{request_id}] {error_msg}")
         traceback.print_exc()
-        
+
         # Run async error update in sync context
         try:
             stream_manager = RedisStreamManager()
@@ -737,5 +736,5 @@ def combine_chunk_results(self, chunk_results: List[Dict[str, Any]], query_id: s
                 loop.close()
         except:
             pass
-        
+
         raise

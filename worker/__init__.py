@@ -3,6 +3,9 @@ from celery import Celery
 
 from core.config import config
 
+# Validate LLM providers are configured at worker startup
+config.validate_llm_providers()
+
 celery_app = Celery(
     "worker",
     backend=config.celery_backend_url,
@@ -99,10 +102,15 @@ celery_app.conf.update(
 # =============================================================================
 # WORKER SETTINGS
 # =============================================================================
+import platform
 celery_app.conf.update(
     # Prefetch multiplier: 1 for long-running tasks (classification)
     # This means each worker only reserves 1 task at a time
     worker_prefetch_multiplier=1,
+
+    # Use 'threads' pool on macOS to avoid SIGSEGV with LiteLLM/tokenizers
+    # fork() doesn't work well with threaded native libraries
+    worker_pool='threads' if platform.system() == 'Darwin' else 'prefork',
 
     # Disable task result for tasks that don't need it (saves memory/redis space)
     # task_ignore_result=False,  # We need results for job status tracking
@@ -150,13 +158,15 @@ celery_app.conf.update(
 # REDIS TLS SETTINGS (for AWS ElastiCache, etc.)
 # =============================================================================
 if config.redis_tls_enabled:
+    # Use keyword args for SSL configuration (consistent with redis_backend.py, redis_stream_manager.py)
+    # kombu/redis transport expects these options, not an ssl.SSLContext object
     celery_app.conf.update(
         redis_retry_on_timeout=True,
         redis_socket_timeout=30,
         redis_socket_connect_timeout=30,
         broker_transport_options={
             'visibility_timeout': 10800,
-            'ssl_cert_reqs': None,
+            'ssl_cert_reqs': None,  # Don't verify SSL certs for AWS ElastiCache
             'ssl_check_hostname': False,
             'ssl_ca_certs': None,
         },

@@ -1,59 +1,50 @@
-import os
-import json
+"""
+Gemini Client - LiteLLM-based implementation for classification pipelines.
+
+This module provides a GeminiClient class for running multi-classification
+pipelines using LiteLLM as the unified LLM interface.
+"""
+
 import csv
-import time
+import json
 import logging
-from datetime import datetime
+import os
 import threading
+import time
+from datetime import datetime
+from typing import Dict, Optional
+
 import concurrent.futures
 import pandas as pd
-import numpy as np
-from dotenv import load_dotenv
-from google import genai
-from google.genai import types
-import google.api_core.exceptions
 
 from core.config import config
-from core.services.api_key_manager import APIKeyManager
+from core.services.litellm_client import llm_completion
 
 logger = logging.getLogger(__name__)
 
 
-def get_google_client(api_key):
-    """Initializes the Gemini client using the provided API key."""
-    return genai.Client(api_key=api_key)
-
-
 class GeminiClient:
-    # Singleton instance of API key manager (shared across all GeminiClient instances)
-    _api_key_manager = None
+    """Client for running classification pipelines via LiteLLM.
 
-    def __init__(self):
-        # Load environment variables exactly as in notebook
-        load_dotenv()
+    Uses LiteLLM for unified access to Gemini and other providers with
+    built-in key rotation support.
+    """
 
-        # Initialize API key manager if not already done
-        if GeminiClient._api_key_manager is None:
-            api_keys = config.gemini_api_keys
-            GeminiClient._api_key_manager = APIKeyManager(api_keys, provider="gemini")
+    def __init__(self, model_name: str = "gemini/gemini-2.5-flash"):
+        """Initialize the client.
 
-        # Get next API key in round-robin order
-        api_key = GeminiClient._api_key_manager.get_next_key()
+        Args:
+            model_name: LiteLLM model ID to use for classification
+        """
+        self.MODEL_NAME = model_name
 
-        # The Gemini client is initialized here - exactly as in notebook
-        self.client = get_google_client(api_key)
-        self.MODEL_NAME = 'gemini-2.5-flash'
-
-        # Quotas for Gemini 2.5 Flash based on service tiers - exactly as in notebook
+        # Quotas for Gemini 2.5 Flash based on service tiers
         # Source: https://ai.google.dev/gemini-api/docs/rate-limits
         self.MODEL_QUOTAS_BY_TIER = {
             "tier_1": {"rpm": 1000, "rpd": 10000},
             "tier_2": {"rpm": 2000, "rpd": 100000},
             "tier_3": {"rpm": 10000, "rpd": None},
         }
-
-        if not self.client:
-            raise ConnectionError("Failed to initialize Google Gemini client.")
 
     def run_multi_classification_pipeline(
         self,
@@ -144,17 +135,32 @@ class GeminiClient:
             full_prompt = f"{prompt}\n\n<data>\n{row_data.to_string(index=False)}\n</data>"
             for attempt in range(3):
                 try:
-                    generation_config = types.GenerateContentConfig(temperature=0.6, response_mime_type="application/json")
-                    response = self.client.models.generate_content(model=self.MODEL_NAME, contents=[full_prompt], config=generation_config)
-                    response_data = json.loads(response.text)
+                    response_text = llm_completion(
+                        model=self.MODEL_NAME,
+                        prompt=full_prompt,
+                        temperature=0.6,
+                        response_format={"type": "json_object"},
+                        enable_thinking=False,
+                        thinking_budget=0,
+                    )
+                    response_data = json.loads(response_text)
                     return True, response_data, None
-                except google.api_core.exceptions.ResourceExhausted as e:
-                    wait_time = (attempt + 1) * 10
-                    logger.warning(f"Rate limit hit. Waiting {wait_time}s...")
-                    time.sleep(wait_time)
                 except Exception as e:
-                    if attempt < 2: time.sleep(3)
-                    else: return False, f"{type(e).__name__}: {e}", e
+                    error_str = str(e).lower()
+                    is_rate_limit = any([
+                        '429' in error_str,
+                        'quota' in error_str,
+                        'rate limit' in error_str,
+                        'resource_exhausted' in error_str,
+                    ])
+                    if is_rate_limit:
+                        wait_time = (attempt + 1) * 10
+                        logger.warning(f"Rate limit hit. Waiting {wait_time}s...")
+                        time.sleep(wait_time)
+                    elif attempt < 2:
+                        time.sleep(3)
+                    else:
+                        return False, f"{type(e).__name__}: {e}", e
             return False, "All retry attempts failed.", None
 
         # --- 3. Main Processing Loop ---
@@ -214,7 +220,13 @@ class GeminiClient:
 
         return output_filename
 
-    def get_classification_prompts(self, brand_name: str, custom_sentiment_prompt: str = None, custom_category_prompt: str = None, custom_product_prompt: str = None):
+    def get_classification_prompts(
+        self,
+        brand_name: str,
+        custom_sentiment_prompt: Optional[str] = None,
+        custom_category_prompt: Optional[str] = None,
+        custom_product_prompt: Optional[str] = None
+    ) -> Dict[str, str]:
         """
         Get the exact classification prompts from the notebook.
 
