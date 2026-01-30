@@ -3,6 +3,9 @@ from celery import Celery
 
 from core.config import config
 
+# Validate LLM providers are configured at worker startup
+config.validate_llm_providers()
+
 celery_app = Celery(
     "worker",
     backend=config.celery_backend_url,

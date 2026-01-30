@@ -7,7 +7,7 @@ This document explains the migration of cmrs-classifier from Google GenAI SDK to
 - Unified LLM access via LiteLLM (one API for many providers)
 - **API key rotation**: comma-separated keys per provider, handled by cmrs-classifier wrapper (thread-safe round-robin)
 - **Provider fallback**: each model alias maps to a prioritized list of equivalent models; first available provider wins
-- **Startup validation**: at least one provider must be configured; clear error on first LLM call if missing
+- **Startup validation**: at least one provider must be configured; app fails immediately on startup if missing
 - Consistent streaming and completion interfaces
 - Focused on Gemini models with OpenRouter fallback
 
@@ -48,7 +48,7 @@ ANTHROPIC_API_KEY=
 ```
 
 Notes:
-- **At least one provider required** — app raises `ValueError` on first LLM call if no keys configured
+- **At least one provider required** — app fails at startup if no keys configured
 - Keys are parsed by `core/config.Config` and exported to `os.environ` for LiteLLM
 - **Rotation is thread-safe** (uses `threading.Lock` for Celery worker compatibility)
 
@@ -95,7 +95,7 @@ File: `core/services/litellm_client.py`
 
 ### Features
 
-- **Startup validation**: `ensure_initialized()` calls `config.validate_llm_providers()` — fails fast with clear error if no provider configured
+- **Startup validation**: Both FastAPI (`create_app()`) and Celery worker call `config.validate_llm_providers()` — fails immediately if no provider configured
 - **Thread-safe key rotation**: `_key_indices` protected by `threading.Lock`
 - **Automatic fallback**: if primary provider unavailable, uses next in list; raises `ValueError` if none available
 - **Defensive streaming**: guards against missing `delta`/`content` attributes
