@@ -155,22 +155,22 @@ celery_app.conf.update(
 # REDIS TLS SETTINGS (for AWS ElastiCache, etc.)
 # =============================================================================
 if config.redis_tls_enabled:
-    import ssl
-    # Create SSL context that doesn't verify certificates (for ElastiCache)
-    ssl_context = ssl.create_default_context()
-    ssl_context.check_hostname = False
-    ssl_context.verify_mode = ssl.CERT_NONE
-
+    # Use keyword args for SSL configuration (consistent with redis_backend.py, redis_stream_manager.py)
+    # kombu/redis transport expects these options, not an ssl.SSLContext object
     celery_app.conf.update(
         redis_retry_on_timeout=True,
         redis_socket_timeout=30,
         redis_socket_connect_timeout=30,
         broker_transport_options={
             'visibility_timeout': 10800,
-            'ssl': ssl_context,
+            'ssl_cert_reqs': None,  # Don't verify SSL certs for AWS ElastiCache
+            'ssl_check_hostname': False,
+            'ssl_ca_certs': None,
         },
         result_backend_transport_options={
-            'ssl': ssl_context,
+            'ssl_cert_reqs': None,
+            'ssl_check_hostname': False,
+            'ssl_ca_certs': None,
         }
     )
 
