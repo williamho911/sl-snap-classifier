@@ -161,7 +161,13 @@ def setup_litellm_keys():
     per-request via get_next_api_key() and passed via api_key parameter.
 
     Note: This is called lazily on first use via ensure_initialized().
+
+    Raises:
+        ValueError: If no LLM provider API keys are configured
     """
+    # Validate at least one provider is configured before proceeding
+    config.validate_llm_providers()
+
     # Set first API key as environment variable for LiteLLM's default behavior
     # Actual rotation happens via api_key parameter in completion calls
     if config.gemini_api_keys:
@@ -173,7 +179,8 @@ def setup_litellm_keys():
     if config.anthropic_api_keys:
         os.environ["ANTHROPIC_API_KEY"] = config.anthropic_api_keys[0]
 
-    logger.info("LiteLLM API keys initialized")
+    available = config.get_available_providers()
+    logger.info(f"LiteLLM initialized with providers: {', '.join(available)}")
 
 
 def ensure_initialized():
@@ -292,7 +299,10 @@ def resolve_single_model(model: str) -> str:
             logger.info(f"Provider '{provider}' unavailable, using fallback {fallback} instead of {resolved}")
             return fallback
         else:
-            logger.warning(f"No providers available for model {resolved}")
+            raise ValueError(
+                f"No LLM providers available for model '{resolved}'. "
+                "Configure at least one provider API key in your .env file."
+            )
 
     return resolved
 
@@ -316,9 +326,12 @@ def resolve_model_alias(model_or_alias: str) -> str:
                 if available != models[0]:
                     logger.info(f"Using fallback model {available} for alias '{model_or_alias}'")
                 return available
-            # No provider available, return first model anyway (will fail at API call)
-            logger.warning(f"No provider available for alias '{model_or_alias}', using {models[0]}")
-            return models[0]
+            # No provider available - raise clear error
+            raise ValueError(
+                f"No LLM provider available for alias '{model_or_alias}'. "
+                f"Tried models: {', '.join(models)}. "
+                "Configure at least one provider API key in your .env file."
+            )
         else:
             # Legacy string format - resolve and check availability
             return resolve_single_model(models)

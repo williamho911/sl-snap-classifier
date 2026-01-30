@@ -24,6 +24,7 @@ from core.services.llm_utils import (
     # Error handling
     sanitize_error_message,
     is_retryable_error,
+    is_rate_limit_error,
     # Key management
     get_next_api_key,
     ensure_initialized,
@@ -76,12 +77,9 @@ __all__ = [
 
 # Aliases for backward compatibility with underscore-prefixed names
 _is_retryable_error = is_retryable_error
-_is_rate_limit_error = lambda e: is_retryable_error(e)  # Simplified alias
+_is_rate_limit_error = is_rate_limit_error
 _build_messages = build_messages
 _build_extra_body = build_extra_body
-
-# Re-import is_rate_limit_error properly for tests
-from core.services.llm_utils import is_rate_limit_error as _is_rate_limit_error
 
 # =============================================================================
 # Completion Functions

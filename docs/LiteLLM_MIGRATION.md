@@ -7,7 +7,7 @@ This document explains the migration of cmrs-classifier from Google GenAI SDK to
 - Unified LLM access via LiteLLM (one API for many providers)
 - **API key rotation**: comma-separated keys per provider, handled by cmrs-classifier wrapper (thread-safe round-robin)
 - **Provider fallback**: each model alias maps to a prioritized list of equivalent models; first available provider wins
-- All API keys are optional — app starts as long as at least one provider is configured
+- **Startup validation**: at least one provider must be configured; clear error on first LLM call if missing
 - Consistent streaming and completion interfaces
 - Focused on Gemini models with OpenRouter fallback
 
@@ -48,7 +48,7 @@ ANTHROPIC_API_KEY=
 ```
 
 Notes:
-- All keys are **optional** — configure at least one provider
+- **At least one provider required** — app raises `ValueError` on first LLM call if no keys configured
 - Keys are parsed by `core/config.Config` and exported to `os.environ` for LiteLLM
 - **Rotation is thread-safe** (uses `threading.Lock` for Celery worker compatibility)
 
@@ -95,8 +95,9 @@ File: `core/services/litellm_client.py`
 
 ### Features
 
+- **Startup validation**: `ensure_initialized()` calls `config.validate_llm_providers()` — fails fast with clear error if no provider configured
 - **Thread-safe key rotation**: `_key_indices` protected by `threading.Lock`
-- **Automatic fallback**: if primary provider unavailable, uses next in list
+- **Automatic fallback**: if primary provider unavailable, uses next in list; raises `ValueError` if none available
 - **Defensive streaming**: guards against missing `delta`/`content` attributes
 - **Gemini thinking mode**: via `extra_body`:
   - Pro models: `thinking_budget = -1` (dynamic) or `1024` when disabled
@@ -169,7 +170,8 @@ poetry run pytest tests/core/services/test_litellm_client.py -v
 
 | Issue | Solution |
 |-------|----------|
-| No LLM calls work | Configure at least one provider's API key |
+| `ValueError: No LLM provider API keys configured` | Set at least one of `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, or `ANTHROPIC_API_KEY` in `.env` |
+| `ValueError: No LLM provider available for alias '...'` | The alias requires a provider you haven't configured; add the appropriate API key |
 | Primary model fails | Check fallback is configured in `MODEL_ALIASES` |
 | Uneven key rotation | Ensure you're using latest code with `threading.Lock` |
 | Streaming `AttributeError` | Update to latest wrapper with defensive `getattr` guards |

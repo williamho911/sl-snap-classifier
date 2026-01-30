@@ -227,6 +227,20 @@ class Config(BaseConfig):
         """
         return len(self.get_api_keys_for_provider(provider)) > 0
 
+    def validate_llm_providers(self) -> None:
+        """Validate that at least one LLM provider is configured.
+
+        Raises:
+            ValueError: If no LLM provider API keys are configured
+        """
+        available = self.get_available_providers()
+        if not available:
+            raise ValueError(
+                "No LLM provider API keys configured. "
+                "Set at least one of: GEMINI_API_KEY, OPENROUTER_API_KEY, "
+                "OPENAI_API_KEY, or ANTHROPIC_API_KEY in your .env file."
+            )
+
     # AWS S3 Configuration (load from environment)
     AWS_ACCESS_KEY_ID: Optional[str] = None
     AWS_SECRET_ACCESS_KEY: Optional[str] = None
