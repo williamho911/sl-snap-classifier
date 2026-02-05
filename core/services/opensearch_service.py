@@ -8,8 +8,13 @@ Handles all OpenSearch operations including:
 - Filter options queries
 - Chart data aggregations
 
-Index naming convention: {prefix}_{tenant_id}_comments
-Example: cmrs_tenant1_comments
+Index naming convention: cmrs-{tenant-slug}-comments
+Example: cmrs-acme-corp-comments
+
+Architecture:
+- One index per tenant containing all their datasets
+- Dataset filtering via `dataset_name` field within the index
+- PostgreSQL remains source of truth, OpenSearch as read-optimized replica
 """
 
 import os
@@ -82,17 +87,24 @@ class OpenSearchService:
                 raise FileNotFoundError(f"Mapping file not found: {self.MAPPING_FILE}")
         return self._mapping
 
-    def get_index_name(self, tenant_id: str) -> str:
+    def get_index_name(self, tenant_slug: str) -> str:
         """
         Get index name for a tenant.
 
         Args:
-            tenant_id: Tenant identifier
+            tenant_slug: Tenant slug (e.g., 'acme-corp', 'hsbc-sg')
 
         Returns:
-            Index name in format: {prefix}_{tenant_id}_comments
+            Index name in format: cmrs-{tenant-slug}-comments
         """
-        return f"{config.OPENSEARCH_INDEX_PREFIX}_{tenant_id}_comments"
+        # Normalize tenant_slug: lowercase and replace underscores with hyphens
+        normalized_slug = tenant_slug.lower().replace('_', '-')
+        return f"{config.OPENSEARCH_INDEX_PREFIX}-{normalized_slug}-comments"
+
+    @property
+    def index_prefix(self) -> str:
+        """Get the index prefix from config."""
+        return config.OPENSEARCH_INDEX_PREFIX
 
     def health_check(self) -> Dict[str, Any]:
         """Check OpenSearch cluster health."""
@@ -101,17 +113,17 @@ class OpenSearchService:
         except Exception as e:
             return {"status": "error", "error": str(e)}
 
-    def create_index(self, tenant_id: str) -> bool:
+    def create_index(self, tenant_slug: str) -> bool:
         """
         Create an index for a tenant with the predefined mapping.
 
         Args:
-            tenant_id: Tenant identifier
+            tenant_slug: Tenant slug (e.g., 'acme-corp')
 
         Returns:
             True if created, False if already exists
         """
-        index_name = self.get_index_name(tenant_id)
+        index_name = self.get_index_name(tenant_slug)
 
         try:
             if not self.client.indices.exists(index=index_name):
@@ -125,17 +137,17 @@ class OpenSearchService:
             print(f"Error creating index {index_name}: {e}")
             raise
 
-    def delete_index(self, tenant_id: str) -> bool:
+    def delete_index(self, tenant_slug: str) -> bool:
         """
         Delete an index for a tenant.
 
         Args:
-            tenant_id: Tenant identifier
+            tenant_slug: Tenant slug (e.g., 'acme-corp')
 
         Returns:
             True if deleted, False if didn't exist
         """
-        index_name = self.get_index_name(tenant_id)
+        index_name = self.get_index_name(tenant_slug)
 
         try:
             if self.client.indices.exists(index=index_name):
@@ -155,7 +167,7 @@ class OpenSearchService:
             List of index names matching the prefix pattern
         """
         try:
-            pattern = f"{config.OPENSEARCH_INDEX_PREFIX}_*_comments"
+            pattern = f"{config.OPENSEARCH_INDEX_PREFIX}-*-comments"
             indexes = self.client.indices.get(index=pattern)
             return list(indexes.keys())
         except Exception as e:
@@ -163,18 +175,18 @@ class OpenSearchService:
                 return []
             raise
 
-    def index_document(self, tenant_id: str, doc: Dict[str, Any]) -> Dict:
+    def index_document(self, tenant_slug: str, doc: Dict[str, Any]) -> Dict:
         """
         Index a single document.
 
         Args:
-            tenant_id: Tenant identifier
+            tenant_slug: Tenant slug (e.g., 'acme-corp')
             doc: Document to index
 
         Returns:
             OpenSearch response
         """
-        index_name = self.get_index_name(tenant_id)
+        index_name = self.get_index_name(tenant_slug)
 
         try:
             response = self.client.index(
@@ -188,20 +200,20 @@ class OpenSearchService:
             print(f"Error indexing document: {e}")
             raise
 
-    def bulk_index(self, tenant_id: str, documents: List[Dict[str, Any]],
+    def bulk_index(self, tenant_slug: str, documents: List[Dict[str, Any]],
                    chunk_size: int = 1000) -> Dict[str, int]:
         """
         Bulk index documents for a tenant.
 
         Args:
-            tenant_id: Tenant identifier
+            tenant_slug: Tenant slug (e.g., 'acme-corp')
             documents: List of documents to index
             chunk_size: Number of documents per bulk request
 
         Returns:
             Dict with success and error counts
         """
-        index_name = self.get_index_name(tenant_id)
+        index_name = self.get_index_name(tenant_slug)
 
         def generate_actions():
             for doc in documents:
@@ -225,7 +237,8 @@ class OpenSearchService:
             raise
 
     def transform_comment_for_indexing(self, comment: Dict[str, Any],
-                                       dataset_name: str = None) -> Dict[str, Any]:
+                                       dataset_name: str = None,
+                                       tenant_slug: str = None) -> Dict[str, Any]:
         """
         Transform a PostgreSQL comment record to OpenSearch document format.
         Denormalizes JSON fields for efficient filtering/aggregation.
@@ -233,6 +246,7 @@ class OpenSearchService:
         Args:
             comment: Comment record from PostgreSQL
             dataset_name: Dataset name (if not in comment dict)
+            tenant_slug: Tenant slug for verification/debugging
 
         Returns:
             Transformed document ready for indexing
@@ -282,6 +296,7 @@ class OpenSearchService:
 
         return {
             "id": str(comment.get('id', '')),
+            "tenant_slug": tenant_slug or comment.get('tenant_slug', ''),
             "dataset_id": str(comment.get('dataset_id', '')),
             "dataset_name": dataset_name or comment.get('dataset_name', ''),
             "uid": str(comment.get('uid', '')),
@@ -308,36 +323,47 @@ class OpenSearchService:
 
             "original_sentiment": comment.get('original_sentiment'),
             "row_number": comment.get('row_number'),
+            "has_error": comment.get('has_error', False),
 
             "created_at": comment.get('created_at').isoformat() if isinstance(comment.get('created_at'), datetime) else comment.get('created_at'),
             "updated_at": comment.get('updated_at').isoformat() if isinstance(comment.get('updated_at'), datetime) else comment.get('updated_at')
         }
 
-    def get_filter_options(self, tenant_id: str,
-                           datasets: List[str] = None) -> Dict[str, List[str]]:
+    def get_filter_options(self, tenant_slug: str,
+                           datasets: List[str] = None) -> Dict[str, Any]:
         """
         Get unique filter options using aggregations.
         Much faster than PostgreSQL DISTINCT on large datasets.
 
+        When datasets are specified, returns SECONDARY filter options (categories,
+        products, brands, sentiments) scoped to those datasets. The datasets list
+        itself is ALWAYS returned unfiltered since it's the primary filter.
+
         Args:
-            tenant_id: Tenant identifier
-            datasets: Optional list of dataset names to filter by
+            tenant_slug: Tenant slug (e.g., 'acme-corp')
+            datasets: Optional list of dataset names to scope secondary filters
 
         Returns:
-            Dict with lists of unique values for each filter field
+            Dict with lists of unique values for each filter field and date range
         """
-        index_name = self.get_index_name(tenant_id)
+        index_name = self.get_index_name(tenant_slug)
 
-        query = {"match_all": {}}
+        # Build query filter - always exclude error records
+        must_filters = [{"term": {"has_error": False}}]
+
+        # Add dataset filter if specified (scopes SECONDARY filters only)
         if datasets:
-            query = {"bool": {"filter": [{"terms": {"dataset_name": datasets}}]}}
+            must_filters.append({"terms": {"dataset_name": datasets}})
+
+        query = {"bool": {"must": must_filters}}
 
         body = {
             "size": 0,
             "query": query,
             "aggs": {
+                # Secondary filters - scoped by dataset selection
                 "sentiments": {
-                    "terms": {"field": "main_sentiment", "size": 10}
+                    "terms": {"field": "main_sentiment", "size": 100}
                 },
                 "categories": {
                     "terms": {"field": "main_category", "size": 100}
@@ -348,11 +374,26 @@ class OpenSearchService:
                 "brands": {
                     "terms": {"field": "brand_name", "size": 100}
                 },
-                "datasets": {
-                    "terms": {"field": "dataset_name", "size": 1000}
-                },
                 "countries": {
                     "terms": {"field": "country", "size": 50}
+                },
+                "date_range": {
+                    "stats": {"field": "comment_date"}
+                },
+                # PRIMARY filter - datasets always unfiltered (uses global aggregation)
+                # Global aggregation ignores the query filter, showing ALL datasets
+                "all_datasets": {
+                    "global": {},
+                    "aggs": {
+                        "datasets": {
+                            "filter": {"term": {"has_error": False}},
+                            "aggs": {
+                                "names": {
+                                    "terms": {"field": "dataset_name", "size": 1000}
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -361,25 +402,39 @@ class OpenSearchService:
             response = self.client.search(index=index_name, body=body)
             aggs = response.get('aggregations', {})
 
+            # Process date range stats
+            date_stats = aggs.get('date_range', {})
+            date_range = None
+            if date_stats.get('min') and date_stats.get('max'):
+                date_range = {
+                    "min": date_stats.get('min_as_string'),
+                    "max": date_stats.get('max_as_string')
+                }
+
+            # Extract datasets from global aggregation (always unfiltered)
+            all_datasets_agg = aggs.get('all_datasets', {}).get('datasets', {}).get('names', {})
+            all_datasets = [b['key'] for b in all_datasets_agg.get('buckets', [])]
+
             return {
                 "sentiments": [b['key'] for b in aggs.get('sentiments', {}).get('buckets', [])],
                 "categories": [b['key'] for b in aggs.get('categories', {}).get('buckets', [])],
                 "products": [b['key'] for b in aggs.get('products', {}).get('buckets', [])],
                 "brands": [b['key'] for b in aggs.get('brands', {}).get('buckets', [])],
-                "datasets": [b['key'] for b in aggs.get('datasets', {}).get('buckets', [])],
-                "countries": [b['key'] for b in aggs.get('countries', {}).get('buckets', [])]
+                "datasets": all_datasets,  # Primary filter - always ALL datasets
+                "countries": [b['key'] for b in aggs.get('countries', {}).get('buckets', [])],
+                "date_range": date_range
             }
         except Exception as e:
             print(f"Error getting filter options: {e}")
             raise
 
-    def get_chart_data(self, tenant_id: str, filters: Dict[str, Any] = None) -> Dict[str, Any]:
+    def get_chart_data(self, tenant_slug: str, filters: Dict[str, Any] = None) -> Dict[str, Any]:
         """
         Get chart aggregation data with filters.
         Returns sentiment distribution, top categories, top products, and trends.
 
         Args:
-            tenant_id: Tenant identifier
+            tenant_slug: Tenant slug (e.g., 'acme-corp')
             filters: Optional filters dict with keys:
                 - datasets, brands, sentiments, categories, products
                 - start_date, end_date
@@ -387,10 +442,10 @@ class OpenSearchService:
         Returns:
             Dict with chart data for sentiment, category, product distributions and trends
         """
-        index_name = self.get_index_name(tenant_id)
+        index_name = self.get_index_name(tenant_slug)
 
-        # Build filter query
-        must_filters = []
+        # Build filter query - always exclude error records
+        must_filters = [{"term": {"has_error": False}}]
 
         if filters:
             if filters.get('datasets'):
@@ -422,6 +477,7 @@ class OpenSearchService:
 
         body = {
             "size": 0,
+            "track_total_hits": True,  # Get accurate total count beyond 10,000
             "query": query,
             "aggs": {
                 "sentiment_distribution": {
@@ -511,14 +567,14 @@ class OpenSearchService:
             print(f"Error getting chart data: {e}")
             raise
 
-    def search_comments(self, tenant_id: str, query_text: str = None,
+    def search_comments(self, tenant_slug: str, query_text: str = None,
                         filters: Dict[str, Any] = None, size: int = 100,
                         from_: int = 0) -> Dict[str, Any]:
         """
         Search comments with full-text search and filters.
 
         Args:
-            tenant_id: Tenant identifier
+            tenant_slug: Tenant slug (e.g., 'acme-corp')
             query_text: Text to search in comment_message and original_post_title
             filters: Optional filters dict
             size: Number of results to return
@@ -527,10 +583,10 @@ class OpenSearchService:
         Returns:
             Dict with total count, hits, and query time
         """
-        index_name = self.get_index_name(tenant_id)
+        index_name = self.get_index_name(tenant_slug)
 
         must_clauses = []
-        filter_clauses = []
+        filter_clauses = [{"term": {"has_error": False}}]  # Always exclude error records
 
         # Full-text search
         if query_text:
@@ -602,17 +658,17 @@ class OpenSearchService:
             print(f"Error searching comments: {e}")
             raise
 
-    def get_document_count(self, tenant_id: str) -> int:
+    def get_document_count(self, tenant_slug: str) -> int:
         """
         Get total document count for a tenant.
 
         Args:
-            tenant_id: Tenant identifier
+            tenant_slug: Tenant slug (e.g., 'acme-corp')
 
         Returns:
             Number of documents in the index
         """
-        index_name = self.get_index_name(tenant_id)
+        index_name = self.get_index_name(tenant_slug)
         try:
             response = self.client.count(index=index_name)
             return response.get('count', 0)
@@ -622,23 +678,148 @@ class OpenSearchService:
             print(f"Error getting document count: {e}")
             raise
 
-    def refresh_index(self, tenant_id: str) -> bool:
+    def refresh_index(self, tenant_slug: str) -> bool:
         """
         Manually refresh an index to make documents searchable immediately.
 
         Args:
-            tenant_id: Tenant identifier
+            tenant_slug: Tenant slug (e.g., 'acme-corp')
 
         Returns:
             True if successful
         """
-        index_name = self.get_index_name(tenant_id)
+        index_name = self.get_index_name(tenant_slug)
         try:
             self.client.indices.refresh(index=index_name)
             return True
         except Exception as e:
             print(f"Error refreshing index: {e}")
             raise
+
+    def fetch_comments_for_ama(self, tenant_slug: str, filters: Dict[str, Any] = None,
+                               max_rows: int = 50000) -> List[Dict[str, Any]]:
+        """
+        Fetch comments from OpenSearch for AMA processing.
+        Uses scroll API for efficient retrieval of large result sets.
+
+        Args:
+            tenant_slug: Tenant slug (e.g., 'acme-corp')
+            filters: Optional filters dict with keys:
+                - datasets, brands, sentiments, categories, products
+                - start_date, end_date
+            max_rows: Maximum number of rows to return (default 50000)
+
+        Returns:
+            List of comment dictionaries in format expected by AI processing
+        """
+        index_name = self.get_index_name(tenant_slug)
+
+        # Build filter query - always exclude error records
+        must_filters = [{"term": {"has_error": False}}]
+
+        if filters:
+            if filters.get('datasets'):
+                must_filters.append({"terms": {"dataset_name": filters['datasets']}})
+            if filters.get('brands'):
+                must_filters.append({"terms": {"brand_name": filters['brands']}})
+            if filters.get('sentiments'):
+                sentiments = [s.capitalize() for s in filters['sentiments']]
+                must_filters.append({"terms": {"main_sentiment": sentiments}})
+            if filters.get('categories'):
+                must_filters.append({"terms": {"main_category": filters['categories']}})
+            if filters.get('products'):
+                must_filters.append({"terms": {"main_product": filters['products']}})
+            if filters.get('countries'):
+                must_filters.append({"terms": {"country": filters['countries']}})
+
+            # Date range
+            date_range = {}
+            if filters.get('start_date'):
+                date_range["gte"] = filters['start_date']
+            if filters.get('end_date'):
+                date_range["lte"] = filters['end_date']
+            if date_range:
+                must_filters.append({"range": {"comment_date": date_range}})
+
+        query = {"bool": {"must": must_filters}}
+
+        # Fields to return - matching format expected by AI processing
+        source_fields = [
+            "uid", "comment_message", "main_sentiment", "main_category",
+            "main_product", "brand_name", "comment_date", "country",
+            "original_post_title", "commenter_name", "comment_id",
+            "sentiment_classification", "category_classification",
+            "product_classification", "chunk", "dataset_id"
+        ]
+
+        try:
+            results = []
+            batch_size = 10000  # Optimal batch size for scroll
+
+            # Initial search request with scroll
+            response = self.client.search(
+                index=index_name,
+                body={
+                    "query": query,
+                    "size": batch_size,
+                    "sort": [{"comment_date": {"order": "desc"}}],
+                    "_source": source_fields
+                },
+                scroll="2m"
+            )
+
+            scroll_id = response.get("_scroll_id")
+            hits = response.get("hits", {}).get("hits", [])
+
+            # Process initial batch
+            for hit in hits:
+                if len(results) >= max_rows:
+                    break
+                results.append(hit["_source"])
+
+            # Continue scrolling until no more results or max_rows reached
+            while hits and len(results) < max_rows:
+                response = self.client.scroll(
+                    scroll_id=scroll_id,
+                    scroll="2m"
+                )
+                scroll_id = response.get("_scroll_id")
+                hits = response.get("hits", {}).get("hits", [])
+
+                for hit in hits:
+                    if len(results) >= max_rows:
+                        break
+                    results.append(hit["_source"])
+
+            # Clear scroll context to free resources
+            try:
+                self.client.clear_scroll(scroll_id=scroll_id)
+            except Exception:
+                pass  # Ignore errors on cleanup
+
+            print(f"✅ [OPENSEARCH] Fetched {len(results)} comments for AMA processing")
+            return results[:max_rows]
+
+        except Exception as e:
+            print(f"Error fetching comments from OpenSearch: {e}")
+            raise
+
+    def index_exists(self, tenant_slug: str) -> bool:
+        """
+        Check if an index exists for a tenant.
+
+        Args:
+            tenant_slug: Tenant slug (e.g., 'acme-corp')
+
+        Returns:
+            True if index exists, False otherwise
+        """
+        index_name = self.get_index_name(tenant_slug)
+        try:
+            return self.client.indices.exists(index=index_name)
+        except Exception as e:
+            print(f"Error checking index existence: {e}")
+            return False
 
 
 # Singleton instance

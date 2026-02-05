@@ -2,11 +2,15 @@
 """
 Sync PostgreSQL comments to OpenSearch
 
+Supports multi-tenant architecture with one index per tenant.
+Index naming: cmrs-{tenant-slug}-comments
+
 Usage:
-    python scripts/sync_to_opensearch.py                     # Sync all comments
-    python scripts/sync_to_opensearch.py --dataset "My Data" # Sync specific dataset
-    python scripts/sync_to_opensearch.py --recreate          # Recreate index and sync all
-    python scripts/sync_to_opensearch.py --count             # Just show counts
+    python scripts/sync_to_opensearch.py --tenant acme-corp                  # Sync all data for tenant
+    python scripts/sync_to_opensearch.py --tenant acme-corp --dataset "Data" # Sync specific dataset
+    python scripts/sync_to_opensearch.py --tenant acme-corp --recreate       # Recreate index and sync
+    python scripts/sync_to_opensearch.py --tenant acme-corp --count          # Show counts only
+    python scripts/sync_to_opensearch.py --list-tenants                      # List all tenant indexes
 """
 
 import os
@@ -117,10 +121,11 @@ async def fetch_comments_batch(session: AsyncSession, offset: int, limit: int,
     return [dict(zip(columns, row)) for row in rows]
 
 
-async def sync_to_opensearch(dataset_name: Optional[str] = None, recreate: bool = False):
-    """Sync comments from PostgreSQL to OpenSearch."""
+async def sync_to_opensearch(tenant_slug: str, dataset_name: Optional[str] = None,
+                             recreate: bool = False):
+    """Sync comments from PostgreSQL to OpenSearch for a specific tenant."""
     print("=" * 60)
-    print("PostgreSQL to OpenSearch Sync")
+    print(f"PostgreSQL to OpenSearch Sync - Tenant: {tenant_slug}")
     print("=" * 60)
 
     # Initialize services
@@ -135,14 +140,18 @@ async def sync_to_opensearch(dataset_name: Optional[str] = None, recreate: bool 
 
     print(f"OpenSearch cluster: {health.get('cluster_name')} ({health.get('status')})")
 
+    # Get index name for tenant
+    index_name = os_service.get_index_name(tenant_slug)
+    print(f"Target index: {index_name}")
+
     # Recreate index if requested
     if recreate:
         print("\nRecreating index...")
-        os_service.delete_index()
-        os_service.create_index()
+        os_service.delete_index(tenant_slug)
+        os_service.create_index(tenant_slug)
     else:
         # Ensure index exists
-        os_service.create_index()
+        os_service.create_index(tenant_slug)
 
     # Connect to PostgreSQL
     print("\nConnecting to PostgreSQL...")
@@ -185,12 +194,12 @@ async def sync_to_opensearch(dataset_name: Optional[str] = None, recreate: bool 
                 doc = os_service.transform_comment_for_indexing(
                     comment,
                     dataset_name=comment.get('dataset_name'),
-                    tenant_id="default"
+                    tenant_slug=tenant_slug
                 )
                 documents.append(doc)
 
             # Bulk index
-            result = os_service.bulk_index(documents)
+            result = os_service.bulk_index(tenant_slug, documents)
             synced += result['success']
             errors += result['errors']
 
@@ -203,16 +212,17 @@ async def sync_to_opensearch(dataset_name: Optional[str] = None, recreate: bool 
         print(f"  Errors: {errors:,}")
 
         # Verify count in OpenSearch
-        os_count = os_service.get_document_count()
+        os_service.refresh_index(tenant_slug)
+        os_count = os_service.get_document_count(tenant_slug)
         print(f"  OpenSearch total: {os_count:,}")
 
     await engine.dispose()
 
 
-async def show_counts(dataset_name: Optional[str] = None):
-    """Show document counts in PostgreSQL and OpenSearch."""
+async def show_counts(tenant_slug: str, dataset_name: Optional[str] = None):
+    """Show document counts in PostgreSQL and OpenSearch for a tenant."""
     print("=" * 60)
-    print("Document Counts")
+    print(f"Document Counts - Tenant: {tenant_slug}")
     print("=" * 60)
 
     # OpenSearch count
@@ -220,8 +230,12 @@ async def show_counts(dataset_name: Optional[str] = None):
     health = os_service.health_check()
 
     if health.get('status') != 'error':
-        os_count = os_service.get_document_count()
-        print(f"OpenSearch: {os_count:,} documents")
+        index_name = os_service.get_index_name(tenant_slug)
+        if os_service.index_exists(tenant_slug):
+            os_count = os_service.get_document_count(tenant_slug)
+            print(f"OpenSearch ({index_name}): {os_count:,} documents")
+        else:
+            print(f"OpenSearch: Index '{index_name}' does not exist")
     else:
         print(f"OpenSearch: Not available ({health.get('error')})")
 
@@ -241,21 +255,66 @@ async def show_counts(dataset_name: Optional[str] = None):
     await engine.dispose()
 
 
+def list_tenant_indexes():
+    """List all tenant indexes in OpenSearch."""
+    print("=" * 60)
+    print("OpenSearch Tenant Indexes")
+    print("=" * 60)
+
+    os_service = get_opensearch_service()
+    health = os_service.health_check()
+
+    if health.get('status') == 'error':
+        print(f"OpenSearch not available: {health.get('error')}")
+        return
+
+    print(f"Cluster: {health.get('cluster_name')} ({health.get('status')})")
+
+    indexes = os_service.list_tenant_indexes()
+    if indexes:
+        print(f"\nFound {len(indexes)} tenant indexes:")
+        for idx in sorted(indexes):
+            # Extract tenant slug from index name
+            # Format: cmrs-{tenant-slug}-comments
+            parts = idx.replace('cmrs-', '').replace('-comments', '')
+            tenant_slug = parts
+            try:
+                # Get document count
+                count = os_service.client.count(index=idx).get('count', 0)
+                print(f"  - {idx}: {count:,} documents (tenant: {tenant_slug})")
+            except Exception as e:
+                print(f"  - {idx}: Error getting count ({e})")
+    else:
+        print("\nNo tenant indexes found.")
+
+
 def parse_args():
-    parser = argparse.ArgumentParser(description='Sync PostgreSQL to OpenSearch')
+    parser = argparse.ArgumentParser(description='Sync PostgreSQL to OpenSearch (multi-tenant)')
+    parser.add_argument('--tenant', '-t', type=str, help='Tenant slug (required for sync)')
     parser.add_argument('--dataset', '-d', type=str, help='Specific dataset to sync')
     parser.add_argument('--recreate', '-r', action='store_true', help='Recreate index before sync')
     parser.add_argument('--count', '-c', action='store_true', help='Show counts only')
+    parser.add_argument('--list-tenants', '-l', action='store_true', help='List all tenant indexes')
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
 
+    if args.list_tenants:
+        list_tenant_indexes()
+        return
+
+    if not args.tenant and not args.list_tenants:
+        print("Error: --tenant is required for sync operations")
+        print("Use --list-tenants to see existing indexes")
+        print("Example: python scripts/sync_to_opensearch.py --tenant acme-corp")
+        sys.exit(1)
+
     if args.count:
-        asyncio.run(show_counts(args.dataset))
+        asyncio.run(show_counts(args.tenant, args.dataset))
     else:
-        asyncio.run(sync_to_opensearch(args.dataset, args.recreate))
+        asyncio.run(sync_to_opensearch(args.tenant, args.dataset, args.recreate))
 
 
 if __name__ == "__main__":

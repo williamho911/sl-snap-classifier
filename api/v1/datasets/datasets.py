@@ -1,24 +1,39 @@
-from fastapi import APIRouter, HTTPException, Depends
+from typing import List, Optional
+from fastapi import APIRouter, HTTPException, Depends, Header, Query
 
 from app.repositories.dataset import DatasetRepository
 from app.repositories.comment import CommentRepository
 from app.schemas.responses.datasets import FilterOptions, ChartData, DatasetChartsResponse
 from app.schemas.requests.datasets import DatasetChartsRequest
 from core.factory.factory import Factory
+from core.config import config
 
 datasets_router = APIRouter()
+
+# Default tenant slug for backward compatibility
+DEFAULT_TENANT_SLUG = "cmrs"
 
 
 @datasets_router.get("/filters", response_model=FilterOptions)
 async def get_filter_options(
+    datasets: Optional[List[str]] = Query(None, description="Filter by dataset names for scoped options"),
+    x_tenant_slug: Optional[str] = Header(None, alias="X-Tenant-Slug"),
     dataset_repository: DatasetRepository = Depends(Factory().get_dataset_repository),
     comment_repository: CommentRepository = Depends(Factory().get_comment_repository)
 ):
     """
     Get available filter options across all datasets.
 
+    When OpenSearch is enabled, returns filter options using aggregations.
+    The 'datasets' query parameter enables dynamic filtering - selecting datasets
+    will scope the available categories, products, etc. to those datasets.
+
     Returns unique values for sentiments, categories, products, brands, and all datasets.
     Matches POC implementation from cmrs-poc/fastapi-server.py
+
+    Args:
+        datasets: Optional list of dataset names to scope filter options
+        x_tenant_slug: Tenant identifier from header (defaults to 'default')
 
     Returns:
         FilterOptions: Object containing all available filter values
@@ -26,8 +41,35 @@ async def get_filter_options(
     Raises:
         500: If database error occurs
     """
+    tenant_slug = x_tenant_slug or DEFAULT_TENANT_SLUG
+
     try:
-        # Get filter options from all comments
+        # Try OpenSearch first if enabled
+        if config.OPENSEARCH_ENABLED:
+            try:
+                from core.services.opensearch_service import get_opensearch_service
+                os_service = get_opensearch_service()
+
+                # Check if index exists, create if not (lazy initialization for new tenants)
+                if not os_service.index_exists(tenant_slug):
+                    print(f"📦 [FILTERS] Creating OpenSearch index for new tenant '{tenant_slug}'")
+                    os_service.create_index(tenant_slug)
+
+                print(f"🔍 [FILTERS] Using OpenSearch for tenant '{tenant_slug}', datasets={datasets}")
+                filter_data = os_service.get_filter_options(tenant_slug, datasets=datasets)
+
+                return FilterOptions(
+                    sentiments=filter_data.get('sentiments', ['Positive', 'Neutral', 'Negative']),
+                    categories=filter_data.get('categories', []),
+                    products=filter_data.get('products', []),
+                    brands=filter_data.get('brands', []),
+                    datasets=filter_data.get('datasets', [])
+                )
+            except Exception as os_error:
+                print(f"⚠️ [FILTERS] OpenSearch error: {os_error}, falling back to PostgreSQL")
+
+        # Fallback to PostgreSQL (only used when OpenSearch is disabled)
+        print(f"🔍 [FILTERS] Using PostgreSQL for filter options")
         filter_data = await comment_repository.get_all_filter_options()
 
         # Get all available datasets (matching POC behavior)
@@ -56,16 +98,21 @@ async def get_filter_options(
 @datasets_router.post("/charts", response_model=DatasetChartsResponse)
 async def get_dataset_charts(
     request: DatasetChartsRequest,
+    x_tenant_slug: Optional[str] = Header(None, alias="X-Tenant-Slug"),
     comment_repository: CommentRepository = Depends(Factory().get_comment_repository)
 ):
     """
     Generate chart data for dataset visualization.
+
+    When OpenSearch is enabled, uses aggregations for fast chart generation.
+    Falls back to PostgreSQL for backward compatibility.
 
     Returns sentiment distribution, top categories, and top products charts
     with optional filtering. Matches POC implementation from cmrs-poc/fastapi-server.py
 
     Args:
         request: DatasetChartsRequest with optional filters
+        x_tenant_slug: Tenant identifier from header (defaults to 'default')
 
     Returns:
         DatasetChartsResponse: Object containing chart data for sentiments, categories, and products
@@ -73,6 +120,8 @@ async def get_dataset_charts(
     Raises:
         500: If database error occurs
     """
+    tenant_slug = x_tenant_slug or DEFAULT_TENANT_SLUG
+
     try:
         # Build filters dict for optimized query
         filters_dict = None
@@ -87,8 +136,28 @@ async def get_dataset_charts(
                 'end_date': request.filters.endDate
             }
 
-        # Use optimized SQL-based chart generation (no memory loading)
-        chart_data = await comment_repository.generate_charts_optimized(filters_dict)
+        chart_data = None
+
+        # Try OpenSearch first if enabled
+        if config.OPENSEARCH_ENABLED:
+            try:
+                from core.services.opensearch_service import get_opensearch_service
+                os_service = get_opensearch_service()
+
+                # Check if index exists, create if not (lazy initialization for new tenants)
+                if not os_service.index_exists(tenant_slug):
+                    print(f"📦 [CHARTS] Creating OpenSearch index for new tenant '{tenant_slug}'")
+                    os_service.create_index(tenant_slug)
+
+                print(f"📊 [CHARTS] Using OpenSearch for tenant '{tenant_slug}'")
+                chart_data = os_service.get_chart_data(tenant_slug, filters_dict)
+            except Exception as os_error:
+                print(f"⚠️ [CHARTS] OpenSearch error: {os_error}, falling back to PostgreSQL")
+
+        # Fallback to PostgreSQL if OpenSearch didn't work (only when OpenSearch is disabled)
+        if chart_data is None:
+            print(f"📊 [CHARTS] Using PostgreSQL for chart generation")
+            chart_data = await comment_repository.generate_charts_optimized(filters_dict)
 
         # Convert to response format
         sentiment_chart = ChartData(

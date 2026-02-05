@@ -2,6 +2,8 @@
 """
 Database service for cmrs-classifier
 Mirrors functionality from cmrs-poc/fastapi_server_utils.py
+
+Supports both PostgreSQL (source of truth) and OpenSearch (read-optimized replica).
 """
 
 import asyncio
@@ -15,6 +17,8 @@ from typing import List, Dict, Any, Optional
 from dotenv import load_dotenv
 
 load_dotenv()
+
+from core.config import config
 
 # Database configuration
 DB_PATH = "database/all_datasets.db"
@@ -132,6 +136,59 @@ async def fetch_comments_from_db(db_path: str, table_name: str = "comments",
     """Quick function to fetch comments from database."""
     async with AsyncSQLiteHelper(db_path) as db:
         return await db.fetch_all_comments(table_name=table_name, limit=limit, filters=filters)
+
+
+async def fetch_comments_from_opensearch(
+    tenant_slug: str,
+    filters: Optional[Dict[str, Any]] = None,
+    max_rows: int = 50000
+) -> List[Dict[str, Any]]:
+    """
+    Fetch comments from OpenSearch for AMA processing.
+    This is the primary data source when OpenSearch is enabled.
+
+    Falls back to PostgreSQL if OpenSearch is unavailable or returns no results.
+
+    Args:
+        tenant_slug: Tenant slug (e.g., 'acme-corp')
+        filters: Dictionary with optional keys:
+            - datasets: List of dataset names
+            - brands: List of brand names
+            - sentiments: List of sentiment values (Positive, Neutral, Negative)
+            - categories: List of category names
+            - products: List of product names
+            - start_date: Start date for filtering
+            - end_date: End date for filtering
+        max_rows: Maximum number of rows to return
+
+    Returns:
+        List of comment dictionaries matching the format expected by AI processing
+    """
+    from core.services.opensearch_service import get_opensearch_service
+
+    print(f"📊 [OPENSEARCH] Fetching comments for tenant '{tenant_slug}' with filters: {filters}")
+
+    try:
+        os_service = get_opensearch_service()
+
+        # Check if index exists for this tenant
+        if not os_service.index_exists(tenant_slug):
+            print(f"⚠️ [OPENSEARCH] Index for tenant '{tenant_slug}' does not exist, falling back to PostgreSQL")
+            return await fetch_comments_from_postgres(filters=filters)
+
+        # Fetch from OpenSearch
+        results = os_service.fetch_comments_for_ama(tenant_slug, filters, max_rows)
+
+        if not results:
+            print(f"⚠️ [OPENSEARCH] No results found, falling back to PostgreSQL")
+            return await fetch_comments_from_postgres(filters=filters)
+
+        print(f"✅ [OPENSEARCH] Found {len(results)} comments")
+        return results
+
+    except Exception as e:
+        print(f"❌ [OPENSEARCH] Error fetching comments: {e}, falling back to PostgreSQL")
+        return await fetch_comments_from_postgres(filters=filters)
 
 
 async def fetch_comments_from_postgres(

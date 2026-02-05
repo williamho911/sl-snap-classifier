@@ -149,6 +149,8 @@ migrate-sqlite-dry: ## Dry run migration (no data inserted)
 
 # OpenSearch targets
 # ------------------
+# Multi-tenant support: Use TENANT=<slug> to specify tenant
+# Example: make opensearch-sync TENANT=acme-corp
 
 .PHONY: opensearch-up
 opensearch-up: ## Start OpenSearch containers
@@ -159,25 +161,77 @@ opensearch-down: ## Stop OpenSearch containers
 	docker-compose stop opensearch opensearch-dashboards
 
 .PHONY: opensearch-sync
-opensearch-sync: ## Sync PostgreSQL data to OpenSearch
+opensearch-sync: ## Sync PostgreSQL data to OpenSearch (requires TENANT=<slug>)
 	$(eval include .env)
 	$(eval export $(sh sed 's/=.*//' .env))
+ifndef TENANT
+	$(error TENANT is required. Usage: make opensearch-sync TENANT=acme-corp)
+endif
+	poetry run python scripts/sync_to_opensearch.py --tenant $(TENANT)
 
-	poetry run python scripts/sync_to_opensearch.py
+.PHONY: opensearch-sync-dataset
+opensearch-sync-dataset: ## Sync specific dataset (requires TENANT=<slug> DATASET=<name>)
+	$(eval include .env)
+	$(eval export $(sh sed 's/=.*//' .env))
+ifndef TENANT
+	$(error TENANT is required. Usage: make opensearch-sync-dataset TENANT=acme-corp DATASET="My Dataset")
+endif
+ifndef DATASET
+	$(error DATASET is required. Usage: make opensearch-sync-dataset TENANT=acme-corp DATASET="My Dataset")
+endif
+	poetry run python scripts/sync_to_opensearch.py --tenant $(TENANT) --dataset "$(DATASET)"
 
 .PHONY: opensearch-sync-recreate
-opensearch-sync-recreate: ## Recreate index and sync all data
+opensearch-sync-recreate: ## Recreate index and sync all data (requires TENANT=<slug>)
 	$(eval include .env)
 	$(eval export $(sh sed 's/=.*//' .env))
-
-	poetry run python scripts/sync_to_opensearch.py --recreate
+ifndef TENANT
+	$(error TENANT is required. Usage: make opensearch-sync-recreate TENANT=acme-corp)
+endif
+	poetry run python scripts/sync_to_opensearch.py --tenant $(TENANT) --recreate
 
 .PHONY: opensearch-count
-opensearch-count: ## Show document counts in PostgreSQL and OpenSearch
+opensearch-count: ## Show document counts (requires TENANT=<slug>)
+	$(eval include .env)
+	$(eval export $(sh sed 's/=.*//' .env))
+ifndef TENANT
+	$(error TENANT is required. Usage: make opensearch-count TENANT=acme-corp)
+endif
+	poetry run python scripts/sync_to_opensearch.py --tenant $(TENANT) --count
+
+.PHONY: opensearch-list-tenants
+opensearch-list-tenants: ## List all tenant indexes in OpenSearch
 	$(eval include .env)
 	$(eval export $(sh sed 's/=.*//' .env))
 
-	poetry run python scripts/sync_to_opensearch.py --count
+	poetry run python scripts/sync_to_opensearch.py --list-tenants
+
+.PHONY: opensearch-create-index
+opensearch-create-index: ## Create OpenSearch index for tenant (requires TENANT=<slug>)
+	$(eval include .env)
+	$(eval export $(sh sed 's/=.*//' .env))
+ifndef TENANT
+	$(error TENANT is required. Usage: make opensearch-create-index TENANT=acme-corp)
+endif
+	poetry run python scripts/create_tenant_index.py --tenant $(TENANT)
+
+.PHONY: opensearch-recreate-index
+opensearch-recreate-index: ## Recreate OpenSearch index for tenant (requires TENANT=<slug>)
+	$(eval include .env)
+	$(eval export $(sh sed 's/=.*//' .env))
+ifndef TENANT
+	$(error TENANT is required. Usage: make opensearch-recreate-index TENANT=acme-corp)
+endif
+	poetry run python scripts/create_tenant_index.py --tenant $(TENANT) --recreate
+
+.PHONY: opensearch-check-index
+opensearch-check-index: ## Check OpenSearch index status for tenant (requires TENANT=<slug>)
+	$(eval include .env)
+	$(eval export $(sh sed 's/=.*//' .env))
+ifndef TENANT
+	$(error TENANT is required. Usage: make opensearch-check-index TENANT=acme-corp)
+endif
+	poetry run python scripts/create_tenant_index.py --tenant $(TENANT) --check
 
 .PHONY: opensearch-health
 opensearch-health: ## Check OpenSearch cluster health

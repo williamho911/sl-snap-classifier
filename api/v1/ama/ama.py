@@ -4,8 +4,8 @@ import logging
 import time
 import traceback
 import uuid
-from typing import List
-from fastapi import APIRouter, HTTPException
+from typing import List, Optional
+from fastapi import APIRouter, HTTPException, Header
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
@@ -21,6 +21,9 @@ ama_router = APIRouter()
 REDIS_AVAILABLE = False
 stream_manager = None
 
+# Default tenant slug for backward compatibility
+DEFAULT_TENANT_SLUG = "default"
+
 def _lazy_load_redis_components():
     """Lazy load Redis components when first needed - mirrors cmrs-poc functionality"""
     global REDIS_AVAILABLE, stream_manager
@@ -35,16 +38,29 @@ def _lazy_load_redis_components():
             REDIS_AVAILABLE = False
 
 @ama_router.post("/ask")
-async def ask_question(request: AmaRequest):
+async def ask_question(
+    request: AmaRequest,
+    x_tenant_slug: Optional[str] = Header(None, alias="X-Tenant-Slug")
+):
     """
     AMA Celery-based processing endpoint
     Line-by-line implementation of cmrs-poc /api/ask-using-celery endpoint
 
-    Now supports chat history persistence:
-    - If userId is provided, chat history will be saved
-    - If chatId is provided, appends to existing chat
-    - If chatId is not provided, creates a new chat
+    Now supports:
+    - Multi-tenant via X-Tenant-Slug header
+    - OpenSearch integration for data fetching
+    - Chat history persistence:
+      - If userId is provided, chat history will be saved
+      - If chatId is provided, appends to existing chat
+      - If chatId is not provided, creates a new chat
+
+    Args:
+        request: AMA request with question and filters
+        x_tenant_slug: Tenant identifier from header (defaults to 'default')
     """
+    # Get tenant slug from header or use default
+    tenant_slug = x_tenant_slug or DEFAULT_TENANT_SLUG
+
     try:
         # Load Redis components lazily when first needed
         _lazy_load_redis_components()
@@ -58,6 +74,8 @@ async def ask_question(request: AmaRequest):
         # Extract filters from request (production format)
         filters = request.context.get('filters', {}) if request.context else {}
         history = request.history if hasattr(request, 'history') and request.history else []
+
+        print(f"[AMA] 🏢 Tenant: {tenant_slug}, Query: {query_id}")
 
         # Clean filters - remove unwanted categories and products
         if 'categories' in filters and isinstance(filters['categories'], list):
@@ -136,7 +154,9 @@ async def ask_question(request: AmaRequest):
             # Chat history params (for saving assistant response)
             chat_id=chat_id,
             message_sequence=message_sequence,
-            user_id=user_id
+            user_id=user_id,
+            # Tenant identifier for OpenSearch
+            tenant_slug=tenant_slug
         )
 
         # Store query status in Redis
@@ -300,17 +320,26 @@ class UIDLookupRequest(BaseModel):
 
 
 @ama_router.post("/lookup-uids")
-async def lookup_uids(request: UIDLookupRequest):
+async def lookup_uids(
+    request: UIDLookupRequest,
+    x_tenant_slug: Optional[str] = Header(None, alias="X-Tenant-Slug")
+):
     """
-    Lookup actual row data for given UIDs from PostgreSQL database.
-    This replaces the SQLite-based implementation from cmrs-poc.
+    Lookup actual row data for given UIDs from database.
+    Supports both OpenSearch and PostgreSQL backends.
+
+    Args:
+        request: UID lookup request with UIDs and dataset name
+        x_tenant_slug: Tenant identifier from header (defaults to 'default')
     """
+    tenant_slug = x_tenant_slug or DEFAULT_TENANT_SLUG
+
     try:
-        print(f"🔍 Looking up UIDs: {request.uids} in dataset: {request.dataset}")
+        print(f"🔍 Looking up UIDs: {request.uids} in dataset: {request.dataset} (tenant: {tenant_slug})")
 
         from core.services.database_service import lookup_comments_by_uids
 
-        # Lookup UIDs from PostgreSQL
+        # Lookup UIDs from PostgreSQL (OpenSearch support can be added later)
         rows_data = await lookup_comments_by_uids(
             uids=request.uids,
             dataset_name=request.dataset

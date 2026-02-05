@@ -26,6 +26,10 @@
         "type": "keyword",
         "doc_values": true
       },
+      "tenant_slug": {
+        "type": "keyword",
+        "doc_values": true
+      },
       "dataset_id": {
         "type": "keyword",
         "doc_values": true
@@ -117,6 +121,9 @@
       },
       "row_number": {
         "type": "integer"
+      },
+      "has_error": {
+        "type": "boolean"
       },
 
       "chunk": {

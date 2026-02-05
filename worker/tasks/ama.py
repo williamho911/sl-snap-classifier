@@ -186,7 +186,9 @@ def process_rag_with_celery(
     # Chat history params (for saving assistant response)
     chat_id: Optional[str] = None,
     message_sequence: Optional[int] = None,
-    user_id: Optional[str] = None
+    user_id: Optional[str] = None,
+    # Tenant identifier for OpenSearch
+    tenant_slug: Optional[str] = None
 ):
     """
     Production-ready Celery task for RAG processing
@@ -196,9 +198,14 @@ def process_rag_with_celery(
     request_id = str(self.request.id)[:8]
     start_time = time.time()
 
+    # Default tenant slug for backward compatibility
+    if tenant_slug is None:
+        tenant_slug = "default"
+
     # Log received parameters for debugging
     print(f"🔧 [CELERY-{request_id}] Received: model={model}, enable_dynamic_thinking={enable_dynamic_thinking}, max_workers_key={max_workers_key}")
     print(f"🔧 [CELERY-{request_id}] Chat history params: chat_id={chat_id}, message_sequence={message_sequence}, user_id={user_id}")
+    print(f"🔧 [CELERY-{request_id}] Tenant: {tenant_slug}")
 
     try:
         # Import stream manager from Redis service
@@ -267,20 +274,28 @@ def process_rag_with_celery(
         MAX_ROWS_FOR_LLM_PROCESSING = 800
         UID_COLUMN = "uid"
 
-        # Load data using PostgreSQL database
-        print(f"⚡ [CELERY-{request_id}] Loading data from PostgreSQL with filters: {filters}")
+        # Load data - use OpenSearch if enabled, fallback to PostgreSQL
+        print(f"⚡ [CELERY-{request_id}] Loading data with filters: {filters}")
 
         # Import database functions
-        from core.services.database_service import fetch_comments_from_postgres
+        from core.services.database_service import fetch_comments_from_postgres, fetch_comments_from_opensearch
+        from core.config import config
 
         # Run async data loading in sync context
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         try:
-            # Use PostgreSQL database fetch function
-            data_list = loop.run_until_complete(
-                fetch_comments_from_postgres(filters=filters)
-            )
+            # Use OpenSearch if enabled, fallback to PostgreSQL
+            if config.OPENSEARCH_ENABLED:
+                print(f"⚡ [CELERY-{request_id}] Using OpenSearch for tenant '{tenant_slug}'")
+                data_list = loop.run_until_complete(
+                    fetch_comments_from_opensearch(tenant_slug=tenant_slug, filters=filters)
+                )
+            else:
+                print(f"⚡ [CELERY-{request_id}] Using PostgreSQL (OpenSearch disabled)")
+                data_list = loop.run_until_complete(
+                    fetch_comments_from_postgres(filters=filters)
+                )
         finally:
             loop.close()
 

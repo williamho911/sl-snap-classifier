@@ -32,7 +32,8 @@ COLUMN_ALIASES: Dict[str, List[str]] = {
         "message_body", "Message Body", "message body", "comment_text",
         "Comment Text", "comment text", "post_content", "Post Content",
         "post content", "description", "Description", "post body", "Post Body",
-        "comment body", "Comment Body", "main text", "Main Text"
+        "comment body", "Comment Body", "main text", "Main Text",
+        "snippet", "Snippet", "SNIPPET"
     ],
     "commenter_name": [
         "commenter_name", "name", "Name", "author", "Author",

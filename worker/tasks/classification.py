@@ -145,11 +145,9 @@ def apply_column_mapping(df: pd.DataFrame, column_mapping: Dict[str, str]) -> pd
     for system_field, source_column in column_mapping.items():
         if source_column and source_column in df_mapped.columns:
             rename_dict[source_column] = system_field
-            logger.info(f"Mapping column '{source_column}' -> '{system_field}'")
 
     if rename_dict:
         df_mapped = df_mapped.rename(columns=rename_dict)
-        logger.info(f"Applied column mapping: {len(rename_dict)} columns renamed")
 
     # Ensure required columns exist (for validation to work properly)
     required_fields = ["uid", "original_post_title", "comment_message", "comment_date", "brand_name"]
@@ -165,17 +163,38 @@ def apply_column_mapping(df: pd.DataFrame, column_mapping: Dict[str, str]) -> pd
 def standardize_excel_dataframe(df: pd.DataFrame, brand_name: str, country: str) -> pd.DataFrame:
     """
     Standardize DataFrame columns to match expected format.
-    
+
     Args:
         df: Input DataFrame from Excel file
         brand_name: Brand name for classification context
         country: Country code for classification context
-        
+
     Returns:
         pd.DataFrame: Standardized DataFrame
     """
     df_filtered = df.copy()
-    
+
+    # IMPORTANT: If user has already mapped columns via column mapping (from apply_column_mapping),
+    # we should use those instead of looking for original column names. This prevents overwriting
+    # user-mapped values with potentially empty original column values.
+    # Map of standardized column names to their internal processing names
+    user_mapped_to_internal = {
+        'comment_message': 'Full Text',
+        'original_post_title': 'Title',
+        'commenter_name': 'Author',
+        'comment_date': 'Date',
+        'comment_id': 'Query Id',
+        'original_sentiment': 'Sentiment',
+    }
+
+    for mapped_col, internal_col in user_mapped_to_internal.items():
+        if mapped_col in df_filtered.columns:
+            # User has mapped this column - rename it to internal name temporarily
+            if internal_col in df_filtered.columns:
+                # Drop the original internal column since user has explicitly mapped the field
+                df_filtered = df_filtered.drop(columns=[internal_col])
+            df_filtered = df_filtered.rename(columns={mapped_col: internal_col})
+
     # Only keep the columns we need - exactly as in notebook
     required_base_columns = ['Query Id', 'Date', 'Author', 'Title', 'Sentiment', 'Full Text']
     missing_columns = [col for col in required_base_columns if col not in df_filtered.columns]
@@ -593,6 +612,40 @@ def classify_s3_file_task(
                         saved_comments = asyncio.run(save_batch_to_db())
                         total_saved_comments += len(saved_comments)
                         logger.info(f"Saved batch {batch_count} to database: {len(saved_comments)} comments")
+
+                        # Dual-write to OpenSearch if enabled
+                        if config.OPENSEARCH_ENABLED and saved_comments:
+                            try:
+                                from core.services.opensearch_service import get_opensearch_service
+                                os_service = get_opensearch_service()
+
+                                # Use 'default' tenant or extract from dataset/config
+                                # TODO: Get tenant_slug from dataset or request context
+                                tenant_slug = "cmrs"
+
+                                # Ensure index exists
+                                os_service.create_index(tenant_slug)
+
+                                # Transform comments for OpenSearch indexing
+                                os_docs = []
+                                for comment in saved_comments:
+                                    doc = os_service.transform_comment_for_indexing(
+                                        comment.__dict__,
+                                        dataset_name=final_dataset_name,
+                                        tenant_slug=tenant_slug
+                                    )
+                                    os_docs.append(doc)
+
+                                # Bulk index to OpenSearch
+                                if os_docs:
+                                    os_result = os_service.bulk_index(tenant_slug, os_docs)
+                                    logger.info(f"Indexed batch {batch_count} to OpenSearch: {os_result['success']} docs, {os_result['errors']} errors")
+
+                            except Exception as os_error:
+                                # OpenSearch failures should NOT block the classification
+                                # Log for retry/reconciliation later
+                                logger.warning(f"OpenSearch indexing error for batch {batch_count}: {str(os_error)}")
+                                logger.warning("Data saved to PostgreSQL successfully - OpenSearch can be synced later")
 
                     except Exception as db_error:
                         logger.error(f"Database save error for batch {batch_count}: {str(db_error)}")
