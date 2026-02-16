@@ -431,6 +431,23 @@ class CommentRepository(BaseRepository[Comment]):
 
         return None
 
+    async def get_by_dataset_id(self, dataset_id: UUID) -> List[Comment]:
+        """
+        Get all valid (non-error) comments for a dataset, ordered by comment_date.
+
+        Args:
+            dataset_id: UUID of the dataset
+
+        Returns:
+            List of Comment objects without errors
+        """
+        query = select(Comment).filter(
+            Comment.dataset_id == dataset_id,
+            Comment.has_error.is_(False)
+        ).order_by(Comment.comment_date.asc())
+        result = await self.session.execute(query)
+        return result.scalars().all()
+
     async def get_by_brand_and_country(
         self,
         brand_name: str,

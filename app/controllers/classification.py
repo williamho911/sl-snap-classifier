@@ -30,24 +30,24 @@ async def classify_excel_file(
 ):
     """
     Upload an Excel file and classify all data exactly as in the notebook.
-    
+
     This endpoint replicates the exact functionality from multi-data_gemini_classifier.ipynb
     """
     try:
         if not file.filename.endswith(('.xlsx', '.xls')):
             raise HTTPException(status_code=400, detail="Only Excel files are supported")
-        
+
         # Read Excel file exactly as in notebook
         contents = await file.read()
         df_filtered = pd.read_excel(BytesIO(contents), engine="openpyxl")
-        
+
         logger.info(f"Loaded Excel file with {len(df_filtered)} rows")
         logger.info(f"All Columns: {df_filtered.columns.tolist()}")
-        
+
         # Only keep the columns we need - exactly as in notebook
         required_base_columns = ['Query Id', 'Date', 'Author', 'Title', 'Sentiment', 'Full Text']
         missing_columns = [col for col in required_base_columns if col not in df_filtered.columns]
-        
+
         if missing_columns:
             # Try alternative column names
             column_alternatives = {
@@ -58,7 +58,7 @@ async def classify_excel_file(
                 'Sentiment': ['sentiment', 'original_sentiment'],
                 'Full Text': ['full_text', 'text', 'content', 'message', 'comment_message']
             }
-            
+
             # Map alternative column names
             for missing_col in missing_columns:
                 if missing_col in column_alternatives:
@@ -67,7 +67,7 @@ async def classify_excel_file(
                             df_filtered = df_filtered.rename(columns={alt_col: missing_col})
                             missing_columns.remove(missing_col)
                             break
-            
+
             # If still missing required columns, add them with default values
             for missing_col in missing_columns:
                 if missing_col == 'Query Id':
@@ -87,41 +87,41 @@ async def classify_excel_file(
                         df_filtered['Full Text'] = df_filtered[text_cols[0]]
                     else:
                         df_filtered['Full Text'] = ''
-        
+
         # Keep only required columns - exactly as in notebook
         df_filtered = df_filtered[['Query Id', 'Date', 'Author', 'Title', 'Sentiment', 'Full Text']]
-        
+
         # Change column names exactly as in notebook
         df_filtered.rename(columns={
-            'Title': 'original_post_title', 
-            'Full Text': 'comment_message', 
-            'Author': 'commenter_name', 
-            'Date': 'comment_date', 
-            'Query Id': 'comment_id', 
+            'Title': 'original_post_title',
+            'Full Text': 'comment_message',
+            'Author': 'commenter_name',
+            'Date': 'comment_date',
+            'Query Id': 'comment_id',
             'Sentiment': 'original_sentiment'
         }, inplace=True)
-        
+
         # Add context information exactly as in notebook
         df_filtered = df_filtered.copy()
         df_filtered['country'] = country
         df_filtered['brand_name'] = brand_name
-        
+
         # Add a unique ID column if it doesn't already exist
         # Format UIDs as UID00001, UID00002, etc. for consistency with AI output
         if 'uid' not in df_filtered.columns:
             df_filtered.insert(0, 'uid', [f"UID{i:05d}" for i in range(1, len(df_filtered) + 1)])
-        
+
         # Ensure column names are correctly referenced - exactly as in notebook
-        required_columns = ['uid', 'original_post_title', 'original_sentiment', 
+        required_columns = ['uid', 'original_post_title', 'original_sentiment',
                            'comment_message', 'commenter_name',
                            'comment_date', 'comment_id', 'country', 'brand_name']
         df_filtered = df_filtered[[col for col in required_columns if col in df_filtered.columns]]
-        
+
         logger.info(f"Filtered Columns: {df_filtered.columns.tolist()}")
-        
+
         # Get classification prompts exactly as in notebook
         classifications_to_run = gemini_client.get_classification_prompts(brand_name)
-        
+
         # Create temporary output directory
         with tempfile.TemporaryDirectory() as temp_dir:
             # Run the pipeline exactly as in notebook
@@ -132,29 +132,29 @@ async def classify_excel_file(
                 max_workers=4000,
                 brand_name=brand_name
             )
-            
+
             # Read the result file
             result_df = pd.read_csv(output_filename)
-            
+
             # Convert to Excel bytes for download
             output = BytesIO()
             with pd.ExcelWriter(output, engine='openpyxl') as writer:
-                result_df.to_excel(writer, index=False, sheet_name='Classification_Results')
-            
+                result_df.to_excel(writer, index=False, sheet_name='Classification Results')
+
             output.seek(0)
-            
+
             # Return as downloadable file
             filename = f"classified_{file.filename}"
             headers = {
                 'Content-Disposition': f'attachment; filename="{filename}"'
             }
-            
+
             return StreamingResponse(
                 BytesIO(output.getvalue()),
                 media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
                 headers=headers
             )
-            
+
     except Exception as e:
         logger.error(f"Error processing Excel file: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -169,7 +169,7 @@ async def health_check(gemini_client: GeminiClient = Depends(get_gemini_client))
             "model": gemini_client.MODEL_NAME,
             "quotas": gemini_client.MODEL_QUOTAS_BY_TIER
         }
-        
+
     except Exception as e:
         logger.error(f"Health check failed: {str(e)}")
         return {
@@ -197,21 +197,21 @@ async def test_notebook_format(
             'original_sentiment': ['positive', 'neutral', 'negative'],
             'comment_message': ['I love this bank service', 'The mobile app works fine', 'Customer service was terrible']
         }
-        
+
         df_test = pd.DataFrame(sample_data)
-        
+
         # Add context information exactly as in notebook
         df_test = df_test.copy()
         df_test['country'] = country
         df_test['brand_name'] = brand_name
-        
+
         # Add unique ID with UID prefix format
         if 'uid' not in df_test.columns:
             df_test.insert(0, 'uid', [f"UID{i:05d}" for i in range(1, len(df_test) + 1)])
-        
+
         # Get classification prompts
         classifications_to_run = gemini_client.get_classification_prompts(brand_name)
-        
+
         # Create temporary output directory
         with tempfile.TemporaryDirectory() as temp_dir:
             # Run the pipeline
@@ -222,17 +222,17 @@ async def test_notebook_format(
                 max_workers=10,  # Smaller for testing
                 brand_name=brand_name
             )
-            
+
             # Read and return the results
             result_df = pd.read_csv(output_filename)
-            
+
             return {
                 "message": "Test completed successfully",
                 "input_data": df_test.to_dict('records'),
                 "results": result_df.to_dict('records'),
                 "output_file": output_filename
             }
-            
+
     except Exception as e:
         logger.error(f"Test failed: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))

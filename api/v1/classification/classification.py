@@ -26,21 +26,21 @@ logger = logging.getLogger(__name__)
 def standardize_excel_dataframe(df: pd.DataFrame, brand_name: str, country: str) -> pd.DataFrame:
     """
     Standardize DataFrame columns to match expected format.
-    
+
     Args:
         df: Input DataFrame from Excel file
         brand_name: Brand name for classification context
         country: Country code for classification context
-        
+
     Returns:
         pd.DataFrame: Standardized DataFrame
     """
     df_filtered = df.copy()
-    
+
     # Only keep the columns we need - exactly as in notebook
     required_base_columns = ['Query Id', 'Date', 'Author', 'Title', 'Sentiment', 'Full Text']
     missing_columns = [col for col in required_base_columns if col not in df_filtered.columns]
-    
+
     if missing_columns:
         # Try alternative column names
         column_alternatives = {
@@ -51,7 +51,7 @@ def standardize_excel_dataframe(df: pd.DataFrame, brand_name: str, country: str)
             'Sentiment': ['sentiment', 'original_sentiment'],
             'Full Text': ['full_text', 'text', 'content', 'message', 'comment_message']
         }
-        
+
         # Map alternative column names
         for missing_col in missing_columns[:]:  # Use slice to avoid modifying list during iteration
             if missing_col in column_alternatives:
@@ -60,7 +60,7 @@ def standardize_excel_dataframe(df: pd.DataFrame, brand_name: str, country: str)
                         df_filtered = df_filtered.rename(columns={alt_col: missing_col})
                         missing_columns.remove(missing_col)
                         break
-        
+
         # If still missing required columns, add them with default values
         for missing_col in missing_columns:
             if missing_col == 'Query Id':
@@ -81,36 +81,36 @@ def standardize_excel_dataframe(df: pd.DataFrame, brand_name: str, country: str)
                     df_filtered['Full Text'] = df_filtered[text_cols[0]]
                 else:
                     df_filtered['Full Text'] = ''
-    
+
     # Keep only required columns - exactly as in notebook
     df_filtered = df_filtered[['Query Id', 'Date', 'Author', 'Title', 'Sentiment', 'Full Text']]
-    
+
     # Change column names exactly as in notebook
     df_filtered.rename(columns={
-        'Title': 'original_post_title', 
-        'Full Text': 'comment_message', 
-        'Author': 'commenter_name', 
-        'Date': 'comment_date', 
-        'Query Id': 'comment_id', 
+        'Title': 'original_post_title',
+        'Full Text': 'comment_message',
+        'Author': 'commenter_name',
+        'Date': 'comment_date',
+        'Query Id': 'comment_id',
         'Sentiment': 'original_sentiment'
     }, inplace=True)
-    
+
     # Add context information exactly as in notebook
     df_filtered = df_filtered.copy()
     df_filtered['country'] = country
     df_filtered['brand_name'] = brand_name
-    
+
     # Add a unique ID column if it doesn't already exist
     # Format UIDs as UID00001, UID00002, etc. for consistency with AI output
     if 'uid' not in df_filtered.columns:
         df_filtered.insert(0, 'uid', [f"UID{i:05d}" for i in range(1, len(df_filtered) + 1)])
-    
+
     # Ensure column names are correctly referenced - exactly as in notebook
-    required_columns = ['uid', 'original_post_title', 'original_sentiment', 
+    required_columns = ['uid', 'original_post_title', 'original_sentiment',
                        'comment_message', 'commenter_name',
                        'comment_date', 'comment_id', 'country', 'brand_name']
     df_filtered = df_filtered[[col for col in required_columns if col in df_filtered.columns]]
-    
+
     return df_filtered
 
 classification_router = APIRouter()
@@ -131,34 +131,34 @@ async def classify_uploaded_file(
 ):
     """
     Upload an Excel file and classify all data exactly as in the notebook.
-    
+
     This endpoint replicates the exact functionality from multi-data_gemini_classifier.ipynb
     """
     try:
         if not file.filename.endswith(('.xlsx', '.xls')):
             raise HTTPException(status_code=400, detail="Only Excel files are supported")
-        
+
         # Read Excel file exactly as in notebook
         contents = await file.read()
         df_filtered = pd.read_excel(BytesIO(contents), engine="openpyxl")
-        
+
         logger.info(f"Loaded Excel file with {len(df_filtered)} rows")
         logger.info(f"All Columns: {df_filtered.columns.tolist()}")
-        
+
         # Standardize DataFrame using extracted function
         df_filtered = standardize_excel_dataframe(df_filtered, brand_name, country)
-        
+
         logger.info(f"Filtered Columns: {df_filtered.columns.tolist()}")
-        
+
         # Log sentiment prompt usage
         if sentiment_prompt:
             print(f"🎯 Using CUSTOM sentiment prompt (length: {len(sentiment_prompt)} chars)")
         else:
             print(f"📝 Using DEFAULT sentiment prompt from notebook")
-        
+
         # Get classification prompts exactly as in notebook
         classifications_to_run = gemini_client.get_classification_prompts(brand_name, sentiment_prompt)
-        
+
         # Create temporary output directory
         with tempfile.TemporaryDirectory() as temp_dir:
             # Run the pipeline exactly as in notebook
@@ -169,15 +169,15 @@ async def classify_uploaded_file(
                 max_workers=4000,
                 brand_name=brand_name
             )
-            
+
             # Read the result file
             result_df = pd.read_csv(output_filename)
-            
+
             # Log sample results for verification
             print(f"\n🎯 CLASSIFICATION RESULTS SUMMARY:")
             print(f"📊 Total rows processed: {len(result_df)}")
             print(f"📋 Columns in result: {result_df.columns.tolist()}")
-            
+
             # Show first 3 rows of results
             if len(result_df) > 0:
                 print(f"\n📝 SAMPLE RESULTS (first 10 rows):")
@@ -189,26 +189,26 @@ async def classify_uploaded_file(
                     print(f"🏛️ Product: {row.get('product_classification', 'N/A')}")
                     print(f"📄 Chunk: {str(row.get('chunk', 'N/A'))[:100]}...")
             print(f"\n✅ Results logged successfully!\n")
-            
+
             # Convert to Excel bytes for download
             output = BytesIO()
             with pd.ExcelWriter(output, engine='openpyxl') as writer:
-                result_df.to_excel(writer, index=False, sheet_name='Classification_Results')
-            
+                result_df.to_excel(writer, index=False, sheet_name='Classification Results')
+
             output.seek(0)
-            
+
             # Return as downloadable file
             filename = f"classified_{file.filename}"
             headers = {
                 'Content-Disposition': f'attachment; filename="{filename}"'
             }
-            
+
             return StreamingResponse(
                 BytesIO(output.getvalue()),
                 media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
                 headers=headers
             )
-            
+
     except Exception as e:
         logger.error(f"Error processing Excel file: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -219,7 +219,7 @@ async def health_check(gemini_client: GeminiClient = Depends(get_gemini_client))
     """Comprehensive health check for the classification service."""
     import time
     from datetime import datetime
-    
+
     health_status = {
         "status": "healthy",
         "timestamp": datetime.utcnow().isoformat(),
@@ -227,9 +227,9 @@ async def health_check(gemini_client: GeminiClient = Depends(get_gemini_client))
         "version": "1.0.0",
         "checks": {}
     }
-    
+
     overall_healthy = True
-    
+
     # 1. Gemini AI Health Check
     try:
         health_status["checks"]["gemini"] = {
@@ -244,23 +244,23 @@ async def health_check(gemini_client: GeminiClient = Depends(get_gemini_client))
             "error": str(e),
             "error_type": type(e).__name__
         }
-    
+
     # 2. Redis Health Check
     try:
         import redis.asyncio as aioredis
         from core.config import config
-        
+
         start_time = time.time()
         redis_client = aioredis.from_url(
             config.redis_url,
             socket_connect_timeout=3,
             socket_timeout=3
         )
-        
+
         await redis_client.ping()
         redis_time = round((time.time() - start_time) * 1000, 2)
         await redis_client.close()
-        
+
         health_status["checks"]["redis"] = {
             "status": "healthy",
             "response_time_ms": redis_time,
@@ -268,15 +268,15 @@ async def health_check(gemini_client: GeminiClient = Depends(get_gemini_client))
             "port": config.REDIS_PORT,
             "db": config.REDIS_DB
         }
-        
+
     except Exception as e:
         overall_healthy = False
         health_status["checks"]["redis"] = {
-            "status": "unhealthy", 
+            "status": "unhealthy",
             "error": str(e),
             "error_type": type(e).__name__
         }
-    
+
     # 3. Database Health Check
     try:
         from core.database.session import engines
@@ -346,10 +346,10 @@ async def health_check(gemini_client: GeminiClient = Depends(get_gemini_client))
     # Set overall status
     health_status["status"] = "healthy" if overall_healthy else "unhealthy"
     health_status["overall_healthy"] = overall_healthy
-    
+
     if not overall_healthy:
         logger.error(f"Health check failed: {health_status}")
-    
+
     return health_status
 
 @classification_router.post("/sync-s3-classification")
@@ -368,7 +368,7 @@ async def sync_s3_classification(
     """
     Process Excel file from S3 in batches for classification.
     Brand name and country are extracted from the S3 file itself.
-    
+
     Args:
         s3_file_key: S3 object key (file path in S3 bucket) - used as dataset identifier
         dataset_name: Name for the dataset (provided by cmrs-backend)
@@ -385,49 +385,49 @@ async def sync_s3_classification(
         # Validate S3 file exists
         if not s3_client.file_exists(s3_file_key):
             raise HTTPException(status_code=404, detail=f"File not found in S3: {s3_file_key}")
-        
+
         # Get file metadata
         file_metadata = s3_client.get_file_metadata(s3_file_key)
         logger.info(f"Processing S3 file: {s3_file_key}")
         logger.info(f"File size: {file_metadata['file_size']} bytes")
-        
+
         # Variables to store extracted values
         brand_name = None
         country = None
         classifications_to_run = None
         dataset = None
-        
+
         # Process results storage
         all_batch_results = []
         batch_count = 0
         total_processed_rows = 0
-        
+
         # Log sentiment prompt usage
         if sentiment_prompt:
             print(f"🎯 Using CUSTOM sentiment prompt for S3 processing (length: {len(sentiment_prompt)} chars)")
         else:
             print(f"📝 Using DEFAULT sentiment prompt from notebook for S3 processing")
-        
+
         print(f"\n🚀 Starting S3 batch processing:")
         print(f"📄 S3 File: {s3_file_key}")
         print(f"📦 Batch size: {batch_size}")
         print(f"🔄 Process all batches: {process_all_batches}")
-        
+
         # Process file in batches
         for batch_df in s3_client.stream_excel_in_batches(s3_file_key, batch_size):
             batch_count += 1
             batch_info = batch_df.attrs.get('batch_info', {})
-            
+
             print(f"\n📊 Processing batch {batch_count}: {len(batch_df)} rows")
             print(f"📍 Rows {batch_info.get('start_row', 'N/A')} to {batch_info.get('end_row', 'N/A')}")
             print(f"📋 Original columns: {batch_df.columns.tolist()}")
-            
+
             # Extract brand_name and country from the first batch
             if batch_count == 1:
                 # Look for brand_name and country columns in the data
                 extracted_brand = None
                 extracted_country = None
-                
+
                 # Check for brand_name column variations
                 brand_columns = ['brand_name', 'Brand', 'brand', 'Brand Name', 'BRAND']
                 for col in brand_columns:
@@ -437,7 +437,7 @@ async def sync_s3_classification(
                             brand_name = str(extracted_brand)
                             print(f"🏢 Extracted brand_name from file: {brand_name}")
                             break
-                
+
                 # Check for country column variations
                 country_columns = ['country', 'Country', 'COUNTRY', 'Country Code']
                 for col in country_columns:
@@ -447,26 +447,26 @@ async def sync_s3_classification(
                             country = str(extracted_country)
                             print(f"🌍 Extracted country from file: {country}")
                             break
-                
+
                 # Set defaults if not found
                 if not brand_name:
                     brand_name = "BRAND"
                     print(f"⚠️ Brand name not found in file, using default: {brand_name}")
-                
+
                 if not country:
                     country = "HK"
                     print(f"⚠️ Country not found in file, using default: {country}")
-                
+
                 # Initialize classification prompts now that we have brand_name
                 classifications_to_run = gemini_client.get_classification_prompts(brand_name, sentiment_prompt)
                 print(f"🏢 Final Brand: {brand_name}")
                 print(f"🌍 Final Country: {country}")
-                
+
                 # Create or get dataset using s3_file_key as identifier
                 dataset_identifier = s3_file_key
                 final_dataset_name = dataset_name or f"{brand_name} {country} Classification Data"
                 dataset_description = f"Classification data for {brand_name} in {country} from file {s3_file_key}"
-                
+
                 try:
                     dataset = await dataset_repository.create_or_get_dataset(
                         identifier=dataset_identifier,
@@ -479,21 +479,21 @@ async def sync_s3_classification(
                     print(f"⚠️ Failed to create/get dataset: {str(dataset_error)}")
                     logger.warning(f"Dataset creation failed: {str(dataset_error)}, proceeding without dataset association")
                     dataset = None
-            
+
             # Apply data standardization logic
             standardized_batch = standardize_excel_dataframe(
-                batch_df, 
-                brand_name, 
+                batch_df,
+                brand_name,
                 country
             )
-            
+
             print(f"🔧 Standardized columns: {standardized_batch.columns.tolist()}")
             print(f"✅ Standardized {len(standardized_batch)} rows for batch {batch_count}")
-            
+
             # Create temporary directory for this batch
             with tempfile.TemporaryDirectory() as temp_dir:
                 print(f"🔄 Running AI classification pipeline for batch {batch_count}...")
-                
+
                 # Process batch through AI pipeline
                 batch_output_file = gemini_client.run_multi_classification_pipeline(
                     df_to_process=standardized_batch,
@@ -502,23 +502,23 @@ async def sync_s3_classification(
                     max_workers=min(400, len(standardized_batch) * 4),  # Optimize workers for batch size
                     brand_name=brand_name
                 )
-                
+
                 # Read batch results
                 batch_results = pd.read_csv(batch_output_file)
                 all_batch_results.append(batch_results)
-                
+
                 total_processed_rows += len(batch_results)
-                
+
                 # Log batch completion
                 print(f"✅ Completed batch {batch_count}: {len(batch_results)} rows processed")
-                
+
                 # Save batch results to database if requested
                 if save_to_database and len(batch_results) > 0:
                     try:
                         print(f"💾 Saving batch {batch_count} to database...")
                         dataset_id = dataset.id if dataset else None
                         saved_comments = await comment_repository.create_from_dataframe_batch(
-                            batch_results, 
+                            batch_results,
                             dataset_id=dataset_id
                         )
                         print(f"✅ Saved {len(saved_comments)} comments to database for batch {batch_count}")
@@ -529,7 +529,7 @@ async def sync_s3_classification(
                         print(f"❌ Failed to save batch {batch_count} to database: {str(db_error)}")
                         logger.error(f"Database save error for batch {batch_count}: {str(db_error)}")
                         # Continue processing even if database save fails
-                
+
                 # Show sample results from this batch
                 if len(batch_results) > 0:
                     print(f"📝 Sample results from batch {batch_count} (first 3 rows):")
@@ -539,23 +539,23 @@ async def sync_s3_classification(
                         print(f"     📂 Category: {row.get('category_classification', 'N/A')}")
                         print(f"     😊 Sentiment: {row.get('sentiment_classification', 'N/A')}")
                         print(f"     🏛️ Product: {row.get('product_classification', 'N/A')}")
-                
+
                 # If only processing first batch, break
                 if not process_all_batches:
                     print(f"🔄 Processing only first batch as requested")
                     break
-        
+
         # Combine all batch results
         if all_batch_results:
             final_results = pd.concat(all_batch_results, ignore_index=True)
         else:
             raise HTTPException(status_code=400, detail="No data was processed from S3 file")
-        
+
         print(f"\n🎯 S3 CLASSIFICATION COMPLETED:")
         print(f"📊 Total batches processed: {batch_count}")
         print(f"📋 Total rows classified: {len(final_results)}")
         print(f"📄 Final result columns: {final_results.columns.tolist()}")
-        
+
         # Get database statistics if data was saved
         if save_to_database:
             try:
@@ -568,35 +568,35 @@ async def sync_s3_classification(
                     print(f"😊 Sentiment distribution in DB: {db_stats['sentiment_distribution']}")
             except Exception as db_error:
                 print(f"❌ Failed to get database statistics: {str(db_error)}")
-        
+
         # Show final summary
         if len(final_results) > 0:
             print(f"\n📈 CURRENT BATCH CLASSIFICATION SUMMARY:")
             print(f"🔢 Total rows: {len(final_results)}")
-            
+
             # Count classifications if available
             if 'category_classification' in final_results.columns:
                 category_counts = final_results['category_classification'].value_counts()
                 print(f"📂 Category distribution: {category_counts.to_dict()}")
-            
+
             if 'sentiment_classification' in final_results.columns:
-                sentiment_counts = final_results['sentiment_classification'].value_counts()  
+                sentiment_counts = final_results['sentiment_classification'].value_counts()
                 print(f"😊 Sentiment distribution: {sentiment_counts.to_dict()}")
-        
+
         # Convert to Excel for download
         output = BytesIO()
         with pd.ExcelWriter(output, engine='openpyxl') as writer:
             final_results.to_excel(writer, index=False, sheet_name='S3_Classification_Results')
-        
+
         output.seek(0)
-        
+
         # Generate filename
         original_filename = os.path.basename(s3_file_key)
         result_filename = f"s3_classified_batch_{original_filename}"
-        
+
         print(f"📦 Returning Excel file: {result_filename}")
         print(f"✅ S3 batch classification completed successfully!\n")
-        
+
         return StreamingResponse(
             BytesIO(output.getvalue()),
             media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -610,7 +610,7 @@ async def sync_s3_classification(
                 'X-Saved-To-Database': str(save_to_database).lower()
             }
         )
-        
+
     except Exception as e:
         logger.error(f"Error processing S3 file classification: {str(e)}")
         print(f"❌ S3 classification failed: {str(e)}")
@@ -684,9 +684,9 @@ async def queue_s3_classification(
             save_to_database=save_to_database,
             column_mapping=parsed_column_mapping
         )
-        
+
         logger.info(f"Queued S3 classification task: {task.id} for file: {s3_file_key}")
-        
+
         return {
             "job_id": task.id,
             "status": "PENDING",
@@ -696,7 +696,7 @@ async def queue_s3_classification(
             "save_to_database": save_to_database,
             "process_all_batches": process_all_batches
         }
-        
+
     except HTTPException:
         raise
     except Exception as e:
@@ -991,37 +991,37 @@ async def get_job_results(job_id: str):
 async def cancel_job(job_id: str):
     """
     Cancel a running or pending classification job.
-    
+
     Args:
         job_id: Celery task ID
-        
+
     Returns:
         Dict with cancellation status
     """
     try:
         from worker.tasks.classification import classify_s3_file_task
         from celery.result import AsyncResult
-        
+
         # Get task result
         task_result = AsyncResult(job_id, app=classify_s3_file_task.app)
-        
+
         if task_result.status in ['SUCCESS', 'FAILURE']:
             return {
                 "job_id": job_id,
                 "message": f"Job already completed with status: {task_result.status}",
                 "cancelled": False
             }
-        
+
         # Revoke/cancel the task
         task_result.revoke(terminate=True)
-        
+
         return {
             "job_id": job_id,
             "message": "Job cancellation requested",
             "cancelled": True,
             "timestamp": pd.Timestamp.now().isoformat()
         }
-        
+
     except Exception as e:
         logger.error(f"Error cancelling job: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Failed to cancel job: {str(e)}")
@@ -1031,28 +1031,28 @@ async def cancel_job(job_id: str):
 async def list_active_jobs():
     """
     List all active classification jobs.
-    
+
     Returns:
         Dict with list of active jobs and their statuses
     """
     try:
         from worker import celery_app
-        
+
         # Get active tasks
         inspect = celery_app.control.inspect()
         active_tasks = inspect.active()
-        
+
         if not active_tasks:
             return {
                 "message": "No active jobs found",
                 "active_jobs": [],
                 "total_active": 0
             }
-        
+
         # Process active tasks
         jobs = []
         total_active = 0
-        
+
         for worker, tasks in active_tasks.items():
             for task in tasks:
                 if task['name'] == 'classify_s3_file':
@@ -1065,14 +1065,14 @@ async def list_active_jobs():
                         "time_start": task.get('time_start')
                     })
                     total_active += 1
-        
+
         return {
             "message": f"Found {total_active} active classification jobs",
             "active_jobs": jobs,
             "total_active": total_active,
             "timestamp": pd.Timestamp.now().isoformat()
         }
-        
+
     except Exception as e:
         logger.error(f"Error listing active jobs: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Failed to list jobs: {str(e)}")
@@ -1129,3 +1129,117 @@ async def get_invalid_records(
     except Exception as e:
         logger.error(f"Error getting invalid records: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Failed to get invalid records: {str(e)}")
+
+
+@classification_router.get("/export-results/{dataset_name}")
+async def export_results(
+    dataset_name: str,
+    db: AsyncSession = Depends(get_session)
+):
+    """
+    Export classification results as an Excel file for a dataset.
+
+    Selects only the columns needed for export and streams rows in chunks
+    to keep memory usage low for large datasets.
+
+    Args:
+        dataset_name: Name of the dataset
+
+    Returns:
+        StreamingResponse with Excel file download
+    """
+    try:
+        from openpyxl import Workbook
+        from sqlalchemy import select as sa_select
+
+        # Find the dataset by name
+        dataset_repo = DatasetRepository(Dataset, db)
+        dataset = await dataset_repo.find_by_name(dataset_name)
+
+        if not dataset:
+            raise HTTPException(status_code=404, detail=f"Dataset not found: {dataset_name}")
+
+        # Query only the columns we need — avoids loading full ORM objects
+        CHUNK_SIZE = 2000
+        export_columns = [
+            Comment.uid,
+            Comment.comment_message,
+            Comment.comment_date,
+            Comment.country,
+            Comment.brand_name,
+            Comment.category_classification,
+            Comment.product_classification,
+            Comment.sentiment_classification,
+            Comment.original_post_title,
+            Comment.original_sentiment,
+            Comment.commenter_name,
+        ]
+        query = (
+            sa_select(*export_columns)
+            .where(Comment.dataset_id == dataset.id, Comment.has_error.is_(False))
+            .order_by(Comment.comment_date.asc())
+        )
+
+        # Use a helper instance for JSON extraction methods
+        comment_repo = CommentRepository(Comment, db)
+
+        # Build Excel incrementally with openpyxl — no DataFrame needed
+        wb = Workbook(write_only=True)
+        ws = wb.create_sheet(title='Classification Results')
+
+        header = [
+            'uid', 'comment_message', 'comment_date', 'country', 'brand_name',
+            'category_name', 'product_name', 'main_sentiment',
+            'original_post_title', 'original_sentiment', 'commenter_name',
+        ]
+        ws.append(header)
+
+        # Stream rows in chunks to limit peak memory
+        result = await db.stream(query)
+        async for chunk in result.partitions(CHUNK_SIZE):
+            for row in chunk:
+                brand = row.brand_name
+                brand_str = ", ".join(brand) if isinstance(brand, list) else (brand or "")
+                category_name = comment_repo._extract_category_name(row.category_classification) or ""
+                product_names = comment_repo._extract_product_names(row.product_classification)
+                product_str = ", ".join(product_names) if product_names else ""
+                main_sentiment = comment_repo._extract_main_sentiment(row.sentiment_classification) or ""
+
+                ws.append([
+                    row.uid,
+                    row.comment_message,
+                    row.comment_date.isoformat() if row.comment_date else "",
+                    row.country or "",
+                    brand_str,
+                    category_name,
+                    product_str,
+                    main_sentiment,
+                    row.original_post_title or "",
+                    row.original_sentiment or "",
+                    row.commenter_name or "",
+                ])
+
+        # Save workbook to BytesIO
+        output = BytesIO()
+        wb.save(output)
+        output.seek(0)
+
+        import re
+        safe_name = re.sub(r'[^a-zA-Z0-9 _\-\.]', '_', dataset_name).strip() or 'export'
+        filename = f"{safe_name}-results.xlsx"
+        from urllib.parse import quote
+        headers = {
+            'Content-Disposition': f"attachment; filename=\"{filename}\"; filename*=UTF-8''{quote(filename)}"
+        }
+
+        return StreamingResponse(
+            output,
+            media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            headers=headers
+        )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error exporting results: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Failed to export results: {str(e)}")
