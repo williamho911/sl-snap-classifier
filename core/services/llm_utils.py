@@ -388,6 +388,18 @@ def build_messages(
     return messages
 
 
+def _is_gemini_3(model: str) -> bool:
+    """Check if a model is a Gemini 3 model.
+
+    Args:
+        model: Model string (e.g., "gemini/gemini-3-flash-preview")
+
+    Returns:
+        True if the model is a Gemini 3 variant
+    """
+    return "gemini-3" in model.lower()
+
+
 def build_extra_body(
     enable_thinking: bool = True,
     thinking_budget: Optional[int] = None,
@@ -396,10 +408,13 @@ def build_extra_body(
     """Build extra_body for provider-specific parameters.
 
     Handles Gemini's thinking mode configuration via extra_body.
+    - Gemini 3+ uses thinking_level ("minimal", "low", "medium", "high")
+    - Gemini 2.5 uses thinking_budget (integer token count)
 
     Args:
         enable_thinking: Whether to enable thinking/reasoning mode
-        thinking_budget: Specific thinking budget (-1 for dynamic, 0 to disable, >0 for fixed)
+        thinking_budget: Specific thinking budget (-1 for dynamic, 0 to disable, >0 for fixed).
+            For Gemini 3 models, this is ignored in favor of thinking_level.
         model: Model name to determine provider-specific handling
 
     Returns:
@@ -408,7 +423,14 @@ def build_extra_body(
     provider = get_provider_from_model(model)
 
     if provider == "gemini":
-        # Gemini thinking mode configuration
+        # Gemini 3+ uses thinking_level instead of thinking_budget
+        if _is_gemini_3(model):
+            t_level = "high" if enable_thinking else "minimal"
+            return {
+                "thinking_config": {"thinking_level": t_level}
+            }
+
+        # Gemini 2.5 and earlier use thinking_budget
         # Pro models REQUIRE thinking (budget > 0 or -1)
         # Flash models can disable thinking (budget = 0)
         if thinking_budget is not None:

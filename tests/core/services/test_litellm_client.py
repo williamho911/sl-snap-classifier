@@ -37,12 +37,12 @@ class TestModelAliasResolution:
         from core.services.llm_utils import resolve_model_alias
 
         mock_config.MODEL_ALIASES = {
-            "Thinking": ["gemini/gemini-2.5-pro-exp-03-25", "openrouter/anthropic/claude-3.5-sonnet"],
+            "Thinking": ["gemini/gemini-3-flash-preview", "openrouter/google/gemini-3-flash-preview"],
         }
         mock_config.is_provider_available.return_value = True
 
         result = resolve_model_alias("Thinking")
-        assert result == "gemini/gemini-2.5-pro-exp-03-25"
+        assert result == "gemini/gemini-3-flash-preview"
 
     @patch('core.services.llm_utils.config')
     def test_resolve_alias_fallback_when_primary_unavailable(self, mock_config):
@@ -233,6 +233,43 @@ class TestExtraBodyBuilding:
             model="gemini/gemini-2.5-pro"
         )
         assert result["thinking_config"]["thinking_budget"] == 1024
+
+    def test_build_extra_body_gemini_3_flash_uses_thinking_level_high(self):
+        """Test that Gemini 3 Flash uses thinking_level='high' when thinking enabled."""
+        from core.services.litellm_client import _build_extra_body
+
+        result = _build_extra_body(
+            enable_thinking=True,
+            model="gemini/gemini-3-flash-preview"
+        )
+        assert result is not None
+        assert "thinking_config" in result
+        assert result["thinking_config"]["thinking_level"] == "high"
+        assert "thinking_budget" not in result["thinking_config"]
+
+    def test_build_extra_body_gemini_3_flash_uses_thinking_level_minimal(self):
+        """Test that Gemini 3 Flash uses thinking_level='minimal' when thinking disabled."""
+        from core.services.litellm_client import _build_extra_body
+
+        result = _build_extra_body(
+            enable_thinking=False,
+            model="gemini/gemini-3-flash-preview"
+        )
+        assert result is not None
+        assert result["thinking_config"]["thinking_level"] == "minimal"
+        assert "thinking_budget" not in result["thinking_config"]
+
+    def test_build_extra_body_gemini_3_ignores_thinking_budget(self):
+        """Test that Gemini 3 models ignore explicit thinking_budget and use thinking_level."""
+        from core.services.litellm_client import _build_extra_body
+
+        result = _build_extra_body(
+            enable_thinking=True,
+            thinking_budget=2048,
+            model="gemini/gemini-3-flash-preview"
+        )
+        assert result["thinking_config"]["thinking_level"] == "high"
+        assert "thinking_budget" not in result["thinking_config"]
 
     def test_build_extra_body_non_gemini(self):
         """Test that non-Gemini models return None for extra_body."""

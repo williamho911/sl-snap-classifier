@@ -110,13 +110,17 @@ class Config(BaseConfig):
     # LiteLLM format: "provider/model-name" or just "model-name" for OpenAI
     MODEL_ALIASES: dict = {
         "Auto Routing": ["auto"],  # Special: handled by routing logic
-        "Advanced Thinking (preview)": [
-            "gemini/gemini-2.5-pro-preview-05-06",
-            "openrouter/google/gemini-2.5-pro-preview-05-06",
-        ],
+        # "Advanced Thinking (preview)": [
+        #     "gemini/gemini-2.5-pro-preview-05-06",
+        #     "openrouter/google/gemini-2.5-pro-preview-05-06",
+        # ],
+        # "Thinking": [  # Old: Gemini 2.5 Pro
+        #     "gemini/gemini-2.5-pro-exp-03-25",
+        #     "openrouter/google/gemini-2.5-pro-exp-03-25",
+        # ],
         "Thinking": [
-            "gemini/gemini-2.5-pro-exp-03-25",
-            "openrouter/google/gemini-2.5-pro-exp-03-25",
+            "gemini/gemini-3-flash-preview",
+            "openrouter/google/gemini-3-flash-preview",
         ],
         "Fast": [
             "gemini/gemini-2.5-flash",
