@@ -71,14 +71,15 @@ Make sure to answer in English and provide sufficient context to help the user u
 
 If you cannot find relevant information in the provided data to answer the question (or if the provided data is empty), state clearly: 'I could not find any relevant data to answer your question based on the current filters. Please try another question or adjust the filters.' Do not invent information."""
 
-# Simplified chunk processing prompt (uses assistant persona)
-CHUNK_ANALYSIS_PROMPT_TEMPLATE = """You are the SNAP by CMRS AI assistant developed in partnership with OOZOU. You are analyzing a segment of customer feedback data.
-
-Analyze this data segment and answer the user's question: {question}
+# Static system prompt for chunk analysis (cacheable across all N parallel chunks)
+CHUNK_ANALYSIS_SYSTEM_PROMPT = """You are the SNAP by CMRS AI assistant developed in partnership with OOZOU. You are analyzing a segment of customer feedback data.
 
 **NOTE:** The UID represents the row reference from the original uploaded spreadsheet.
 
-**CRITICAL RULE: You MUST link every answer to the data.** Include specific UIDs when referencing data points. Format your response as clear findings with supporting UIDs.
+**CRITICAL RULE: You MUST link every answer to the data.** Include specific UIDs when referencing data points. Format your response as clear findings with supporting UIDs."""
+
+# Dynamic user message template for chunk analysis (unique per chunk)
+CHUNK_ANALYSIS_USER_TEMPLATE = """Analyze this data segment and answer the following question: {question}
 
 Data:
 {chunk_csv}"""
@@ -203,10 +204,11 @@ async def _process_chunk_with_ai_internal(chunk_data: List[Dict[str, Any]], chun
 
     chunk_csv = '\n'.join(csv_rows)
 
-    # Create prompt using AI assistant persona template
-    system_prompt = CHUNK_ANALYSIS_PROMPT_TEMPLATE.format(
+    # Build separated prompts: static system prompt (cacheable) + dynamic user message
+    system_prompt = CHUNK_ANALYSIS_SYSTEM_PROMPT
+    user_prompt = CHUNK_ANALYSIS_USER_TEMPLATE.format(
         question=question,
-        chunk_csv=chunk_csv
+        chunk_csv=chunk_csv,
     )
 
     # Determine if thinking should be disabled via model name suffix
@@ -216,11 +218,12 @@ async def _process_chunk_with_ai_internal(chunk_data: List[Dict[str, Any]], chun
         # litellm_client handles retry logic and thinking budget internally
         response = await llm_acompletion(
             model=resolved_model,
-            prompt=question,
+            prompt=user_prompt,
             system_prompt=system_prompt,
             temperature=0.7,
             enable_thinking=enable_thinking,
-            # thinking_budget is auto-determined by litellm_client based on model
+            cache_system_prompt=config.GEMINI_CONTEXT_CACHING_ENABLED,
+            cache_ttl=config.GEMINI_CACHE_TTL,
         )
 
         return response if response else f"No response for chunk {chunk_idx + 1}"
@@ -299,12 +302,20 @@ def stream_synthesis_with_gemini(question: str, chunk_results: List[str], query_
         combined_analysis=combined_analysis
     )
 
-    # Add CMRS Guidelines if selected
-    if "CMRS Guidelines" in answer_styles:
-        synthesis_prompt = f"**YOUR PRIMARY OBJECTIVE IS TO FOLLOW THESE GUIDELINES TO STRUCTURE YOUR ANSWER:**\n{CMRS_GUIDELINES}\n\n---\n\n{synthesis_prompt}"
+    # Move CMRS Guidelines to cacheable system prompt if selected
+    use_guidelines = "CMRS Guidelines" in answer_styles
+    synthesis_system_prompt = None
+    if use_guidelines:
+        synthesis_system_prompt = (
+            f"**YOUR PRIMARY OBJECTIVE IS TO FOLLOW THESE GUIDELINES TO STRUCTURE YOUR ANSWER:**\n"
+            f"{CMRS_GUIDELINES}"
+        )
 
     # Determine if thinking should be disabled via model name suffix
     enable_thinking = enable_dynamic_thinking and "-no-thinking" not in model_name
+
+    # Enable caching when guidelines are present (static across queries)
+    enable_cache = use_guidelines and config.GEMINI_CONTEXT_CACHING_ENABLED
 
     try:
         logger.info(f"[SYNTHESIS] Starting streaming synthesis with model {model_name}")
@@ -315,8 +326,11 @@ def stream_synthesis_with_gemini(question: str, chunk_results: List[str], query_
             for text_chunk in llm_completion_stream(
                 model=model_name,  # resolve_model_alias is called internally
                 prompt=synthesis_prompt,
+                system_prompt=synthesis_system_prompt,
                 temperature=0.5,
                 enable_thinking=enable_thinking,
+                cache_system_prompt=enable_cache,
+                cache_ttl=config.GEMINI_CACHE_TTL,
             ):
                 accumulated_answer += text_chunk
                 stream_manager.publish_message(
@@ -337,8 +351,11 @@ def stream_synthesis_with_gemini(question: str, chunk_results: List[str], query_
             response = llm_completion(
                 model=model_name,
                 prompt=synthesis_prompt,
+                system_prompt=synthesis_system_prompt,
                 temperature=0.5,
                 enable_thinking=enable_thinking,
+                cache_system_prompt=enable_cache,
+                cache_ttl=config.GEMINI_CACHE_TTL,
             )
             if response:
                 accumulated_answer = response

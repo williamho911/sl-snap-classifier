@@ -105,6 +105,10 @@ class Config(BaseConfig):
     OPENAI_API_KEY: str = ""
     ANTHROPIC_API_KEY: str = ""
 
+    # Gemini Context Caching
+    GEMINI_CONTEXT_CACHING_ENABLED: bool = True
+    GEMINI_CACHE_TTL: str = "3600s"  # 1 hour
+
     # Model aliases map (display names -> prioritized model list)
     # Each alias maps to a list of equivalent models in priority order (first available wins)
     # LiteLLM format: "provider/model-name" or just "model-name" for OpenAI

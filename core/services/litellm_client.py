@@ -51,6 +51,30 @@ litellm.set_verbose = False
 logging.getLogger("LiteLLM").setLevel(logging.WARNING)
 logging.getLogger("litellm").setLevel(logging.WARNING)
 
+
+# =============================================================================
+# Cache Metrics Logging
+# =============================================================================
+
+
+def _log_cache_metrics(response, model: str) -> None:
+    """Log Gemini context cache hit metrics from a LiteLLM response."""
+    try:
+        usage = getattr(response, "usage", None)
+        if usage is None:
+            return
+        cached = getattr(usage, "cached_content_token_count", 0) or 0
+        if cached == 0:
+            # Also check prompt_tokens_details for providers that report there
+            details = getattr(usage, "prompt_tokens_details", None)
+            if details:
+                cached = getattr(details, "cached_tokens", 0) or 0
+        total = getattr(usage, "prompt_tokens", 0) or 0
+        if cached > 0:
+            logger.info(f"[CACHE] {cached:,}/{total:,} prompt tokens cached for {model}")
+    except Exception:
+        pass  # Never let cache logging break the main flow
+
 # =============================================================================
 # Re-exports for backward compatibility
 # =============================================================================
@@ -97,6 +121,8 @@ def llm_completion(
     enable_thinking: bool = True,
     thinking_budget: Optional[int] = None,
     max_retries: int = DEFAULT_MAX_RETRIES,
+    cache_system_prompt: bool = False,
+    cache_ttl: Optional[str] = None,
     **kwargs,
 ) -> str:
     """Make a synchronous LLM completion call via LiteLLM.
@@ -114,6 +140,8 @@ def llm_completion(
         enable_thinking: Enable thinking/reasoning mode (Gemini)
         thinking_budget: Specific thinking budget for Gemini
         max_retries: Maximum retry attempts on rate limit errors (default: 3)
+        cache_system_prompt: Whether to add cache_control to the system prompt (Gemini only)
+        cache_ttl: Optional TTL for cached content (e.g., "3600s")
         **kwargs: Additional parameters passed to LiteLLM
 
     Returns:
@@ -126,7 +154,12 @@ def llm_completion(
     if resolved_model == "auto":
         raise ValueError("Auto routing model must be handled by caller")
 
-    messages = build_messages(prompt, system_prompt, chat_history)
+    messages = build_messages(
+        prompt, system_prompt, chat_history,
+        cache_system_prompt=cache_system_prompt,
+        cache_ttl=cache_ttl,
+        model=resolved_model,
+    )
     extra_body = build_extra_body(enable_thinking, thinking_budget, resolved_model)
     provider = get_provider_from_model(resolved_model)
 
@@ -148,6 +181,7 @@ def llm_completion(
                 **kwargs,
             )
 
+            _log_cache_metrics(response, resolved_model)
             return response.choices[0].message.content or ""
 
         except Exception as e:
@@ -183,6 +217,8 @@ async def llm_acompletion(
     enable_thinking: bool = True,
     thinking_budget: Optional[int] = None,
     max_retries: int = DEFAULT_MAX_RETRIES,
+    cache_system_prompt: bool = False,
+    cache_ttl: Optional[str] = None,
     **kwargs,
 ) -> str:
     """Make an asynchronous LLM completion call via LiteLLM.
@@ -200,6 +236,8 @@ async def llm_acompletion(
         enable_thinking: Enable thinking/reasoning mode (Gemini)
         thinking_budget: Specific thinking budget for Gemini
         max_retries: Maximum retry attempts on rate limit errors (default: 3)
+        cache_system_prompt: Whether to add cache_control to the system prompt (Gemini only)
+        cache_ttl: Optional TTL for cached content (e.g., "3600s")
         **kwargs: Additional parameters passed to LiteLLM
 
     Returns:
@@ -212,7 +250,12 @@ async def llm_acompletion(
     if resolved_model == "auto":
         raise ValueError("Auto routing model must be handled by caller")
 
-    messages = build_messages(prompt, system_prompt, chat_history)
+    messages = build_messages(
+        prompt, system_prompt, chat_history,
+        cache_system_prompt=cache_system_prompt,
+        cache_ttl=cache_ttl,
+        model=resolved_model,
+    )
     extra_body = build_extra_body(enable_thinking, thinking_budget, resolved_model)
     provider = get_provider_from_model(resolved_model)
 
@@ -234,6 +277,7 @@ async def llm_acompletion(
                 **kwargs,
             )
 
+            _log_cache_metrics(response, resolved_model)
             return response.choices[0].message.content or ""
 
         except Exception as e:
@@ -268,6 +312,8 @@ def llm_completion_stream(
     enable_thinking: bool = True,
     thinking_budget: Optional[int] = None,
     max_retries: int = DEFAULT_MAX_RETRIES,
+    cache_system_prompt: bool = False,
+    cache_ttl: Optional[str] = None,
     **kwargs,
 ) -> Generator[str, None, None]:
     """Make a synchronous streaming LLM completion call via LiteLLM.
@@ -284,6 +330,8 @@ def llm_completion_stream(
         enable_thinking: Enable thinking/reasoning mode (Gemini)
         thinking_budget: Specific thinking budget for Gemini
         max_retries: Maximum retry attempts on rate limit errors (default: 3)
+        cache_system_prompt: Whether to add cache_control to the system prompt (Gemini only)
+        cache_ttl: Optional TTL for cached content (e.g., "3600s")
         **kwargs: Additional parameters passed to LiteLLM
 
     Yields:
@@ -296,7 +344,12 @@ def llm_completion_stream(
     if resolved_model == "auto":
         raise ValueError("Auto routing model must be handled by caller")
 
-    messages = build_messages(prompt, system_prompt, chat_history)
+    messages = build_messages(
+        prompt, system_prompt, chat_history,
+        cache_system_prompt=cache_system_prompt,
+        cache_ttl=cache_ttl,
+        model=resolved_model,
+    )
     extra_body = build_extra_body(enable_thinking, thinking_budget, resolved_model)
     provider = get_provider_from_model(resolved_model)
 
@@ -362,6 +415,8 @@ async def llm_acompletion_stream(
     enable_thinking: bool = True,
     thinking_budget: Optional[int] = None,
     max_retries: int = DEFAULT_MAX_RETRIES,
+    cache_system_prompt: bool = False,
+    cache_ttl: Optional[str] = None,
     **kwargs,
 ) -> AsyncGenerator[str, None]:
     """Make an asynchronous streaming LLM completion call via LiteLLM.
@@ -378,6 +433,8 @@ async def llm_acompletion_stream(
         enable_thinking: Enable thinking/reasoning mode (Gemini)
         thinking_budget: Specific thinking budget for Gemini
         max_retries: Maximum retry attempts on rate limit errors (default: 3)
+        cache_system_prompt: Whether to add cache_control to the system prompt (Gemini only)
+        cache_ttl: Optional TTL for cached content (e.g., "3600s")
         **kwargs: Additional parameters passed to LiteLLM
 
     Yields:
@@ -390,7 +447,12 @@ async def llm_acompletion_stream(
     if resolved_model == "auto":
         raise ValueError("Auto routing model must be handled by caller")
 
-    messages = build_messages(prompt, system_prompt, chat_history)
+    messages = build_messages(
+        prompt, system_prompt, chat_history,
+        cache_system_prompt=cache_system_prompt,
+        cache_ttl=cache_ttl,
+        model=resolved_model,
+    )
     extra_body = build_extra_body(enable_thinking, thinking_budget, resolved_model)
     provider = get_provider_from_model(resolved_model)
 
