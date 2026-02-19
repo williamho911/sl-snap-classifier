@@ -766,6 +766,7 @@ class TestProcessAmaAgent:
         ]
 
         stream_mgr = MockRedis.return_value
+        stream_mgr.is_cancelled.return_value = False
         service_inst = MockService.return_value
         service_inst.run_agent.return_value = {
             "narrative": "Found 42 mentions of credits.",
@@ -829,6 +830,7 @@ class TestProcessAmaAgent:
         )
 
         stream_mgr = MockRedis.return_value
+        stream_mgr.is_cancelled.return_value = False
         service_inst = MockService.return_value
         service_inst.run_agent.return_value = {
             "narrative": "test", "charts": [], "uids": [],
@@ -889,6 +891,7 @@ class TestProcessAmaAgent:
         mock_stream.return_value = iter(["Hello! ", "I can help you ", "analyze your data."])
 
         stream_mgr = MockRedis.return_value
+        stream_mgr.is_cancelled.return_value = False
         run = self._get_task()
 
         result = run(
@@ -936,6 +939,7 @@ class TestProcessAmaAgent:
         mock_loop.run_until_complete.side_effect = [None, None, None]
 
         stream_mgr = MockRedis.return_value
+        stream_mgr.is_cancelled.return_value = False
         service_inst = MockService.return_value
         service_inst.run_agent.return_value = {
             "narrative": "test", "charts": [], "uids": ["uid1", "uid2", "uid3"],
@@ -968,6 +972,7 @@ class TestProcessAmaAgent:
         mock_loop.run_until_complete.side_effect = [None, None, None]
 
         stream_mgr = MockRedis.return_value
+        stream_mgr.is_cancelled.return_value = False
         service_inst = MockService.return_value
         service_inst.run_agent.return_value = {
             "narrative": "Agent's raw narrative with data.",
@@ -1002,6 +1007,7 @@ class TestProcessAmaAgent:
         mock_loop.run_until_complete.side_effect = [None, None, None]
 
         stream_mgr = MockRedis.return_value
+        stream_mgr.is_cancelled.return_value = False
         service_inst = MockService.return_value
         service_inst.run_agent.return_value = {
             "narrative": "No charts needed.", "charts": [], "uids": [],
@@ -1255,5 +1261,5 @@ class TestAnalyzeOneChunk:
         )
 
         call_kwargs = mock_completion.call_args
-        system_prompt = call_kwargs.kwargs.get("system_prompt", "") or call_kwargs[1].get("system_prompt", "")
-        assert "Why are customers unhappy?" in system_prompt
+        prompt = call_kwargs.kwargs.get("prompt", "") or call_kwargs[1].get("prompt", "")
+        assert "Why are customers unhappy?" in prompt

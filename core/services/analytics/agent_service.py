@@ -184,7 +184,7 @@ def _describe_active_filters(filters: Dict[str, Any]) -> str:
 
 _UNIFIED_BASE_PROMPT = """\
 You are the SNAP by CMRS AI agent developed in partnership with OOZOU.
-You have access to two tools to answer questions about customer comments data.
+You have access to the following tools to answer questions about customer comments data.
 
 ## Tools
 

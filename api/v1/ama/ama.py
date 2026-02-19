@@ -177,7 +177,7 @@ async def ask_question(
             "query_id": query_id,
             "task_id": task.id,
             "status": "queued",
-            "message": "Production RAG processing queued successfully. Use query_id to stream results.",
+            "message": "AMA agent processing queued successfully. Use query_id to stream results.",
             "stream_url": f"/classifier/v1/ama/stream/{query_id}",
             "model": request.model,
             "answer_style": request.answerStyle,

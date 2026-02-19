@@ -75,7 +75,7 @@ class SearchCommentsTool(Tool):
         if not query or not query.strip():
             return "Error: search query cannot be empty."
 
-        limit = min(int(limit), _MAX_LIMIT) if limit else _DEFAULT_LIMIT
+        limit = max(1, min(int(limit), _MAX_LIMIT)) if limit and int(limit) > 0 else _DEFAULT_LIMIT
         query = query.strip()
 
         try:
@@ -108,10 +108,12 @@ class SearchCommentsTool(Tool):
                     ") DESC, comment_date DESC "
                     "LIMIT :search_limit"
                 )
+                # Escape ILIKE special characters to prevent wildcard injection
+                escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
                 params = {
                     **self._cte_params,
                     "search_query": query,
-                    "ilike_pattern": f"%{query}%",
+                    "ilike_pattern": f"%{escaped}%",
                     "search_limit": limit,
                 }
                 result = conn.execute(text(combined_sql), params)

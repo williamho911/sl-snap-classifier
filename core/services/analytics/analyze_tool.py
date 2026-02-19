@@ -55,8 +55,8 @@ def _analyze_one_chunk(
     try:
         response = llm_completion(
             model=resolve_model_alias(model),
-            prompt=question,
-            system_prompt=prompt_text,
+            prompt=prompt_text,
+            system_prompt="You are a customer feedback analyst. Analyze the data and answer the question concisely.",
             temperature=0.7,
             enable_thinking=False,
         )
@@ -124,9 +124,9 @@ class AnalyzeCommentsTool(Tool):
 
             total = len(rows)
 
-            # Collect UIDs
+            # Collect UIDs (cap at 200 to avoid unbounded growth)
             for uid, _, _ in rows:
-                if uid is not None:
+                if uid is not None and len(self._collected_uids) < 200:
                     self._collected_uids.append(str(uid))
 
             # ── Phase 2: Chunk ─────────────────────────────────────────────

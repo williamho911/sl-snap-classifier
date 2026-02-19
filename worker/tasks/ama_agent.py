@@ -53,6 +53,10 @@ def process_ama_agent(
     request_id = str(self.request.id)[:8]
     start_time = time.time()
 
+    # Guard against mutable default arguments
+    filters = filters or {}
+    history = history or []
+
     print(f"🤖 [AMA-AGENT-{request_id}] Starting for query {query_id}")
     print(f"🤖 [AMA-AGENT-{request_id}] Question: {question}")
     print(f"🤖 [AMA-AGENT-{request_id}] Model: {model}, Charts: {charts_enabled}, Filters: {list(filters.keys())}")
@@ -107,12 +111,23 @@ def process_ama_agent(
             })
             stream_manager.publish_message(query_id, "routing_info", routing_info)
 
+        # Helper to check if the query was cancelled
+        def _check_cancelled():
+            if stream_manager.is_cancelled(query_id):
+                print(f"🛑 [AMA-AGENT-{request_id}] Query {query_id} cancelled")
+                stream_manager.publish_message(query_id, "complete", "Query cancelled")
+                return True
+            return False
+
+        # Check if cancelled before starting main work
+        if _check_cancelled():
+            return {"status": "cancelled"}
+
         # ── Chat-only fast path (greetings / follow-ups that don't need data) ─
         if not requires_data:
             print(f"💬 [AMA-AGENT-{request_id}] Chat-only mode (requires_data=False)")
             from core.services.ai_processing_service import (
                 CHAT_ONLY_SYSTEM_PROMPT_TEMPLATE,
-                stream_synthesis_with_gemini,
             )
             from core.services.litellm_client import llm_completion_stream
             from core.services.analytics.agent_service import _describe_active_filters
@@ -165,7 +180,15 @@ def process_ama_agent(
             service = AnalyticsAgentService()
 
             def on_step(status_text: str):
+                # Check cancellation on each agent step
+                if stream_manager.is_cancelled(query_id):
+                    print(f"🛑 [AMA-AGENT-{request_id}] Cancelled during agent step")
+                    raise InterruptedError("Query cancelled by user")
                 stream_manager.publish_message(query_id, "segment_progress", status_text)
+
+            # Check if cancelled before starting agent
+            if _check_cancelled():
+                return {"status": "cancelled"}
 
             result = service.run_agent(
                 question=question,
@@ -205,6 +228,10 @@ def process_ama_agent(
                 json.dumps(raw_data_items)
             )
             print(f"🤖 [AMA-AGENT-{request_id}] Sent raw_data_complete with {len(uids)} UIDs")
+
+            # Check if cancelled before synthesis
+            if _check_cancelled():
+                return {"status": "cancelled"}
 
             # ── Phase 3: Synthesis — stream polished answer ──────────────────
             stream_manager.publish_message(query_id, "answer_start", "Generating final synthesis...")
