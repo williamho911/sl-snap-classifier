@@ -165,7 +165,10 @@ class AnalyticsSQLTool(Tool):
     description = (
         "Execute a read-only SQL SELECT query against the filtered comments database. "
         "The data is pre-filtered by the user's active filters. "
-        "Returns rows as a list of dictionaries.\n\n"
+        "Returns a plain-text string. Format: first line is 'N rows returned:', "
+        "second line is comma-separated column headers, remaining lines are "
+        "comma-separated values. For a single-value result like COUNT(*), "
+        "parse by splitting on newlines and reading the last line.\n\n"
         + COMMENTS_SCHEMA_DESCRIPTION
     )
     inputs = {
@@ -190,6 +193,8 @@ class AnalyticsSQLTool(Tool):
             max_overflow=0,
             pool_pre_ping=True,
         )
+        # Accumulate UIDs seen across all queries for related-data linking
+        self._collected_uids: List[str] = []
 
     def forward(self, query: str) -> str:
         """Execute the agent's SQL query wrapped in the filter CTE."""
@@ -221,6 +226,18 @@ class AnalyticsSQLTool(Tool):
                 if not rows:
                     return "Query returned 0 rows."
 
+                # Collect UIDs if the result contains a uid column
+                uid_col_idx = None
+                for i, col in enumerate(columns):
+                    if col.lower() == "uid":
+                        uid_col_idx = i
+                        break
+                if uid_col_idx is not None:
+                    for row in rows:
+                        val = row[uid_col_idx]
+                        if val is not None:
+                            self._collected_uids.append(str(val))
+
                 # Format as readable table string
                 lines = [", ".join(columns)]
                 for row in rows:
@@ -235,6 +252,27 @@ class AnalyticsSQLTool(Tool):
                 error_msg = error_msg[:500] + "..."
             logger.warning(f"Analytics SQL error: {error_msg}")
             return f"SQL Error: {error_msg}"
+
+    @property
+    def collected_uids(self) -> List[str]:
+        """Return unique UIDs collected from query results."""
+        return list(dict.fromkeys(self._collected_uids))  # dedupe preserving order
+
+    def fetch_sample_uids(self, limit: int = 50) -> List[str]:
+        """Fetch sample UIDs from the filtered data for the related-data section."""
+        if self._collected_uids:
+            return self.collected_uids[:limit]
+        # Fallback: run a quick query to grab UIDs from filtered data
+        try:
+            sample_sql = self._cte_sql + f"SELECT uid FROM filtered_comments WHERE uid IS NOT NULL LIMIT {limit}"
+            with self._engine.connect() as conn:
+                conn.execute(text("SET TRANSACTION READ ONLY"))
+                conn.execute(text("SET statement_timeout = '10s'"))
+                result = conn.execute(text(sample_sql), self._cte_params)
+                return [str(row[0]) for row in result.fetchall()]
+        except Exception as e:
+            logger.warning(f"Failed to fetch sample UIDs: {e}")
+            return []
 
     def cleanup(self):
         """Dispose of the engine when done."""

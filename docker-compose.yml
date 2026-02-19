@@ -10,7 +10,7 @@ services:
     ports:
       - "5432:5432"
     volumes:
-      - ./pgdata:/var/lib/postgresql/data
+      - ./pgdata:/var/lib/postgresql/data:Z
 
   postgresql-test:
     image: postgres:14.2-alpine
@@ -21,7 +21,7 @@ services:
     ports:
       - "5431:5432"
     volumes:
-      - ./postgresql-test:/var/lib/postgresql/data
+      - pgdata-test:/var/lib/postgresql/data
 
   redis:
     image: redis:6.2.7
@@ -71,5 +71,6 @@ services:
         condition: service_healthy
 
 volumes:
+  pgdata-test:
   redis:
   opensearch-data:

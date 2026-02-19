@@ -244,10 +244,11 @@ async def synthesize_results_with_gemini(question: str, chunk_results: List[str]
 
         combined_analysis = "\n\n".join([f"Segment {i+1}: {result}" for i, result in enumerate(chunk_results)])
 
-        # Use AI assistant persona template for synthesis
-        synthesis_prompt = SYNTHESIS_PROMPT_TEMPLATE.format(
-            question=question,
-            combined_analysis=combined_analysis
+        # Use string replacement instead of .format() — agent output may contain { }
+        synthesis_prompt = (
+            SYNTHESIS_PROMPT_TEMPLATE
+            .replace("{question}", question)
+            .replace("{combined_analysis}", combined_analysis)
         )
 
         # Determine if thinking should be disabled via model name suffix
@@ -293,10 +294,11 @@ def stream_synthesis_with_gemini(question: str, chunk_results: List[str], query_
 
     combined_analysis = "\n\n".join([f"Segment {i+1}: {result}" for i, result in enumerate(chunk_results)])
 
-    # Use AI assistant persona template for synthesis
-    synthesis_prompt = SYNTHESIS_PROMPT_TEMPLATE.format(
-        question=question,
-        combined_analysis=combined_analysis
+    # Use string replacement instead of .format() — agent output may contain { }
+    synthesis_prompt = (
+        SYNTHESIS_PROMPT_TEMPLATE
+        .replace("{question}", question)
+        .replace("{combined_analysis}", combined_analysis)
     )
 
     # Add CMRS Guidelines if selected

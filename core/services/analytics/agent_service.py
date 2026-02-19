@@ -1,63 +1,293 @@
 """
 Analytics Agent Service.
 
-Orchestrates a smolagents CodeAgent with the AnalyticsSQLTool to answer
-data questions with exact statistics and optional chart data.
+Orchestrates a smolagents ToolCallingAgent with read-only tools to answer
+data questions. The agent uses structured tool calling (no Python code
+execution, no sandbox needed) — all computation happens via SQL queries
+and tool invocations scoped to the client's dataset ACL.
+
+The agent has no fixed step limit — it runs until it produces a final answer
+or hits the 5-minute task timeout enforced by the Celery worker.
 """
 
 import json
 import logging
+import re
 from typing import Any, Callable, Dict, List, Optional
 
-from smolagents import CodeAgent
+from smolagents import ToolCallingAgent
+from smolagents.memory import ActionStep
 
 from core.services.analytics.litellm_model import RotatingKeyLiteLLMModel
-from core.services.analytics.sql_tool import AnalyticsSQLTool
+from core.services.analytics.sql_tool import AnalyticsSQLTool, COMMENTS_SCHEMA_DESCRIPTION
+from core.services.analytics.search_tool import SearchCommentsTool
+from core.services.analytics.analyze_tool import AnalyzeCommentsTool
+from core.services.analytics.think_tool import ThinkTool
+
+_TOOL_LABELS = {
+    "think": "Thinking",
+    "sql_query": "Running SQL query",
+    "search_comments": "Searching comments",
+    "analyze_comments": "Analyzing comments",
+}
+
+
+def _describe_step(step) -> str:
+    """Extract a human-readable status from a smolagents ActionStep."""
+    # Check which tool was called
+    if step.tool_calls:
+        tool_name = step.tool_calls[0].name
+        label = _TOOL_LABELS.get(tool_name, f"Using {tool_name}")
+        return f"{label}..."
+
+    # Extract first meaningful line from model output (the LLM's thinking)
+    if step.model_output:
+        text = step.model_output if isinstance(step.model_output, str) else str(step.model_output)
+        # Get the first non-empty line that isn't code
+        for line in text.split("\n"):
+            line = line.strip()
+            if line and not line.startswith(("```", "<code>", "import ", "from ", "#")):
+                # Truncate long lines
+                if len(line) > 120:
+                    line = line[:117] + "..."
+                return line
+
+    return f"Thinking (step {step.step_number})..."
 
 logger = logging.getLogger(__name__)
 
-ANALYTICS_SYSTEM_PROMPT = """\
-You are a data analytics agent for a consumer comment analysis system (CMRS).
+# ---------------------------------------------------------------------------
+# Dynamic system prompt — assembled per-request from schema, filters, and
+# the user's chosen answering style.
+# ---------------------------------------------------------------------------
+_ANALYTICS_BASE_PROMPT = """\
+You are the SNAP by CMRS AI analytics agent developed in partnership with OOZOU.
 You have access to a SQL tool that queries pre-filtered customer comments data.
+Take as many steps as you need to answer thoroughly — run multiple queries, \
+cross-check numbers, and iterate until you are confident in the result.
 
-Your job:
-1. Run one or more SQL queries to compute exact statistics that answer the user's question.
+## Database Schema
+{schema}
+
+## Active Filters
+{active_filters}
+
+## Answering Style
+{answering_style}
+
+## Your Job
+1. Run SQL queries to compute exact statistics that answer the user's question.
 2. Return a JSON object with two keys:
-   - "narrative": A markdown-formatted analytical summary with exact numbers and percentages.
-   - "charts": An array of chart objects for visual display (can be empty if no chart is needed).
+   - "narrative": A markdown-formatted analytical summary with exact numbers \
+and percentages, following the answering style above.
+   - "charts": An array of chart objects for visual display (can be empty).
 
-Each chart object must have:
-{
+Each chart object:
+{{
   "title": "Chart Title",
   "type": "bar" or "pie",
-  "data": {
+  "data": {{
     "labels": ["Label1 (XX.X%)", "Label2 (YY.Y%)", ...],
     "data": [count1, count2, ...],
     "colors": ["#hex1", "#hex2", ...],
     "total": total_count
-  }
-}
+  }}
+}}
 
-Color guidelines:
+Color palette:
 - Positive sentiment: #28a745 (green)
 - Negative sentiment: #dc3545 (red)
 - Neutral sentiment: #6c757d (gray)
 - Mixed sentiment: #fd7e14 (orange)
-- General categories: use distinct colors like #007bff, #6f42c1, #17a2b8, #ffc107, #20c997, #e83e8c
+- General: #007bff, #6f42c1, #17a2b8, #ffc107, #20c997, #e83e8c
 
-Important rules:
-- Always include percentage labels in chart labels, e.g. "Positive (52.3%)"
-- Use bar charts for distributions with many categories (>4)
-- Use pie charts for proportional breakdowns with few categories (<=4)
+Rules:
+- Include percentage labels, e.g. "Positive (52.3%)"
+- Bar charts for >4 categories, pie charts for <=4
 - Round percentages to 1 decimal place
-- The narrative should reference exact numbers from your queries
-- If the data is empty or has 0 rows, say so clearly
-- ALWAYS print your final answer as a JSON object with the keys "narrative" and "charts"
+- Reference exact numbers in the narrative
+- If data is empty, say so clearly
+- Your FINAL step must call `final_answer(result_dict)` where `result_dict` is \
+a Python dict with "narrative" and "charts" keys. Do NOT print JSON — use `final_answer()`.
 """
+
+_DEFAULT_ANSWERING_STYLE = """\
+Follow the CMRS default style:
+- Executive summary with headline number / trend, main insight, and implication.
+- Tell a clear story: **data → insight → implication**.
+- Use approximate values with `~` unless exact numbers are needed.
+- End with 1–2 consultative suggested next questions."""
+
+
+def _build_answering_style(answer_styles: Optional[List[str]] = None) -> str:
+    """Translate the user-selected answer styles into agent instructions."""
+    if not answer_styles:
+        return _DEFAULT_ANSWERING_STYLE
+
+    parts: list[str] = []
+    for style in answer_styles:
+        lower = style.lower()
+        if "cmrs" in lower or "guideline" in lower:
+            parts.append(_DEFAULT_ANSWERING_STYLE)
+        elif "concise" in lower or "brief" in lower:
+            parts.append("Be very concise — bullet points and short paragraphs only.")
+        elif "detailed" in lower or "comprehensive" in lower:
+            parts.append("Be thorough and detailed — include all supporting data.")
+        elif "executive" in lower:
+            parts.append("Write an executive summary suitable for C-level stakeholders.")
+        else:
+            parts.append(f"Follow the '{style}' answering style.")
+
+    return "\n".join(parts) if parts else _DEFAULT_ANSWERING_STYLE
+
+
+def _describe_active_filters(filters: Dict[str, Any]) -> str:
+    """Build a human-readable summary of which filters the user has applied."""
+    parts: list[str] = []
+
+    datasets = filters.get("datasets")
+    if datasets:
+        parts.append(f"Datasets: {', '.join(datasets)}")
+
+    brands = filters.get("brands")
+    if brands:
+        parts.append(f"Brands: {', '.join(brands)}")
+
+    sentiments = filters.get("sentiments")
+    if sentiments:
+        parts.append(f"Sentiments: {', '.join(sentiments)}")
+
+    categories = filters.get("categories")
+    if categories:
+        parts.append(f"Categories: {', '.join(categories)}")
+
+    products = filters.get("products")
+    if products:
+        parts.append(f"Products: {', '.join(products)}")
+
+    start_date = filters.get("start_date")
+    end_date = filters.get("end_date")
+    if start_date or end_date:
+        date_str = f"{start_date or 'beginning'} to {end_date or 'now'}"
+        parts.append(f"Date range: {date_str}")
+
+    if not parts:
+        return "No filters applied — querying all available comments."
+
+    return (
+        "The following filters are pre-applied via the CTE. "
+        "Your queries against `filtered_comments` already respect these — "
+        "do NOT add extra WHERE clauses for them unless you need to sub-filter further.\n"
+        + "\n".join(f"- {p}" for p in parts)
+    )
+
+
+_UNIFIED_BASE_PROMPT = """\
+You are the SNAP by CMRS AI agent developed in partnership with OOZOU.
+You have access to two tools to answer questions about customer comments data.
+
+## Tools
+
+### sql_query — for exact stats, counts, distributions, trends, chart data
+Use this when you need precise numbers: counts, percentages, sentiment distributions, \
+brand comparisons, trends over time, or any data that should be in a chart or table.
+
+### search_comments — for finding specific comments by keyword (small sample)
+Use this for targeted lookups: finding comments that mention a specific term, \
+getting a handful of representative quotes, or checking if a topic appears in the data. \
+Returns up to 200 raw comments. Good for spot-checks and specific keyword searches.
+
+### analyze_comments — for deep qualitative analysis over the FULL dataset
+Use this when you need comprehensive theme extraction, root-cause analysis, or to \
+understand WHY customers feel a certain way across ALL the data. It processes up to \
+50,000 comments in parallel chunks (~400 each) with LLM analysis and returns a combined \
+summary with themes, patterns, and representative quotes. Use this for broad "why" \
+questions, theme extraction, or any analysis that needs to cover more than 200 comments.
+
+## Multilingual Data
+The comment data is multilingual — it contains English AND Chinese (Cantonese/Mandarin). \
+The UI users are primarily English-speaking, so ALWAYS write your narrative in English. \
+However, when searching or counting, you MUST cover BOTH languages:
+- For `sql_query` ILIKE searches: use OR conditions for English AND Chinese terms. \
+Example: `WHERE comment_message ILIKE '%credit%' OR comment_message ILIKE '%信用%' OR comment_message ILIKE '%積分%'`
+- For `search_comments`: call it ONCE with English terms, then AGAIN with Chinese \
+equivalents, and combine the results in your narrative.
+- When quoting Chinese comments in your narrative, include an English translation in \
+parentheses so the user can understand them.
+- Common Chinese translations to consider: sentiment words (正面/負面/中性), \
+financial terms (信用/貸款/利率/積分/獎賞), service terms (服務/投訴/等待).
+
+## Strategy
+- **Quantitative questions** (how many, what percentage, distribution) → use `sql_query`
+- **Targeted search** (find comments mentioning X, spot-check a topic) → use `search_comments`
+- **Deep qualitative** (why are customers negative, what are the main themes, \
+root-cause analysis) → use `analyze_comments`
+- **Comprehensive questions** (what's happening AND why) → use `sql_query` for numbers, \
+then `analyze_comments` for deep qualitative understanding
+
+Take as many steps as you need — run multiple queries, cross-check numbers, \
+and iterate until you are confident in the result.
+
+## Database Schema
+{schema}
+
+## Active Filters
+{active_filters}
+
+## Answering Style
+{answering_style}
+
+{charts_instruction}
+
+## Output
+Return a JSON object with two keys:
+- "narrative": A markdown-formatted analytical summary. Include exact numbers \
+when available and quote representative customer comments when relevant.
+- "charts": An array of chart objects for visual display (can be empty).
+
+Each chart object:
+{{
+  "title": "Chart Title",
+  "type": "bar" or "pie",
+  "data": {{
+    "labels": ["Label1 (XX.X%)", "Label2 (YY.Y%)", ...],
+    "data": [count1, count2, ...],
+    "colors": ["#hex1", "#hex2", ...],
+    "total": total_count
+  }}
+}}
+
+Color palette:
+- Positive sentiment: #28a745 (green)
+- Negative sentiment: #dc3545 (red)
+- Neutral sentiment: #6c757d (gray)
+- Mixed sentiment: #fd7e14 (orange)
+- General: #007bff, #6f42c1, #17a2b8, #ffc107, #20c997, #e83e8c
+
+Rules:
+- Include percentage labels, e.g. "Positive (52.3%)"
+- Bar charts for >4 categories, pie charts for <=4
+- Round percentages to 1 decimal place
+- Reference exact numbers in the narrative
+- When quoting customer comments, use blockquotes (> ) and include the sentiment
+- If data is empty, say so clearly
+- Your FINAL step must call `final_answer(result_dict)` where `result_dict` is \
+a Python dict with "narrative" and "charts" keys. Do NOT print JSON — use `final_answer()`.
+"""
+
+_CHARTS_ENABLED_INSTRUCTION = """\
+## Charts
+The user has charts enabled. Include chart data in your response whenever the data \
+supports visual representation (distributions, comparisons, trends). \
+Prefer bar charts for >4 categories, pie charts for <=4."""
+
+_CHARTS_DISABLED_INSTRUCTION = """\
+## Charts
+Focus on narrative analysis. Only include charts if the user explicitly asks for them."""
 
 
 class AnalyticsAgentService:
-    """Service that runs a smolagents CodeAgent for analytics queries."""
+    """Service that runs a smolagents ToolCallingAgent for analytics queries."""
 
     def run_analytics(
         self,
@@ -65,6 +295,7 @@ class AnalyticsAgentService:
         filters: Dict[str, Any],
         model_alias: str = "Fast",
         history: Optional[List[Dict]] = None,
+        answer_styles: Optional[List[str]] = None,
         on_step: Optional[Callable[[str], None]] = None,
     ) -> Dict[str, Any]:
         """Run the analytics agent and return structured results.
@@ -74,21 +305,34 @@ class AnalyticsAgentService:
             filters: Active filter context (datasets, brands, sentiments, etc.)
             model_alias: Model alias to use (e.g. "Fast", "Thinking")
             history: Chat history for context
-            on_step: Optional callback invoked with status text for each agent step
+            answer_styles: User-selected answering styles
+            on_step: Callback invoked with status text for each agent step
 
         Returns:
-            Dict with "narrative" (str) and "charts" (list) keys
+            Dict with "narrative" (str), "charts" (list), and "uids" (list) keys
         """
         sql_tool = AnalyticsSQLTool(filters=filters)
 
         try:
             llm_model = RotatingKeyLiteLLMModel(model_alias=model_alias)
 
-            agent = CodeAgent(
-                tools=[sql_tool],
+            instructions = _ANALYTICS_BASE_PROMPT.format(
+                schema=COMMENTS_SCHEMA_DESCRIPTION,
+                active_filters=_describe_active_filters(filters),
+                answering_style=_build_answering_style(answer_styles),
+            )
+
+            def _step_callback(step: ActionStep):
+                if on_step:
+                    on_step(_describe_step(step))
+
+            think_tool = ThinkTool()
+            agent = ToolCallingAgent(
+                tools=[sql_tool, think_tool],
                 model=llm_model,
-                max_steps=10,
-                additional_authorized_imports=["json", "math", "statistics", "collections"],
+                instructions=instructions,
+                max_steps=100,  # High cap; 5-min Celery timeout is the real limit
+                step_callbacks=[_step_callback],
             )
 
             # Build prompt with history context if available
@@ -96,28 +340,33 @@ class AnalyticsAgentService:
             if history:
                 history_text = "\n".join(
                     f"{msg.get('role', 'user')}: {msg.get('content', '')}"
-                    for msg in history[-5:]  # Last 5 messages for context
+                    for msg in history[-5:]
                 )
                 prompt = f"Recent conversation:\n{history_text}\n\nCurrent question: {question}"
 
             prompt += (
-                "\n\nRemember: your final answer must be a JSON object with "
-                '"narrative" (markdown string) and "charts" (array) keys. '
-                "Print it as your final answer."
+                "\n\nRemember: call final_answer() with a dict that has "
+                '"narrative" (markdown string) and "charts" (array) keys.'
             )
 
             if on_step:
-                on_step("Analytics agent starting analysis...")
+                on_step("Starting analysis...")
 
-            result = agent.run(prompt, additional_notes=ANALYTICS_SYSTEM_PROMPT)
+            result = agent.run(prompt)
 
-            return self._parse_result(result)
+            parsed = self._parse_result(result)
+
+            # Collect UIDs from the SQL tool for the related-data section
+            parsed["uids"] = sql_tool.fetch_sample_uids(limit=50)
+
+            return parsed
 
         except Exception as e:
             logger.exception("Analytics agent failed")
             return {
                 "narrative": f"I encountered an error while analyzing the data: {str(e)}",
                 "charts": [],
+                "uids": [],
             }
         finally:
             sql_tool.cleanup()
@@ -132,17 +381,15 @@ class AnalyticsAgentService:
 
         result_str = str(result)
 
-        # Try to extract JSON from the result
+        # Try direct JSON parse
         try:
-            # Try direct parse
             parsed = json.loads(result_str)
             if isinstance(parsed, dict) and "narrative" in parsed:
                 return parsed
         except (json.JSONDecodeError, TypeError):
             pass
 
-        # Try to find JSON block in markdown code fences
-        import re
+        # Try JSON in markdown code fences
         json_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", result_str, re.DOTALL)
         if json_match:
             try:
@@ -152,32 +399,132 @@ class AnalyticsAgentService:
             except (json.JSONDecodeError, TypeError):
                 pass
 
-        # Try to find raw JSON object in the text
-        brace_match = re.search(r"\{[^{}]*\"narrative\"[^{}]*\}", result_str, re.DOTALL)
-        if not brace_match:
-            # Try a more permissive search for nested JSON
-            start = result_str.find('{"narrative"')
-            if start == -1:
-                start = result_str.find("{'narrative'")
-            if start >= 0:
-                # Find the matching closing brace
-                depth = 0
-                for i in range(start, len(result_str)):
-                    if result_str[i] == "{":
-                        depth += 1
-                    elif result_str[i] == "}":
-                        depth -= 1
-                        if depth == 0:
-                            try:
-                                parsed = json.loads(result_str[start:i + 1])
-                                if isinstance(parsed, dict) and "narrative" in parsed:
-                                    return parsed
-                            except (json.JSONDecodeError, TypeError):
-                                pass
-                            break
+        # Try brace-matching for nested JSON
+        start = result_str.find('{"narrative"')
+        if start == -1:
+            start = result_str.find("{'narrative'")
+        if start >= 0:
+            depth = 0
+            for i in range(start, len(result_str)):
+                if result_str[i] == "{":
+                    depth += 1
+                elif result_str[i] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        try:
+                            parsed = json.loads(result_str[start:i + 1])
+                            if isinstance(parsed, dict) and "narrative" in parsed:
+                                return parsed
+                        except (json.JSONDecodeError, TypeError):
+                            pass
+                        break
 
         # Fallback: treat entire result as narrative
         return {
             "narrative": result_str,
             "charts": [],
         }
+
+    def run_agent(
+        self,
+        question: str,
+        filters: Dict[str, Any],
+        model_alias: str = "Fast",
+        history: Optional[List[Dict]] = None,
+        answer_styles: Optional[List[str]] = None,
+        charts_enabled: bool = False,
+        on_step: Optional[Callable[[str], None]] = None,
+    ) -> Dict[str, Any]:
+        """Run the agent with SQL, search, and analysis tools.
+
+        Args:
+            question: The user's question
+            filters: Active filter context (datasets, brands, sentiments, etc.)
+            model_alias: Model alias to use (e.g. "Fast", "Thinking")
+            history: Chat history for context
+            answer_styles: User-selected answering styles
+            charts_enabled: Whether to encourage chart generation
+            on_step: Callback invoked with status text for each agent step
+
+        Returns:
+            Dict with "narrative" (str), "charts" (list), and "uids" (list) keys
+        """
+        sql_tool = AnalyticsSQLTool(filters=filters)
+        search_tool = SearchCommentsTool(filters=filters)
+        analyze_tool = AnalyzeCommentsTool(filters=filters, model_alias=model_alias)
+
+        try:
+            llm_model = RotatingKeyLiteLLMModel(model_alias=model_alias)
+
+            charts_instruction = (
+                _CHARTS_ENABLED_INSTRUCTION if charts_enabled
+                else _CHARTS_DISABLED_INSTRUCTION
+            )
+
+            instructions = _UNIFIED_BASE_PROMPT.format(
+                schema=COMMENTS_SCHEMA_DESCRIPTION,
+                active_filters=_describe_active_filters(filters),
+                answering_style=_build_answering_style(answer_styles),
+                charts_instruction=charts_instruction,
+            )
+
+            def _step_callback(step: ActionStep):
+                if on_step:
+                    on_step(_describe_step(step))
+
+            think_tool = ThinkTool()
+            agent = ToolCallingAgent(
+                tools=[sql_tool, search_tool, analyze_tool, think_tool],
+                model=llm_model,
+                instructions=instructions,
+                max_steps=100,  # High cap; 5-min Celery timeout is the real limit
+                step_callbacks=[_step_callback],
+            )
+
+            # Build prompt with history context if available
+            prompt = question
+            if history:
+                history_text = "\n".join(
+                    f"{msg.get('role', 'user')}: {msg.get('content', '')}"
+                    for msg in history[-5:]
+                )
+                prompt = f"Recent conversation:\n{history_text}\n\nCurrent question: {question}"
+
+            prompt += (
+                "\n\nRemember: call final_answer() with a dict that has "
+                '"narrative" (markdown string) and "charts" (array) keys.'
+            )
+
+            if on_step:
+                on_step("Starting analysis...")
+
+            result = agent.run(prompt)
+
+            parsed = self._parse_result(result)
+
+            # Merge UIDs from all three tools
+            all_uids: List[str] = []
+            seen: set = set()
+            for uid in (
+                sql_tool.fetch_sample_uids(limit=50)
+                + search_tool.collected_uids
+                + analyze_tool.collected_uids
+            ):
+                if uid not in seen:
+                    all_uids.append(uid)
+                    seen.add(uid)
+            parsed["uids"] = all_uids[:100]
+
+            return parsed
+
+        except Exception as e:
+            logger.exception("Agent failed")
+            return {
+                "narrative": f"I encountered an error while analyzing the data: {str(e)}",
+                "charts": [],
+                "uids": [],
+            }
+        finally:
+            sql_tool.cleanup()
+            search_tool.cleanup()
+            analyze_tool.cleanup()

@@ -24,6 +24,8 @@ celery_app.conf.task_routes = {
     "worker.tasks.ama.combine_chunk_results": "ama-queue",
     "process_analytics_with_celery": "ama-queue",
     "worker.tasks.analytics.process_analytics_with_celery": "ama-queue",
+    "process_ama_agent": "ama-queue",
+    "worker.tasks.ama_agent.process_ama_agent": "ama-queue",
 }
 
 # =============================================================================
@@ -193,8 +195,9 @@ if os.getenv('ENV', 'development') == 'production':
     )
 
 # Import tasks to register them
-from worker.tasks import classification, ama, analytics
+from worker.tasks import classification, ama, analytics, ama_agent
 
 # Explicitly import specific tasks to ensure registration
 from worker.tasks.ama import process_rag_with_celery, process_single_chunk_parallel, combine_chunk_results
 from worker.tasks.analytics import process_analytics_with_celery
+from worker.tasks.ama_agent import process_ama_agent

@@ -13,30 +13,9 @@ from app.schemas.requests.ama import AmaRequest
 from app.schemas.responses.ama import AmaResponse
 from core.services.redis_stream_manager import RedisStreamManager
 
-import re
-
 logger = logging.getLogger(__name__)
 
 ama_router = APIRouter()
-
-# ---------------------------------------------------------------------------
-# Analytics intent detection (keyword-based fast path)
-# ---------------------------------------------------------------------------
-_ANALYTICS_KEYWORDS = re.compile(
-    r"\b("
-    r"how many|count|percentage|percent|distribution|breakdown"
-    r"|chart|graph|trend|compare|comparison|top \d+"
-    r"|by brand|by category|by product|by sentiment|by country"
-    r"|ratio|average|median|total number|statistics|stats"
-    r"|most common|least common|highest|lowest"
-    r")\b",
-    re.IGNORECASE,
-)
-
-
-def _detect_analytics_intent(question: str, history: list) -> bool:
-    """Return True if the question looks like it needs exact analytics."""
-    return bool(_ANALYTICS_KEYWORDS.search(question))
 
 
 # Global variables - mirrors cmrs-poc structure
@@ -160,48 +139,28 @@ async def ask_question(
         else:
             print(f"[AMA] ⚠️ No userId provided - chat history will NOT be saved! chatId={chat_id}")
 
-        # Determine tool mode: analytics vs RAG
-        tool_mode = filters.pop('toolMode', 'auto') if filters else 'auto'
-        use_analytics = (
-            tool_mode == 'analytics'
-            or (tool_mode == 'auto' and _detect_analytics_intent(request.question, history))
-        )
+        # Extract charts toggle from filters
+        charts_enabled = False
+        if filters:
+            tool_mode = filters.pop('toolMode', None)
+            charts_enabled = (tool_mode == 'analytics')
 
-        if use_analytics:
-            # Route to analytics agent
-            from worker.tasks.analytics import process_analytics_with_celery
-            task = process_analytics_with_celery.delay(
-                query_id=query_id,
-                question=request.question,
-                filters=filters,
-                model=request.model,
-                history=history,
-                chat_id=chat_id,
-                message_sequence=message_sequence,
-                user_id=user_id,
-            )
-            print(f"[AMA] 📊 Routed to analytics agent (toolMode={tool_mode})")
-        else:
-            # Queue the processing task in Celery with production parameters
-            from worker.tasks.ama import process_rag_with_celery
-            task = process_rag_with_celery.delay(
-                query_id=query_id,
-                question=request.question,
-                filters=filters,
-                model=request.model,
-                answer_style=request.answerStyle,
-                answer_styles=request.answerStyles,  # Multi-select support
-                include_thinking=request.includeThinking,
-                history=history,
-                max_workers_key=request.maxWorkersKey,
-                enable_dynamic_thinking=request.enableDynamicThinking,  # Dynamic thinking budget
-                # Chat history params (for saving assistant response)
-                chat_id=chat_id,
-                message_sequence=message_sequence,
-                user_id=user_id,
-                # Tenant identifier for OpenSearch
-                tenant_slug=tenant_slug
-            )
+        # Route all questions to the AMA agent
+        from worker.tasks.ama_agent import process_ama_agent
+        task = process_ama_agent.delay(
+            query_id=query_id,
+            question=request.question,
+            filters=filters,
+            model=request.model,
+            history=history,
+            answer_styles=request.answerStyles,
+            charts_enabled=charts_enabled,
+            enable_dynamic_thinking=request.enableDynamicThinking,
+            chat_id=chat_id,
+            message_sequence=message_sequence,
+            user_id=user_id,
+        )
+        print(f"[AMA] 🤖 Routed to AMA agent (charts_enabled={charts_enabled})")
 
         # Store query status in Redis
         await stream_manager.set_query_status(
