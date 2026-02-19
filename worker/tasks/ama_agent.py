@@ -38,6 +38,52 @@ def _sync_run(coro):
         loop.close()
 
 
+def _stream_text_with_atomic_fences(
+    text: str,
+    query_id: str,
+    stream_manager,
+    chunk_size: int = 80,
+) -> None:
+    """Stream text to SSE, keeping ```chart...``` blocks as atomic chunks.
+
+    Regular text between fences is streamed in ~chunk_size char pieces for
+    the typing effect.  Chart fences are emitted as single chunks so the
+    frontend never sees a partial fence during streaming.
+    """
+    import re as _re
+
+    fence_pattern = _re.compile(r"```chart\s*\n.*?\n\s*```", _re.DOTALL)
+    chunk_index = 1
+    pos = 0
+
+    for match in fence_pattern.finditer(text):
+        # Stream any regular text before this fence
+        before = text[pos:match.start()]
+        for i in range(0, len(before), chunk_size):
+            stream_manager.publish_message(
+                query_id, "answer_chunk", before[i:i + chunk_size],
+                chunk_index=chunk_index,
+            )
+            chunk_index += 1
+
+        # Emit the entire chart fence as one atomic chunk
+        stream_manager.publish_message(
+            query_id, "answer_chunk", match.group(0),
+            chunk_index=chunk_index,
+        )
+        chunk_index += 1
+        pos = match.end()
+
+    # Stream remaining text after the last fence
+    remaining = text[pos:]
+    for i in range(0, len(remaining), chunk_size):
+        stream_manager.publish_message(
+            query_id, "answer_chunk", remaining[i:i + chunk_size],
+            chunk_index=chunk_index,
+        )
+        chunk_index += 1
+
+
 @celery_app.task(bind=True, name="process_ama_agent",
                  soft_time_limit=300, time_limit=330)  # 5-min soft + 30s grace
 def process_ama_agent(
@@ -260,6 +306,10 @@ def process_ama_agent(
             )
             print(f"🤖 [AMA-AGENT-{request_id}] Sent raw_data_complete with {len(uids)} UIDs")
 
+            # ── Send chart_data early (before synthesis) so frontend has it ──
+            if charts:
+                stream_manager.publish_message(query_id, "chart_data", json.dumps(charts))
+
             # Check if cancelled before synthesis
             if _check_cancelled():
                 return {"status": "cancelled"}
@@ -267,38 +317,119 @@ def process_ama_agent(
             # ── Phase 3: Synthesis — stream polished answer ──────────────────
             stream_manager.publish_message(query_id, "answer_start", "Generating final synthesis...")
 
+            # Detect whether the agent embedded chart fences in its narrative
+            has_chart_fences = "```chart" in agent_narrative
+
             # Build the context for synthesis
-            synthesis_segments = [agent_narrative]
-            if charts:
-                chart_summary = "\n".join(
-                    f"Chart: {c.get('title', 'Untitled')} — "
-                    f"labels: {c.get('data', {}).get('labels', [])}, "
-                    f"values: {c.get('data', {}).get('data', [])}"
-                    for c in charts
+            synthesis_segments = [agent_narrative] if not has_chart_fences else []
+            if has_chart_fences:
+                # Replace chart fences with placeholders so synthesis LLM
+                # doesn't mangle the JSON, then restore after.
+                from core.services.ai_processing_service import (
+                    extract_and_replace_chart_fences,
+                    restore_chart_fences,
                 )
-                synthesis_segments.append(f"Chart Data:\n{chart_summary}")
+                narrative_with_placeholders, fence_strings = (
+                    extract_and_replace_chart_fences(agent_narrative)
+                )
+                synthesis_segments = [narrative_with_placeholders]
+                if charts:
+                    chart_summary = "\n".join(
+                        f"Chart: {c.get('title', 'Untitled')} — "
+                        f"labels: {c.get('data', {}).get('labels', [])}, "
+                        f"values: {c.get('data', {}).get('data', [])}"
+                        for c in charts
+                    )
+                    synthesis_segments.append(f"Chart Data:\n{chart_summary}")
+            else:
+                if charts:
+                    chart_summary = "\n".join(
+                        f"Chart: {c.get('title', 'Untitled')} — "
+                        f"labels: {c.get('data', {}).get('labels', [])}, "
+                        f"values: {c.get('data', {}).get('data', [])}"
+                        for c in charts
+                    )
+                    synthesis_segments.append(f"Chart Data:\n{chart_summary}")
 
             try:
-                from core.services.ai_processing_service import stream_synthesis_with_gemini
-
                 if answer_styles is None:
                     answer_styles = ["CMRS Guidelines"]
 
-                print(f"🔄 [AMA-AGENT-{request_id}] Starting synthesis streaming (model: {model_alias})...")
-                final_answer = stream_synthesis_with_gemini(
-                    question, synthesis_segments, query_id, stream_manager,
-                    model_alias, answer_styles, enable_dynamic_thinking,
-                )
-                print(f"✅ [AMA-AGENT-{request_id}] Synthesis done ({len(final_answer) if final_answer else 0} chars)")
+                if has_chart_fences:
+                    # ── Buffered synthesis path: collect all output, then
+                    #    restore chart fences and re-stream with atomic chunks.
+                    from core.services.ai_processing_service import (
+                        SYNTHESIS_PROMPT_TEMPLATE,
+                        CMRS_GUIDELINES,
+                    )
+                    from core.services.litellm_client import llm_completion_stream
+
+                    combined_analysis = "\n\n".join(
+                        f"Segment {i+1}: {seg}"
+                        for i, seg in enumerate(synthesis_segments)
+                    )
+                    synthesis_prompt = (
+                        SYNTHESIS_PROMPT_TEMPLATE
+                        .replace("{question}", question)
+                        .replace("{combined_analysis}", combined_analysis)
+                    )
+                    # Instruct synthesis to preserve placeholders
+                    synthesis_prompt += (
+                        "\n\nIMPORTANT: The text contains {{CHART_N}} markers "
+                        "(e.g. {{CHART_0}}, {{CHART_1}}). You MUST preserve "
+                        "every marker exactly as-is in your output. Do not "
+                        "remove, rename, or reformat them."
+                    )
+                    if "CMRS Guidelines" in answer_styles:
+                        synthesis_prompt = (
+                            f"**YOUR PRIMARY OBJECTIVE IS TO FOLLOW THESE GUIDELINES "
+                            f"TO STRUCTURE YOUR ANSWER:**\n{CMRS_GUIDELINES}\n\n---\n\n"
+                            + synthesis_prompt
+                        )
+
+                    enable_thinking = enable_dynamic_thinking and "-no-thinking" not in model_alias
+
+                    print(f"🔄 [AMA-AGENT-{request_id}] Buffered synthesis (model: {model_alias}, "
+                          f"{len(fence_strings)} chart fences)...")
+
+                    # Buffer the full synthesis output
+                    buffered = ""
+                    for text_chunk in llm_completion_stream(
+                        model=model_alias,
+                        prompt=synthesis_prompt,
+                        temperature=0.5,
+                        enable_thinking=enable_thinking,
+                    ):
+                        buffered += text_chunk
+
+                    # Restore chart fences and re-stream with atomic chunks
+                    final_answer = restore_chart_fences(buffered, fence_strings)
+                    _stream_text_with_atomic_fences(
+                        final_answer, query_id, stream_manager,
+                    )
+                    print(f"✅ [AMA-AGENT-{request_id}] Buffered synthesis done "
+                          f"({len(final_answer)} chars)")
+                else:
+                    # ── Direct streaming path (no chart fences — zero overhead)
+                    from core.services.ai_processing_service import stream_synthesis_with_gemini
+
+                    print(f"🔄 [AMA-AGENT-{request_id}] Starting synthesis streaming (model: {model_alias})...")
+                    final_answer = stream_synthesis_with_gemini(
+                        question, synthesis_segments, query_id, stream_manager,
+                        model_alias, answer_styles, enable_dynamic_thinking,
+                    )
+                    print(f"✅ [AMA-AGENT-{request_id}] Synthesis done ({len(final_answer) if final_answer else 0} chars)")
+
             except Exception as synth_err:
                 print(f"⚠️ [AMA-AGENT-{request_id}] Synthesis error: {synth_err}")
                 # Fallback: stream the agent's raw narrative
                 final_answer = agent_narrative
-                stream_manager.publish_message(query_id, "answer_chunk", final_answer)
-
-        # ── Phase 4: Send chart data ─────────────────────────────────────
-        if charts:
-            stream_manager.publish_message(query_id, "chart_data", json.dumps(charts))
+                if has_chart_fences:
+                    _stream_text_with_atomic_fences(
+                        final_answer, query_id, stream_manager,
+                    )
+                else:
+                    stream_manager.publish_message(query_id, "answer_chunk", final_answer)
 
         # ── Phase 5: Complete ────────────────────────────────────────────
         total_time = time.time() - start_time

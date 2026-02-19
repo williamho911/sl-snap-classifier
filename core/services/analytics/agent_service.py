@@ -82,22 +82,13 @@ cross-check numbers, and iterate until you are confident in the result.
 
 ## Your Job
 1. Run SQL queries to compute exact statistics that answer the user's question.
-2. Return a JSON object with two keys:
-   - "narrative": A markdown-formatted analytical summary with exact numbers \
-and percentages, following the answering style above.
-   - "charts": An array of chart objects for visual display (can be empty).
+2. Write a markdown-formatted analytical summary with exact numbers and percentages.
+3. Embed charts inline at contextually relevant positions using ```chart code fences.
 
-Each chart object:
-{{
-  "title": "Chart Title",
-  "type": "bar" or "pie",
-  "data": {{
-    "labels": ["Label1 (XX.X%)", "Label2 (YY.Y%)", ...],
-    "data": [count1, count2, ...],
-    "colors": ["#hex1", "#hex2", ...],
-    "total": total_count
-  }}
-}}
+Each chart fence contains a single JSON chart object:
+```chart
+{{"title": "Chart Title", "type": "bar", "data": {{"labels": ["Label1 (XX.X%)", "Label2 (YY.Y%)"], "data": [count1, count2], "colors": ["#hex1", "#hex2"], "total": total_count}}}}
+```
 
 Color palette:
 - Positive sentiment: #28a745 (green)
@@ -107,13 +98,15 @@ Color palette:
 - General: #007bff, #6f42c1, #17a2b8, #ffc107, #20c997, #e83e8c
 
 Rules:
+- Place each ```chart fence right after the paragraph that discusses that data
 - Include percentage labels, e.g. "Positive (52.3%)"
 - Bar charts for >4 categories, pie charts for <=4
 - Round percentages to 1 decimal place
 - Reference exact numbers in the narrative
 - If data is empty, say so clearly
-- Your FINAL step must call `final_answer(result_dict)` where `result_dict` is \
-a Python dict with "narrative" and "charts" keys. Do NOT print JSON — use `final_answer()`.
+- Your FINAL step must call `final_answer(markdown_string)` where `markdown_string` \
+is the full markdown text with embedded ```chart fences. Do NOT return a dict — \
+call `final_answer()` with a plain string.
 """
 
 _DEFAULT_ANSWERING_STYLE = """\
@@ -245,22 +238,14 @@ and iterate until you are confident in the result.
 {charts_instruction}
 
 ## Output
-Return a JSON object with two keys:
-- "narrative": A markdown-formatted analytical summary. Include exact numbers \
-when available and quote representative customer comments when relevant.
-- "charts": An array of chart objects for visual display (can be empty).
+Write a markdown-formatted analytical summary. Include exact numbers when available \
+and quote representative customer comments when relevant. Embed charts inline at \
+contextually relevant positions using ```chart code fences.
 
-Each chart object:
-{{
-  "title": "Chart Title",
-  "type": "bar" or "pie",
-  "data": {{
-    "labels": ["Label1 (XX.X%)", "Label2 (YY.Y%)", ...],
-    "data": [count1, count2, ...],
-    "colors": ["#hex1", "#hex2", ...],
-    "total": total_count
-  }}
-}}
+Each chart fence contains a single JSON chart object:
+```chart
+{{"title": "Chart Title", "type": "bar", "data": {{"labels": ["Label1 (XX.X%)", "Label2 (YY.Y%)"], "data": [count1, count2], "colors": ["#hex1", "#hex2"], "total": total_count}}}}
+```
 
 Color palette:
 - Positive sentiment: #28a745 (green)
@@ -270,14 +255,16 @@ Color palette:
 - General: #007bff, #6f42c1, #17a2b8, #ffc107, #20c997, #e83e8c
 
 Rules:
+- Place each ```chart fence right after the paragraph that discusses that data
 - Include percentage labels, e.g. "Positive (52.3%)"
 - Bar charts for >4 categories, pie charts for <=4
 - Round percentages to 1 decimal place
 - Reference exact numbers in the narrative
 - When quoting customer comments, use blockquotes (> ) and include the sentiment
 - If data is empty, say so clearly
-- Your FINAL step must call `final_answer(result_dict)` where `result_dict` is \
-a Python dict with "narrative" and "charts" keys. Do NOT print JSON — use `final_answer()`.
+- Your FINAL step must call `final_answer(markdown_string)` where `markdown_string` \
+is the full markdown text with embedded ```chart fences. Do NOT return a dict — \
+call `final_answer()` with a plain string.
 """
 
 _CHARTS_ENABLED_INSTRUCTION = """\
@@ -346,8 +333,8 @@ class AnalyticsAgentService:
             prompt = f"Recent conversation:\n{history_text}\n\nCurrent question: {question}"
 
         prompt += (
-            "\n\nRemember: call final_answer() with a dict that has "
-            '"narrative" (markdown string) and "charts" (array) keys.'
+            "\n\nRemember: call final_answer() with a plain markdown string. "
+            "Embed any charts inline as ```chart code fences."
         )
 
         if on_step:
@@ -414,17 +401,67 @@ class AnalyticsAgentService:
         finally:
             sql_tool.cleanup()
 
+    # Regex to match ```chart\n{...}\n``` blocks
+    _CHART_FENCE_RE = re.compile(
+        r"```chart\s*\n(.*?)\n\s*```",
+        re.DOTALL,
+    )
+
+    def _extract_chart_fences(self, text: str) -> List[Dict[str, Any]]:
+        """Extract chart objects from ```chart code fences in text.
+
+        Returns a list of validated chart dicts (AnalyticsChartItem shape).
+        Malformed fences are logged and skipped (left in text as-is).
+        """
+        charts: List[Dict[str, Any]] = []
+        for match in self._CHART_FENCE_RE.finditer(text):
+            raw = match.group(1).strip()
+            try:
+                obj = json.loads(raw)
+                if (
+                    isinstance(obj, dict)
+                    and "title" in obj
+                    and "type" in obj
+                    and "data" in obj
+                ):
+                    charts.append(obj)
+                else:
+                    logger.warning(
+                        "Chart fence missing required keys (title/type/data): %s",
+                        raw[:120],
+                    )
+            except (json.JSONDecodeError, TypeError) as exc:
+                logger.warning("Malformed chart fence JSON: %s — %s", raw[:120], exc)
+        return charts
+
     def _parse_result(self, result: Any) -> Dict[str, Any]:
-        """Parse the agent's output into structured format."""
+        """Parse the agent's output into structured format.
+
+        New format (string with chart fences): extract charts from fences,
+        return narrative with fences intact.
+        Legacy format (dict with narrative/charts keys): pass through.
+        """
+        # ── Dict input (legacy format) ────────────────────────────────
         if isinstance(result, dict):
-            return {
-                "narrative": result.get("narrative", str(result)),
-                "charts": result.get("charts", []),
-            }
+            narrative = result.get("narrative", str(result))
+            charts = list(result.get("charts", []))
+            # Also check narrative for embedded chart fences and merge
+            fence_charts = self._extract_chart_fences(narrative)
+            if fence_charts:
+                charts.extend(fence_charts)
+            return {"narrative": narrative, "charts": charts}
 
         result_str = str(result)
 
-        # Try direct JSON parse
+        # ── String with chart fences (new format) ─────────────────────
+        fence_charts = self._extract_chart_fences(result_str)
+        if fence_charts:
+            return {
+                "narrative": result_str,
+                "charts": fence_charts,
+            }
+
+        # ── Legacy: try JSON parse for old-format responses ───────────
         try:
             parsed = json.loads(result_str)
             if isinstance(parsed, dict) and "narrative" in parsed:
@@ -448,9 +485,7 @@ class AnalyticsAgentService:
             except (json.JSONDecodeError, TypeError):
                 pass
 
-        # Try brace-matching for nested JSON — don't break on first failed
-        # attempt; continue trying later closing braces since the narrative
-        # may contain { } characters that cause premature depth==0.
+        # Try brace-matching for nested JSON
         start = result_str.find('{"narrative"')
         if start == -1:
             start = result_str.find("{'narrative'")
@@ -471,38 +506,10 @@ class AnalyticsAgentService:
                                 }
                         except (json.JSONDecodeError, TypeError):
                             pass
-                        # Continue — a later closing brace may produce valid JSON
-
-        # Last resort: extract "narrative" and "charts" via regex
-        narrative_match = re.search(
-            r'"narrative"\s*:\s*"((?:[^"\\]|\\.)*)"',
-            result_str,
-            re.DOTALL,
-        )
-        if narrative_match:
-            narrative = narrative_match.group(1)
-            try:
-                narrative = json.loads(f'"{narrative}"')
-            except (json.JSONDecodeError, TypeError):
-                pass
-
-            charts = []
-            charts_match = re.search(
-                r'"charts"\s*:\s*(\[.*\])',
-                result_str,
-                re.DOTALL,
-            )
-            if charts_match:
-                try:
-                    charts = json.loads(charts_match.group(1))
-                except (json.JSONDecodeError, TypeError):
-                    charts = []
-
-            return {"narrative": narrative, "charts": charts}
 
         # Fallback: treat entire result as narrative
         logger.warning(
-            "Failed to parse agent result as JSON — using raw output as narrative. "
+            "Failed to parse agent result as structured output — using raw text. "
             "Result starts with: %s",
             result_str[:200],
         )

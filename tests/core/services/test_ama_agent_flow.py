@@ -718,7 +718,7 @@ class TestAgentServiceRunAgent:
 
         instructions = MockAgent.call_args.kwargs.get("instructions", "")
         assert "final_answer" in instructions
-        assert "Do NOT print JSON" in instructions or "Do NOT print" in instructions
+        assert "Do NOT return a dict" in instructions or "Do NOT print JSON" in instructions
 
     @patch("core.services.analytics.agent_service.create_engine")
     @patch("core.services.analytics.agent_service.AnalyzeCommentsTool")
