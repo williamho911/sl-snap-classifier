@@ -388,17 +388,39 @@ def process_ama_agent(
                         .replace("{question}", question)
                         .replace("{combined_analysis}", combined_analysis)
                     )
+                    # Build a description of what each chart marker represents
+                    chart_mapping_lines = []
+                    for i, fence in enumerate(fence_strings):
+                        # Try to extract the title from the fence JSON
+                        title = "Unknown chart"
+                        chart_type = ""
+                        try:
+                            import re as _re
+                            inner = _re.search(r"```chart\s*\n(.*?)\n\s*```", fence, _re.DOTALL)
+                            if inner:
+                                obj = json.loads(inner.group(1).strip())
+                                title = obj.get("title", title)
+                                chart_type = f" ({obj.get('type', '')} chart)" if obj.get("type") else ""
+                        except (json.JSONDecodeError, TypeError, AttributeError):
+                            pass
+                        chart_mapping_lines.append(
+                            f"- {{{{CHART_{i}}}}}: \"{title}\"{chart_type}"
+                        )
+                    chart_mapping = "\n".join(chart_mapping_lines)
+
                     # Instruct synthesis to place chart markers at relevant positions
                     synthesis_prompt += (
-                        "\n\nIMPORTANT: The text contains {{CHART_N}} markers "
-                        "(e.g. {{CHART_0}}, {{CHART_1}}). These represent "
-                        "inline charts. You MUST:\n"
+                        "\n\nIMPORTANT: The text contains chart markers that "
+                        "represent inline visualisations. Here is what each "
+                        "marker shows:\n"
+                        f"{chart_mapping}\n\n"
+                        "Rules for chart markers:\n"
                         "1. Preserve every marker exactly as-is (do not remove, "
                         "rename, or reformat them).\n"
-                        "2. Place each marker immediately after the paragraph "
-                        "that discusses the data it visualises. If a marker is "
-                        "at the end of the text but relates to an earlier "
-                        "section, move it there.\n"
+                        "2. Place each marker on its own line, immediately after "
+                        "the paragraph that discusses the data it visualises. "
+                        "If a marker is at the end of the text but relates to "
+                        "an earlier section, move it there.\n"
                         "3. Never merge or reorder markers relative to each "
                         "other unless their surrounding context clearly calls "
                         "for it."
