@@ -281,6 +281,21 @@ def process_ama_agent(
                 except (json.JSONDecodeError, TypeError):
                     pass
 
+            # If agent returned charts as a separate list (legacy dict format)
+            # but didn't embed them as ```chart fences in the narrative,
+            # inject chart fences so the buffered synthesis path can integrate
+            # them at contextually relevant positions.
+            if charts and "```chart" not in agent_narrative:
+                fence_lines = []
+                for chart in charts:
+                    try:
+                        fence_lines.append(f"```chart\n{json.dumps(chart)}\n```")
+                    except (TypeError, ValueError):
+                        pass
+                if fence_lines:
+                    agent_narrative = agent_narrative.rstrip() + "\n\n" + "\n\n".join(fence_lines)
+                    print(f"🤖 [AMA-AGENT-{request_id}] Injected {len(fence_lines)} chart fences into narrative")
+
             print(f"🤖 [AMA-AGENT-{request_id}] Agent done: narrative={len(agent_narrative)} chars, "
                   f"charts={len(charts)}, uids={len(uids)}")
 
@@ -373,12 +388,20 @@ def process_ama_agent(
                         .replace("{question}", question)
                         .replace("{combined_analysis}", combined_analysis)
                     )
-                    # Instruct synthesis to preserve placeholders
+                    # Instruct synthesis to place chart markers at relevant positions
                     synthesis_prompt += (
                         "\n\nIMPORTANT: The text contains {{CHART_N}} markers "
-                        "(e.g. {{CHART_0}}, {{CHART_1}}). You MUST preserve "
-                        "every marker exactly as-is in your output. Do not "
-                        "remove, rename, or reformat them."
+                        "(e.g. {{CHART_0}}, {{CHART_1}}). These represent "
+                        "inline charts. You MUST:\n"
+                        "1. Preserve every marker exactly as-is (do not remove, "
+                        "rename, or reformat them).\n"
+                        "2. Place each marker immediately after the paragraph "
+                        "that discusses the data it visualises. If a marker is "
+                        "at the end of the text but relates to an earlier "
+                        "section, move it there.\n"
+                        "3. Never merge or reorder markers relative to each "
+                        "other unless their surrounding context clearly calls "
+                        "for it."
                     )
                     if "CMRS Guidelines" in answer_styles:
                         synthesis_prompt = (
