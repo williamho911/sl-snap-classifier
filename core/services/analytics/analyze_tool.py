@@ -96,23 +96,32 @@ class AnalyzeCommentsTool(Tool):
     }
     output_type = "string"
 
-    def __init__(self, filters: Dict[str, Any], model_alias: str = "Fast", **kwargs):
+    def __init__(self, filters: Dict[str, Any], model_alias: str = "Fast", engine=None, **kwargs):
         super().__init__(**kwargs)
         self._filters = filters
         self._model_alias = model_alias
         self._cte_sql, self._cte_params = _build_cte_sql(filters)
-        self._engine = create_engine(
+        self._owns_engine = engine is None
+        self._engine = engine or create_engine(
             _build_sync_database_url(),
             pool_size=1,
             max_overflow=0,
             pool_pre_ping=True,
         )
         self._collected_uids: List[str] = []
+        self._invocation_count = 0
 
     def forward(self, question: str) -> str:
         """Run deep chunked analysis over the full filtered dataset."""
         if not question or not question.strip():
             return "Error: question cannot be empty."
+
+        self._invocation_count += 1
+        if self._invocation_count > 1:
+            return (
+                "analyze_comments can only be called once per query to manage costs. "
+                "Please use the results from the previous call."
+            )
 
         question = question.strip()
 
@@ -190,13 +199,14 @@ class AnalyzeCommentsTool(Tool):
             "FROM filtered_comments "
             "WHERE comment_message IS NOT NULL AND comment_message != '' "
             "ORDER BY comment_date DESC "
-            f"LIMIT {_MAX_COMMENTS}"
+            "LIMIT :max_comments"
         )
+        params = {**self._cte_params, "max_comments": _MAX_COMMENTS}
         try:
             with self._engine.connect() as conn:
                 conn.execute(text("SET TRANSACTION READ ONLY"))
                 conn.execute(text("SET statement_timeout = '30s'"))
-                result = conn.execute(text(fetch_sql), self._cte_params)
+                result = conn.execute(text(fetch_sql), params)
                 return result.fetchall()
         except Exception as e:
             logger.warning(f"Failed to fetch comments for analysis: {e}")
@@ -208,6 +218,6 @@ class AnalyzeCommentsTool(Tool):
         return list(dict.fromkeys(self._collected_uids))
 
     def cleanup(self):
-        """Dispose of the engine when done."""
-        if self._engine:
+        """Dispose of the engine when done (only if we created it)."""
+        if self._engine and self._owns_engine:
             self._engine.dispose()

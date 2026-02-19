@@ -183,11 +183,12 @@ class AnalyticsSQLTool(Tool):
     }
     output_type = "string"
 
-    def __init__(self, filters: Dict[str, Any], **kwargs):
+    def __init__(self, filters: Dict[str, Any], engine=None, **kwargs):
         super().__init__(**kwargs)
         self._filters = filters
         self._cte_sql, self._cte_params = _build_cte_sql(filters)
-        self._engine = create_engine(
+        self._owns_engine = engine is None
+        self._engine = engine or create_engine(
             _build_sync_database_url(),
             pool_size=1,
             max_overflow=0,
@@ -264,17 +265,18 @@ class AnalyticsSQLTool(Tool):
             return self.collected_uids[:limit]
         # Fallback: run a quick query to grab UIDs from filtered data
         try:
-            sample_sql = self._cte_sql + f"SELECT uid FROM filtered_comments WHERE uid IS NOT NULL LIMIT {limit}"
+            sample_sql = self._cte_sql + "SELECT uid FROM filtered_comments WHERE uid IS NOT NULL LIMIT :uid_limit"
+            params = {**self._cte_params, "uid_limit": limit}
             with self._engine.connect() as conn:
                 conn.execute(text("SET TRANSACTION READ ONLY"))
                 conn.execute(text("SET statement_timeout = '10s'"))
-                result = conn.execute(text(sample_sql), self._cte_params)
+                result = conn.execute(text(sample_sql), params)
                 return [str(row[0]) for row in result.fetchall()]
         except Exception as e:
             logger.warning(f"Failed to fetch sample UIDs: {e}")
             return []
 
     def cleanup(self):
-        """Dispose of the engine when done."""
-        if self._engine:
+        """Dispose of the engine when done (only if we created it)."""
+        if self._engine and self._owns_engine:
             self._engine.dispose()

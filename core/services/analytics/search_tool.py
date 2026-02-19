@@ -21,6 +21,17 @@ logger = logging.getLogger(__name__)
 _DEFAULT_LIMIT = 50
 _MAX_LIMIT = 200
 
+# Column selection for search results — defined at module level so it is
+# not recreated on every forward() call.
+_SELECT_COLS = (
+    "SELECT uid, "
+    "COALESCE(sentiment_classification->0->>'main_sentiment', "
+    "  sentiment_classification->>'main_sentiment') AS sentiment, "
+    "comment_date::date AS date, "
+    "LEFT(comment_message, 500) AS comment "
+    "FROM filtered_comments "
+)
+
 
 class SearchCommentsTool(Tool):
     """Search customer comments by topic using full-text search.
@@ -58,11 +69,12 @@ class SearchCommentsTool(Tool):
     }
     output_type = "string"
 
-    def __init__(self, filters: Dict[str, Any], **kwargs):
+    def __init__(self, filters: Dict[str, Any], engine=None, **kwargs):
         super().__init__(**kwargs)
         self._filters = filters
         self._cte_sql, self._cte_params = _build_cte_sql(filters)
-        self._engine = create_engine(
+        self._owns_engine = engine is None
+        self._engine = engine or create_engine(
             _build_sync_database_url(),
             pool_size=1,
             max_overflow=0,
@@ -82,15 +94,6 @@ class SearchCommentsTool(Tool):
             with self._engine.connect() as conn:
                 conn.execute(text("SET TRANSACTION READ ONLY"))
                 conn.execute(text("SET statement_timeout = '30s'"))
-
-                _SELECT_COLS = (
-                    "SELECT uid, "
-                    "COALESCE(sentiment_classification->0->>'main_sentiment', "
-                    "  sentiment_classification->>'main_sentiment') AS sentiment, "
-                    "comment_date::date AS date, "
-                    "LEFT(comment_message, 500) AS comment "
-                    "FROM filtered_comments "
-                )
 
                 # Phase 1: combined full-text (simple config for multilingual)
                 # + ILIKE to catch Chinese and partial matches in one pass
@@ -150,6 +153,6 @@ class SearchCommentsTool(Tool):
         return list(dict.fromkeys(self._collected_uids))
 
     def cleanup(self):
-        """Dispose of the engine when done."""
-        if self._engine:
+        """Dispose of the engine when done (only if we created it)."""
+        if self._engine and self._owns_engine:
             self._engine.dispose()

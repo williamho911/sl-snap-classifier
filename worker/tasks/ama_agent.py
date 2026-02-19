@@ -22,6 +22,22 @@ from worker import celery_app
 logger = logging.getLogger(__name__)
 
 
+def _sync_run(coro):
+    """Run an async coroutine synchronously in a fresh event loop.
+
+    Celery workers are synchronous, so we need a helper to bridge into
+    async code (e.g. Redis stream manager calls).  This replaces the
+    repeated new_event_loop / set_event_loop / run_until_complete / close
+    pattern used throughout the task.
+    """
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        return loop.run_until_complete(coro)
+    finally:
+        loop.close()
+
+
 @celery_app.task(bind=True, name="process_ama_agent",
                  soft_time_limit=300, time_limit=330)  # 5-min soft + 30s grace
 def process_ama_agent(
@@ -66,23 +82,18 @@ def process_ama_agent(
         stream_manager = RedisStreamManager()
 
         # Set status to processing
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        try:
-            existing_status = loop.run_until_complete(stream_manager.get_query_status(query_id))
-            if existing_status and existing_status.get("status") in ["processing", "completed"]:
-                print(f"⚠️ [AMA-AGENT-{request_id}] Task {query_id} already {existing_status.get('status')}, skipping")
-                return {"status": "skipped"}
+        existing_status = _sync_run(stream_manager.get_query_status(query_id))
+        if existing_status and existing_status.get("status") in ["processing", "completed"]:
+            print(f"⚠️ [AMA-AGENT-{request_id}] Task {query_id} already {existing_status.get('status')}, skipping")
+            return {"status": "skipped"}
 
-            loop.run_until_complete(
-                stream_manager.set_query_status(
-                    query_id, "processing",
-                    task_id=self.request.id,
-                    created_at=start_time,
-                )
+        _sync_run(
+            stream_manager.set_query_status(
+                query_id, "processing",
+                task_id=self.request.id,
+                created_at=start_time,
             )
-        finally:
-            loop.close()
+        )
 
         # Publish initial status (frontend shows "Thinking..." before this arrives)
         stream_manager.publish_message(query_id, "segment_progress", "Thinking...")
@@ -180,10 +191,17 @@ def process_ama_agent(
             service = AnalyticsAgentService()
 
             def on_step(status_text: str):
-                # Check cancellation on each agent step
+                # Check cancellation on each agent step.
+                # We raise KeyboardInterrupt (a BaseException) rather than
+                # InterruptedError (an Exception) because smolagents wraps
+                # all Exception subclasses raised inside tool execution into
+                # AgentToolExecutionError and continues iterating.
+                # KeyboardInterrupt is not caught by ``except Exception``
+                # anywhere in smolagents, so it propagates cleanly to the
+                # outer try/except in this Celery task.
                 if stream_manager.is_cancelled(query_id):
                     print(f"🛑 [AMA-AGENT-{request_id}] Cancelled during agent step")
-                    raise InterruptedError("Query cancelled by user")
+                    raise KeyboardInterrupt("Query cancelled by user")
                 stream_manager.publish_message(query_id, "segment_progress", status_text)
 
             # Check if cancelled before starting agent
@@ -203,6 +221,19 @@ def process_ama_agent(
             agent_narrative = result.get("narrative", "")
             charts = result.get("charts", [])
             uids = result.get("uids", [])
+
+            # Safety net: if _parse_result fell through to fallback and the
+            # narrative is actually raw JSON with nested narrative/charts,
+            # extract them here so we don't leak JSON to the user.
+            if not charts and agent_narrative.lstrip().startswith(("{", "[")):
+                try:
+                    maybe_json = json.loads(agent_narrative)
+                    if isinstance(maybe_json, dict) and "narrative" in maybe_json:
+                        logger.warning("Agent narrative contained raw JSON — extracting nested fields")
+                        agent_narrative = maybe_json.get("narrative", agent_narrative)
+                        charts = maybe_json.get("charts", [])
+                except (json.JSONDecodeError, TypeError):
+                    pass
 
             print(f"🤖 [AMA-AGENT-{request_id}] Agent done: narrative={len(agent_narrative)} chars, "
                   f"charts={len(charts)}, uids={len(uids)}")
@@ -273,19 +304,17 @@ def process_ama_agent(
         total_time = time.time() - start_time
         print(f"✅ [AMA-AGENT-{request_id}] Completed in {total_time:.2f}s")
 
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        try:
-            loop.run_until_complete(
-                stream_manager.set_query_status(
-                    query_id, "completed",
-                    total_time=total_time,
-                    created_at=time.time(),
-                )
+        _sync_run(
+            stream_manager.set_query_status(
+                query_id, "completed",
+                total_time=total_time,
+                created_at=time.time(),
             )
-        finally:
-            loop.close()
+        )
 
+        # Buffer delay to ensure all SSE answer chunks are delivered before
+        # the stream closes — matches the pattern in analytics.py.
+        time.sleep(3.0)
         stream_manager.publish_message(query_id, "complete", "Processing completed")
 
         # ── Save to chat history ─────────────────────────────────────────
@@ -294,27 +323,22 @@ def process_ama_agent(
                 from core.services.chat_service import ChatService
                 chat_service = ChatService()
 
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                try:
-                    message_id = loop.run_until_complete(
-                        chat_service.add_message(
-                            chat_id=chat_id,
-                            role="assistant",
-                            content=final_answer,
-                            sequence=message_sequence,
-                            metadata={
-                                "model": model,
-                                "processing_time": total_time,
-                                "charts": charts,
-                                "related_data": raw_data_items,
-                                "message_type": "final_answer_with_related_data" if raw_data_items else "ama_agent",
-                            },
-                        )
+                message_id = _sync_run(
+                    chat_service.add_message(
+                        chat_id=chat_id,
+                        role="assistant",
+                        content=final_answer,
+                        sequence=message_sequence,
+                        metadata={
+                            "model": model,
+                            "processing_time": total_time,
+                            "charts": charts,
+                            "related_data": raw_data_items,
+                            "message_type": "final_answer_with_related_data" if raw_data_items else "ama_agent",
+                        },
                     )
-                    print(f"💾 [AMA-AGENT-{request_id}] Saved message {message_id} to chat {chat_id}")
-                finally:
-                    loop.close()
+                )
+                print(f"💾 [AMA-AGENT-{request_id}] Saved message {message_id} to chat {chat_id}")
             except Exception as chat_error:
                 print(f"⚠️ [AMA-AGENT-{request_id}] Failed to save chat message: {chat_error}")
                 traceback.print_exc()
@@ -326,6 +350,20 @@ def process_ama_agent(
             "chart_count": len(charts),
             "uid_count": len(uids),
         }
+
+    except KeyboardInterrupt:
+        # Raised by the on_step callback when the user cancels the query.
+        # KeyboardInterrupt is used instead of a regular Exception subclass
+        # because smolagents catches all Exceptions during tool execution
+        # and converts them to AgentToolExecutionError (continuing iteration).
+        print(f"🛑 [AMA-AGENT-{request_id}] Query cancelled by user")
+        try:
+            from core.services.redis_stream_manager import RedisStreamManager
+            stream_manager = RedisStreamManager()
+            stream_manager.publish_message(query_id, "complete", "Query cancelled")
+        except Exception:
+            pass
+        return {"status": "cancelled"}
 
     except SoftTimeLimitExceeded:
         print(f"⏰ [AMA-AGENT-{request_id}] Hit 5-minute timeout")
@@ -355,14 +393,9 @@ def process_ama_agent(
             stream_manager.publish_message(query_id, "answer_chunk", error_msg)
             stream_manager.publish_message(query_id, "complete", error_msg)
 
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            try:
-                loop.run_until_complete(
-                    stream_manager.set_query_status(query_id, "error", error=str(e))
-                )
-            finally:
-                loop.close()
+            _sync_run(
+                stream_manager.set_query_status(query_id, "error", error=str(e))
+            )
         except Exception:
             pass
 

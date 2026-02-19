@@ -334,6 +334,25 @@ class TestAnalyzeCommentsTool:
         # Should handle gracefully, not crash
         assert "Error in segment" in result or "segments" in result
 
+    @patch("core.services.analytics.analyze_tool._analyze_one_chunk")
+    def test_rate_limit_second_call(self, mock_analyze_chunk):
+        """analyze_comments should only allow one invocation per agent run."""
+        tool, engine, conn = self._make_tool()
+
+        rows = [(f"uid{i}", "Positive", f"comment {i}") for i in range(5)]
+        conn.execute.side_effect = [None, None, _make_db_result(
+            ["uid", "sentiment", "comment"], rows
+        )]
+        mock_analyze_chunk.return_value = "Analysis result"
+
+        # First call should succeed
+        result1 = tool.forward("What are the themes?")
+        assert "Analysis result" in result1 or "comments" in result1
+
+        # Second call should be rate-limited
+        result2 = tool.forward("What else?")
+        assert "can only be called once" in result2
+
     def test_chunk_size_is_400(self):
         """Regression: chunk size must match old RAG pipeline (~400 rows)."""
         from core.services.analytics.analyze_tool import _CHUNK_SIZE
@@ -437,12 +456,13 @@ class TestBuildCteSQL:
 class TestAgentServiceRunAgent:
     """Tests for AnalyticsAgentService.run_agent()."""
 
+    @patch("core.services.analytics.agent_service.create_engine")
     @patch("core.services.analytics.agent_service.AnalyzeCommentsTool")
     @patch("core.services.analytics.agent_service.SearchCommentsTool")
     @patch("core.services.analytics.agent_service.AnalyticsSQLTool")
     @patch("core.services.analytics.agent_service.RotatingKeyLiteLLMModel")
     @patch("core.services.analytics.agent_service.ToolCallingAgent")
-    def test_creates_all_three_tools(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze):
+    def test_creates_all_three_tools(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze, MockCreateEngine):
         MockAgent.return_value.run.return_value = {"narrative": "test", "charts": []}
         MockSQL.return_value.fetch_sample_uids.return_value = []
         MockSearch.return_value.collected_uids = []
@@ -452,16 +472,18 @@ class TestAgentServiceRunAgent:
         service = AnalyticsAgentService()
         service.run_agent(question="test", filters=SAMPLE_FILTERS)
 
-        MockSQL.assert_called_once_with(filters=SAMPLE_FILTERS)
-        MockSearch.assert_called_once_with(filters=SAMPLE_FILTERS)
-        MockAnalyze.assert_called_once_with(filters=SAMPLE_FILTERS, model_alias="Fast")
+        shared_engine = MockCreateEngine.return_value
+        MockSQL.assert_called_once_with(filters=SAMPLE_FILTERS, engine=shared_engine)
+        MockSearch.assert_called_once_with(filters=SAMPLE_FILTERS, engine=shared_engine)
+        MockAnalyze.assert_called_once_with(filters=SAMPLE_FILTERS, model_alias="Fast", engine=shared_engine)
 
+    @patch("core.services.analytics.agent_service.create_engine")
     @patch("core.services.analytics.agent_service.AnalyzeCommentsTool")
     @patch("core.services.analytics.agent_service.SearchCommentsTool")
     @patch("core.services.analytics.agent_service.AnalyticsSQLTool")
     @patch("core.services.analytics.agent_service.RotatingKeyLiteLLMModel")
     @patch("core.services.analytics.agent_service.ToolCallingAgent")
-    def test_passes_all_tools_to_agent(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze):
+    def test_passes_all_tools_to_agent(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze, MockCreateEngine):
         MockAgent.return_value.run.return_value = {"narrative": "test", "charts": []}
         sql_inst = MockSQL.return_value
         search_inst = MockSearch.return_value
@@ -485,12 +507,13 @@ class TestAgentServiceRunAgent:
         tool_names = [getattr(t, "name", None) for t in tools]
         assert "think" in tool_names
 
+    @patch("core.services.analytics.agent_service.create_engine")
     @patch("core.services.analytics.agent_service.AnalyzeCommentsTool")
     @patch("core.services.analytics.agent_service.SearchCommentsTool")
     @patch("core.services.analytics.agent_service.AnalyticsSQLTool")
     @patch("core.services.analytics.agent_service.RotatingKeyLiteLLMModel")
     @patch("core.services.analytics.agent_service.ToolCallingAgent")
-    def test_charts_enabled_prompt(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze):
+    def test_charts_enabled_prompt(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze, MockCreateEngine):
         MockAgent.return_value.run.return_value = {"narrative": "test", "charts": []}
         MockSQL.return_value.fetch_sample_uids.return_value = []
         MockSearch.return_value.collected_uids = []
@@ -505,12 +528,13 @@ class TestAgentServiceRunAgent:
         instructions = MockAgent.call_args.kwargs.get("instructions", "")
         assert "charts enabled" in instructions.lower() or "include chart data" in instructions.lower()
 
+    @patch("core.services.analytics.agent_service.create_engine")
     @patch("core.services.analytics.agent_service.AnalyzeCommentsTool")
     @patch("core.services.analytics.agent_service.SearchCommentsTool")
     @patch("core.services.analytics.agent_service.AnalyticsSQLTool")
     @patch("core.services.analytics.agent_service.RotatingKeyLiteLLMModel")
     @patch("core.services.analytics.agent_service.ToolCallingAgent")
-    def test_charts_disabled_prompt(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze):
+    def test_charts_disabled_prompt(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze, MockCreateEngine):
         MockAgent.return_value.run.return_value = {"narrative": "test", "charts": []}
         MockSQL.return_value.fetch_sample_uids.return_value = []
         MockSearch.return_value.collected_uids = []
@@ -525,12 +549,13 @@ class TestAgentServiceRunAgent:
         instructions = MockAgent.call_args.kwargs.get("instructions", "")
         assert "focus on narrative" in instructions.lower() or "only include charts if" in instructions.lower()
 
+    @patch("core.services.analytics.agent_service.create_engine")
     @patch("core.services.analytics.agent_service.AnalyzeCommentsTool")
     @patch("core.services.analytics.agent_service.SearchCommentsTool")
     @patch("core.services.analytics.agent_service.AnalyticsSQLTool")
     @patch("core.services.analytics.agent_service.RotatingKeyLiteLLMModel")
     @patch("core.services.analytics.agent_service.ToolCallingAgent")
-    def test_merges_uids_from_all_tools(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze):
+    def test_merges_uids_from_all_tools(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze, MockCreateEngine):
         MockAgent.return_value.run.return_value = {"narrative": "test", "charts": []}
         MockSQL.return_value.fetch_sample_uids.return_value = ["uid1", "uid2"]
         MockSearch.return_value.collected_uids = ["uid3", "uid2"]  # uid2 is duplicate
@@ -544,12 +569,13 @@ class TestAgentServiceRunAgent:
         # Should be deduplicated, order preserved
         assert uids == ["uid1", "uid2", "uid3", "uid4"]
 
+    @patch("core.services.analytics.agent_service.create_engine")
     @patch("core.services.analytics.agent_service.AnalyzeCommentsTool")
     @patch("core.services.analytics.agent_service.SearchCommentsTool")
     @patch("core.services.analytics.agent_service.AnalyticsSQLTool")
     @patch("core.services.analytics.agent_service.RotatingKeyLiteLLMModel")
     @patch("core.services.analytics.agent_service.ToolCallingAgent")
-    def test_cleanup_called_on_success(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze):
+    def test_cleanup_called_on_success(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze, MockCreateEngine):
         MockAgent.return_value.run.return_value = {"narrative": "test", "charts": []}
         MockSQL.return_value.fetch_sample_uids.return_value = []
         MockSearch.return_value.collected_uids = []
@@ -562,13 +588,16 @@ class TestAgentServiceRunAgent:
         MockSQL.return_value.cleanup.assert_called_once()
         MockSearch.return_value.cleanup.assert_called_once()
         MockAnalyze.return_value.cleanup.assert_called_once()
+        # Shared engine should also be disposed
+        MockCreateEngine.return_value.dispose.assert_called_once()
 
+    @patch("core.services.analytics.agent_service.create_engine")
     @patch("core.services.analytics.agent_service.AnalyzeCommentsTool")
     @patch("core.services.analytics.agent_service.SearchCommentsTool")
     @patch("core.services.analytics.agent_service.AnalyticsSQLTool")
     @patch("core.services.analytics.agent_service.RotatingKeyLiteLLMModel")
     @patch("core.services.analytics.agent_service.ToolCallingAgent")
-    def test_cleanup_called_on_error(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze):
+    def test_cleanup_called_on_error(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze, MockCreateEngine):
         MockAgent.return_value.run.side_effect = RuntimeError("Agent crashed")
         MockSQL.return_value.fetch_sample_uids.return_value = []
         MockSearch.return_value.collected_uids = []
@@ -585,12 +614,13 @@ class TestAgentServiceRunAgent:
         MockSearch.return_value.cleanup.assert_called_once()
         MockAnalyze.return_value.cleanup.assert_called_once()
 
+    @patch("core.services.analytics.agent_service.create_engine")
     @patch("core.services.analytics.agent_service.AnalyzeCommentsTool")
     @patch("core.services.analytics.agent_service.SearchCommentsTool")
     @patch("core.services.analytics.agent_service.AnalyticsSQLTool")
     @patch("core.services.analytics.agent_service.RotatingKeyLiteLLMModel")
     @patch("core.services.analytics.agent_service.ToolCallingAgent")
-    def test_parses_dict_result(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze):
+    def test_parses_dict_result(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze, MockCreateEngine):
         MockAgent.return_value.run.return_value = {
             "narrative": "## Analysis\nFound 42 mentions.",
             "charts": [{"title": "Sentiment", "type": "pie", "data": {"labels": ["Pos"], "data": [42]}}],
@@ -607,12 +637,13 @@ class TestAgentServiceRunAgent:
         assert len(result["charts"]) == 1
         assert result["charts"][0]["title"] == "Sentiment"
 
+    @patch("core.services.analytics.agent_service.create_engine")
     @patch("core.services.analytics.agent_service.AnalyzeCommentsTool")
     @patch("core.services.analytics.agent_service.SearchCommentsTool")
     @patch("core.services.analytics.agent_service.AnalyticsSQLTool")
     @patch("core.services.analytics.agent_service.RotatingKeyLiteLLMModel")
     @patch("core.services.analytics.agent_service.ToolCallingAgent")
-    def test_parses_json_string_result(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze):
+    def test_parses_json_string_result(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze, MockCreateEngine):
         MockAgent.return_value.run.return_value = json.dumps({
             "narrative": "Found 10 results.",
             "charts": [],
@@ -627,12 +658,13 @@ class TestAgentServiceRunAgent:
 
         assert "Found 10 results" in result["narrative"]
 
+    @patch("core.services.analytics.agent_service.create_engine")
     @patch("core.services.analytics.agent_service.AnalyzeCommentsTool")
     @patch("core.services.analytics.agent_service.SearchCommentsTool")
     @patch("core.services.analytics.agent_service.AnalyticsSQLTool")
     @patch("core.services.analytics.agent_service.RotatingKeyLiteLLMModel")
     @patch("core.services.analytics.agent_service.ToolCallingAgent")
-    def test_plain_text_fallback(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze):
+    def test_plain_text_fallback(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze, MockCreateEngine):
         """When agent returns plain text (not JSON), it becomes the narrative."""
         MockAgent.return_value.run.return_value = "Just a plain text answer."
         MockSQL.return_value.fetch_sample_uids.return_value = []
@@ -646,12 +678,13 @@ class TestAgentServiceRunAgent:
         assert result["narrative"] == "Just a plain text answer."
         assert result["charts"] == []
 
+    @patch("core.services.analytics.agent_service.create_engine")
     @patch("core.services.analytics.agent_service.AnalyzeCommentsTool")
     @patch("core.services.analytics.agent_service.SearchCommentsTool")
     @patch("core.services.analytics.agent_service.AnalyticsSQLTool")
     @patch("core.services.analytics.agent_service.RotatingKeyLiteLLMModel")
     @patch("core.services.analytics.agent_service.ToolCallingAgent")
-    def test_prompt_contains_multilingual_instructions(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze):
+    def test_prompt_contains_multilingual_instructions(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze, MockCreateEngine):
         """Regression: prompt must include Chinese search instructions."""
         MockAgent.return_value.run.return_value = {"narrative": "test", "charts": []}
         MockSQL.return_value.fetch_sample_uids.return_value = []
@@ -666,12 +699,13 @@ class TestAgentServiceRunAgent:
         assert "Chinese" in instructions or "Cantonese" in instructions
         assert "信用" in instructions or "multilingual" in instructions.lower()
 
+    @patch("core.services.analytics.agent_service.create_engine")
     @patch("core.services.analytics.agent_service.AnalyzeCommentsTool")
     @patch("core.services.analytics.agent_service.SearchCommentsTool")
     @patch("core.services.analytics.agent_service.AnalyticsSQLTool")
     @patch("core.services.analytics.agent_service.RotatingKeyLiteLLMModel")
     @patch("core.services.analytics.agent_service.ToolCallingAgent")
-    def test_prompt_uses_final_answer(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze):
+    def test_prompt_uses_final_answer(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze, MockCreateEngine):
         """Regression: prompt must instruct agent to use final_answer(), not print JSON."""
         MockAgent.return_value.run.return_value = {"narrative": "test", "charts": []}
         MockSQL.return_value.fetch_sample_uids.return_value = []
@@ -686,12 +720,13 @@ class TestAgentServiceRunAgent:
         assert "final_answer" in instructions
         assert "Do NOT print JSON" in instructions or "Do NOT print" in instructions
 
+    @patch("core.services.analytics.agent_service.create_engine")
     @patch("core.services.analytics.agent_service.AnalyzeCommentsTool")
     @patch("core.services.analytics.agent_service.SearchCommentsTool")
     @patch("core.services.analytics.agent_service.AnalyticsSQLTool")
     @patch("core.services.analytics.agent_service.RotatingKeyLiteLLMModel")
     @patch("core.services.analytics.agent_service.ToolCallingAgent")
-    def test_prompt_describes_all_three_tools(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze):
+    def test_prompt_describes_all_three_tools(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze, MockCreateEngine):
         MockAgent.return_value.run.return_value = {"narrative": "test", "charts": []}
         MockSQL.return_value.fetch_sample_uids.return_value = []
         MockSearch.return_value.collected_uids = []
@@ -706,12 +741,13 @@ class TestAgentServiceRunAgent:
         assert "search_comments" in instructions
         assert "analyze_comments" in instructions
 
+    @patch("core.services.analytics.agent_service.create_engine")
     @patch("core.services.analytics.agent_service.AnalyzeCommentsTool")
     @patch("core.services.analytics.agent_service.SearchCommentsTool")
     @patch("core.services.analytics.agent_service.AnalyticsSQLTool")
     @patch("core.services.analytics.agent_service.RotatingKeyLiteLLMModel")
     @patch("core.services.analytics.agent_service.ToolCallingAgent")
-    def test_history_included_in_prompt(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze):
+    def test_history_included_in_prompt(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze, MockCreateEngine):
         MockAgent.return_value.run.return_value = {"narrative": "test", "charts": []}
         MockSQL.return_value.fetch_sample_uids.return_value = []
         MockSearch.return_value.collected_uids = []
@@ -1024,6 +1060,116 @@ class TestProcessAmaAgent:
 
 
 # ============================================================================
+# 6b. Celery Task Edge Cases
+# ============================================================================
+
+class TestProcessAmaAgentEdgeCases:
+    """Edge-case tests for the AMA agent Celery task."""
+
+    def _get_task(self):
+        from worker.tasks.ama_agent import process_ama_agent
+        process_ama_agent.request.id = "task-12345678"
+        return process_ama_agent.run
+
+    @patch("worker.tasks.ama_agent.time")
+    @patch("worker.tasks.ama_agent.asyncio")
+    @patch("core.services.analytics.agent_service.AnalyticsAgentService")
+    @patch("core.services.redis_stream_manager.RedisStreamManager")
+    def test_soft_time_limit_exceeded_publishes_error_and_complete(
+        self, MockRedis, MockService, mock_asyncio, mock_time
+    ):
+        """When SoftTimeLimitExceeded is raised, the task must publish
+        an error message to the SSE stream and a complete event."""
+        mock_time.time.side_effect = [100.0]
+        mock_time.sleep = MagicMock()
+
+        mock_loop = MagicMock()
+        mock_asyncio.new_event_loop.return_value = mock_loop
+        # First call: get_query_status → None (not yet processing)
+        # Second call: set_query_status → None
+        mock_loop.run_until_complete.side_effect = [None, None]
+
+        stream_mgr = MockRedis.return_value
+        stream_mgr.is_cancelled.return_value = False
+
+        # Agent raises SoftTimeLimitExceeded during execution
+        from celery.exceptions import SoftTimeLimitExceeded
+        service_inst = MockService.return_value
+        service_inst.run_agent.side_effect = SoftTimeLimitExceeded()
+
+        run = self._get_task()
+
+        result = run(
+            query_id="q-timeout",
+            question="Complex query that times out",
+            filters=SAMPLE_FILTERS,
+            model="Fast",
+        )
+
+        assert result["status"] == "timeout"
+
+        # Verify the expected SSE events were published
+        publish_calls = [c[0] for c in stream_mgr.publish_message.call_args_list]
+        event_types = [c[1] for c in publish_calls]
+
+        # Must include the error-path events
+        assert "raw_data_complete" in event_types
+        assert "answer_start" in event_types
+        assert "answer_chunk" in event_types
+        assert "complete" in event_types
+
+        # Verify the timeout message content
+        answer_chunks = [c for c in publish_calls if c[1] == "answer_chunk"]
+        assert len(answer_chunks) >= 1
+        timeout_text = answer_chunks[0][2]
+        assert "5-minute limit" in timeout_text or "too long" in timeout_text
+
+        # Complete event should also be published
+        complete_events = [c for c in publish_calls if c[1] == "complete"]
+        assert len(complete_events) >= 1
+
+    @patch("worker.tasks.ama_agent.time")
+    @patch("worker.tasks.ama_agent.asyncio")
+    @patch("core.services.analytics.agent_service.AnalyticsAgentService")
+    @patch("core.services.redis_stream_manager.RedisStreamManager")
+    def test_keyboard_interrupt_cancellation(
+        self, MockRedis, MockService, mock_asyncio, mock_time
+    ):
+        """When KeyboardInterrupt is raised (user cancellation), the task
+        must publish a complete event and return cancelled status."""
+        mock_time.time.side_effect = [100.0]
+        mock_time.sleep = MagicMock()
+
+        mock_loop = MagicMock()
+        mock_asyncio.new_event_loop.return_value = mock_loop
+        mock_loop.run_until_complete.side_effect = [None, None]
+
+        stream_mgr = MockRedis.return_value
+        stream_mgr.is_cancelled.return_value = False
+
+        # Agent raises KeyboardInterrupt (simulating user cancellation via step callback)
+        service_inst = MockService.return_value
+        service_inst.run_agent.side_effect = KeyboardInterrupt("Query cancelled by user")
+
+        run = self._get_task()
+
+        result = run(
+            query_id="q-cancel",
+            question="Query that gets cancelled",
+            filters=SAMPLE_FILTERS,
+            model="Fast",
+        )
+
+        assert result["status"] == "cancelled"
+
+        # Verify complete event was published
+        publish_calls = [c[0] for c in stream_mgr.publish_message.call_args_list]
+        complete_events = [c for c in publish_calls if c[1] == "complete"]
+        assert len(complete_events) >= 1
+        assert "cancelled" in complete_events[0][2].lower()
+
+
+# ============================================================================
 # 7. Synthesis Prompt Tests
 # ============================================================================
 
@@ -1246,6 +1392,117 @@ class TestAnalyzeOneChunk:
         )
 
         assert "Error in segment 3" in result
+
+
+# ============================================================================
+# 13b. _describe_step() Helper Tests
+# ============================================================================
+
+class TestDescribeStep:
+    """Tests for the _describe_step() helper in agent_service."""
+
+    def _make_step(self, step_number=1, tool_calls=None, model_output=None):
+        """Create an ActionStep-like object for testing."""
+        from smolagents.memory import ActionStep, Timing
+        return ActionStep(
+            step_number=step_number,
+            timing=Timing(start_time=0.0),
+            tool_calls=tool_calls,
+            model_output=model_output,
+        )
+
+    def _make_tool_call(self, name="sql_query"):
+        from smolagents.memory import ToolCall
+        return ToolCall(name=name, arguments={}, id="tc-1")
+
+    def test_tool_call_returns_label(self):
+        """When step has tool_calls, returns the mapped tool label."""
+        from core.services.analytics.agent_service import _describe_step
+        step = self._make_step(tool_calls=[self._make_tool_call("sql_query")])
+        result = _describe_step(step)
+        assert result == "Running SQL query..."
+
+    def test_tool_call_search(self):
+        from core.services.analytics.agent_service import _describe_step
+        step = self._make_step(tool_calls=[self._make_tool_call("search_comments")])
+        result = _describe_step(step)
+        assert result == "Searching comments..."
+
+    def test_tool_call_analyze(self):
+        from core.services.analytics.agent_service import _describe_step
+        step = self._make_step(tool_calls=[self._make_tool_call("analyze_comments")])
+        result = _describe_step(step)
+        assert result == "Analyzing comments..."
+
+    def test_tool_call_unknown_tool(self):
+        from core.services.analytics.agent_service import _describe_step
+        step = self._make_step(tool_calls=[self._make_tool_call("custom_tool")])
+        result = _describe_step(step)
+        assert result == "Using custom_tool..."
+
+    def test_model_output_returns_first_meaningful_line(self):
+        """When step has model_output (no tool_calls), returns the first meaningful line."""
+        from core.services.analytics.agent_service import _describe_step
+        step = self._make_step(model_output="I need to check the sentiment distribution.\nLet me query the data.")
+        result = _describe_step(step)
+        assert result == "I need to check the sentiment distribution."
+
+    def test_model_output_skips_code_lines(self):
+        from core.services.analytics.agent_service import _describe_step
+        step = self._make_step(model_output="```python\nimport foo\n```\nActual thinking here.")
+        result = _describe_step(step)
+        assert result == "Actual thinking here."
+
+    def test_model_output_skips_import_lines(self):
+        from core.services.analytics.agent_service import _describe_step
+        step = self._make_step(model_output="import pandas\nfrom foo import bar\nNow analyzing.")
+        result = _describe_step(step)
+        assert result == "Now analyzing."
+
+    def test_model_output_skips_comment_lines(self):
+        from core.services.analytics.agent_service import _describe_step
+        step = self._make_step(model_output="# This is a comment\nActual content here.")
+        result = _describe_step(step)
+        assert result == "Actual content here."
+
+    def test_fallback_when_no_tool_calls_or_model_output(self):
+        """When step has neither tool_calls nor model_output, returns the fallback."""
+        from core.services.analytics.agent_service import _describe_step
+        step = self._make_step(step_number=3)
+        result = _describe_step(step)
+        assert result == "Thinking (step 3)..."
+
+    def test_truncation_of_long_lines(self):
+        """Lines longer than 120 chars should be truncated to 117 + '...'."""
+        from core.services.analytics.agent_service import _describe_step
+        long_line = "A" * 200
+        step = self._make_step(model_output=long_line)
+        result = _describe_step(step)
+        assert len(result) == 120
+        assert result.endswith("...")
+        assert result == "A" * 117 + "..."
+
+    def test_short_line_not_truncated(self):
+        from core.services.analytics.agent_service import _describe_step
+        short_line = "A" * 120
+        step = self._make_step(model_output=short_line)
+        result = _describe_step(step)
+        assert result == short_line
+        assert len(result) == 120
+
+    def test_empty_model_output_falls_back(self):
+        from core.services.analytics.agent_service import _describe_step
+        step = self._make_step(step_number=5, model_output="")
+        result = _describe_step(step)
+        assert result == "Thinking (step 5)..."
+
+    def test_model_output_only_code_lines_falls_back(self):
+        """If model_output has only code/import lines, should fall through to fallback."""
+        from core.services.analytics.agent_service import _describe_step
+        step = self._make_step(step_number=7, model_output="```python\nimport os\n```")
+        result = _describe_step(step)
+        assert result == "Thinking (step 7)..."
+
 
     @patch("core.services.litellm_client.llm_completion")
     @patch("core.services.llm_utils.resolve_model_alias", return_value="gemini/gemini-2.5-flash")
