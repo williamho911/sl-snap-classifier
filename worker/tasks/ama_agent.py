@@ -388,12 +388,13 @@ def process_ama_agent(
                         .replace("{question}", question)
                         .replace("{combined_analysis}", combined_analysis)
                     )
-                    # Build a description of what each chart marker represents
+                    # Build a description of what each chart marker represents,
+                    # including its data so the LLM can match it to context.
                     chart_mapping_lines = []
                     for i, fence in enumerate(fence_strings):
-                        # Try to extract the title from the fence JSON
                         title = "Unknown chart"
                         chart_type = ""
+                        labels_str = ""
                         try:
                             import re as _re
                             inner = _re.search(r"```chart\s*\n(.*?)\n\s*```", fence, _re.DOTALL)
@@ -401,10 +402,19 @@ def process_ama_agent(
                                 obj = json.loads(inner.group(1).strip())
                                 title = obj.get("title", title)
                                 chart_type = f" ({obj.get('type', '')} chart)" if obj.get("type") else ""
+                                data = obj.get("data", {})
+                                labels = data.get("labels", [])
+                                values = data.get("data", [])
+                                if labels and values:
+                                    # Show labels with values, e.g. "Positive (52.3%): 1234"
+                                    pairs = [f"{l}: {v}" for l, v in zip(labels[:6], values[:6])]
+                                    labels_str = f" — data: {', '.join(pairs)}"
+                                    if len(labels) > 6:
+                                        labels_str += f" (+{len(labels) - 6} more)"
                         except (json.JSONDecodeError, TypeError, AttributeError):
                             pass
                         chart_mapping_lines.append(
-                            f"- {{{{CHART_{i}}}}}: \"{title}\"{chart_type}"
+                            f"- {{{{CHART_{i}}}}}: \"{title}\"{chart_type}{labels_str}"
                         )
                     chart_mapping = "\n".join(chart_mapping_lines)
 
