@@ -170,6 +170,28 @@ def is_query_cancelled(query_id: str) -> bool:
         return False
 
 
+def build_active_filters_context(filters: Dict[str, Any]) -> str:
+    """
+    Convert the filters dict into a human-readable string for the chat-only system prompt.
+    Matches the PoC's filter context pattern.
+    """
+    if not filters:
+        return ""
+
+    parts = []
+    for key, value in filters.items():
+        if value and key != "dataset":  # Skip dataset, it's implicit
+            if isinstance(value, list):
+                parts.append(f"- {key}: {', '.join(str(v) for v in value)}")
+            else:
+                parts.append(f"- {key}: {value}")
+
+    if not parts:
+        return ""
+
+    return "The user currently has these filters active:\n" + "\n".join(parts)
+
+
 @celery_app.task(bind=True, name="process_rag_with_celery")
 def process_rag_with_celery(
     self,
@@ -257,6 +279,105 @@ def process_rag_with_celery(
                 'requires_data': requires_data
             })
             stream_manager.publish_message(query_id, 'routing_info', routing_info)
+
+            # Chat-only branch: skip RAG pipeline for queries that don't need data
+            if not requires_data:
+                print(f"💬 [CELERY-{request_id}] Chat-only mode: requires_data=False, skipping RAG pipeline")
+
+                from core.services.ai_processing_service import CHAT_ONLY_SYSTEM_PROMPT_TEMPLATE
+                from core.services.litellm_client import llm_completion_stream
+
+                # Build system prompt with active filters context
+                active_filters_context = build_active_filters_context(filters)
+                system_prompt = CHAT_ONLY_SYSTEM_PROMPT_TEMPLATE.format(
+                    active_filters_context=active_filters_context
+                )
+
+                # Check for cancellation before calling LLM
+                if is_query_cancelled(query_id):
+                    print(f"🛑 [CELERY-{request_id}] Query {query_id} cancelled before chat-only LLM call")
+                    return {'status': 'cancelled', 'message': 'Query cancelled by user'}
+
+                # Stream the chat-only response
+                stream_manager.publish_message(query_id, 'answer_start', 'Generating response...')
+
+                final_answer = ""
+                try:
+                    for chunk in llm_completion_stream(
+                        model=active_model,
+                        prompt=question,
+                        system_prompt=system_prompt,
+                        chat_history=history,
+                        enable_thinking=False,
+                    ):
+                        if is_query_cancelled(query_id):
+                            print(f"🛑 [CELERY-{request_id}] Query {query_id} cancelled during chat-only streaming")
+                            stream_manager.publish_message(query_id, 'complete', 'Query was cancelled')
+                            return {'status': 'cancelled', 'message': 'Query cancelled during streaming'}
+
+                        final_answer += chunk
+                        stream_manager.publish_message(query_id, 'answer_chunk', chunk)
+
+                except Exception as e:
+                    print(f"⚠️ [CELERY-{request_id}] Chat-only LLM error: {e}")
+                    final_answer = "I'm sorry, I encountered an error generating a response. Please try again."
+                    stream_manager.publish_message(query_id, 'answer_chunk', final_answer)
+
+                # Send empty raw data (no related data for chat-only)
+                stream_manager.publish_message(query_id, 'raw_data_complete', json.dumps([]))
+
+                # Update query status to completed
+                total_time = time.time() - start_time
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                try:
+                    loop.run_until_complete(
+                        stream_manager.set_query_status(query_id, 'completed',
+                                                       total_time=total_time,
+                                                       created_at=time.time())
+                    )
+                finally:
+                    loop.close()
+
+                stream_manager.publish_message(query_id, 'complete', 'Chat-only response completed')
+
+                # Save to chat history if chat_id is provided
+                if chat_id and message_sequence and final_answer:
+                    try:
+                        from core.services.chat_service import ChatService
+                        chat_service = ChatService()
+
+                        loop = asyncio.new_event_loop()
+                        asyncio.set_event_loop(loop)
+                        try:
+                            message_id = loop.run_until_complete(
+                                chat_service.add_message(
+                                    chat_id=chat_id,
+                                    role='assistant',
+                                    content=final_answer,
+                                    sequence=message_sequence,
+                                    metadata={
+                                        'model': model,
+                                        'routed_model': active_model,
+                                        'processing_time': total_time,
+                                        'chat_only': True,
+                                        'message_type': 'text'
+                                    }
+                                )
+                            )
+                            print(f"💾 [CELERY-{request_id}] Saved chat-only assistant message {message_id} to chat {chat_id}")
+                        finally:
+                            loop.close()
+                    except Exception as chat_error:
+                        print(f"⚠️ [CELERY-{request_id}] Failed to save chat-only message: {chat_error}")
+
+                print(f"✅ [CELERY-{request_id}] Chat-only response completed in {total_time:.2f}s")
+                return {
+                    'status': 'completed',
+                    'mode': 'chat_only',
+                    'total_time': total_time,
+                    'chat_id': chat_id
+                }
 
         # Define production constants inline (exact copy from cmrs-poc)
         MAX_WORKER_OPTIONS = {
