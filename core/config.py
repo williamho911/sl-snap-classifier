@@ -108,6 +108,8 @@ class Config(BaseConfig):
     # Gemini Context Caching
     GEMINI_CONTEXT_CACHING_ENABLED: bool = True
     GEMINI_CACHE_TTL: str = "3600s"  # 1 hour
+    GEMINI_EXPLICIT_CACHING_ENABLED: bool = True
+    GEMINI_CACHE_DISPLAY_NAME_PREFIX: str = "cmrs"
 
     # Model aliases map (display names -> prioritized model list)
     # Each alias maps to a list of equivalent models in priority order (first available wins)
@@ -127,12 +129,14 @@ class Config(BaseConfig):
             "openrouter/google/gemini-3-flash-preview",
         ],
         "Fast": [
-            "gemini/gemini-2.5-flash",
-            "openrouter/google/gemini-2.5-flash",
+            "gemini/gemini-3-flash-preview",
+            "openrouter/google/gemini-3-flash-preview",
+            "gemini/gemini-2.5-flash",  # fallback
         ],
         "Basic": [
-            "gemini/gemini-2.5-flash-lite",
-            "openrouter/google/gemini-2.5-flash",  # flash-lite not on openrouter, use flash
+            "gemini/gemini-3-flash-lite-preview",
+            "openrouter/google/gemini-3-flash-lite-preview",
+            "gemini/gemini-2.5-flash-lite",  # fallback
         ],
     }
 

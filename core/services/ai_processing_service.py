@@ -18,6 +18,7 @@ from core.services.litellm_client import (
     get_available_models,
     sanitize_error_message,
 )
+from core.services.llm_utils import get_provider_from_model
 
 logger = logging.getLogger(__name__)
 
@@ -317,6 +318,94 @@ def stream_synthesis_with_gemini(question: str, chunk_results: List[str], query_
     # Enable caching when guidelines are present (static across queries)
     enable_cache = use_guidelines and config.GEMINI_CONTEXT_CACHING_ENABLED
 
+    # Resolve the model to check provider
+    resolved_model = resolve_model_alias(model_name)
+
+    # =========================================================================
+    # Tier 1: Explicit Cache (Google SDK) - guaranteed reduced pricing
+    # =========================================================================
+    use_explicit_cache = (
+        config.GEMINI_EXPLICIT_CACHING_ENABLED
+        and use_guidelines
+        and get_provider_from_model(resolved_model) == "gemini"
+    )
+
+    if use_explicit_cache:
+        try:
+            from core.services.gemini_cache_manager import get_cache_manager
+
+            cache_manager = get_cache_manager()
+            ttl_seconds = int(config.GEMINI_CACHE_TTL.rstrip("s")) if config.GEMINI_CACHE_TTL.endswith("s") else 3600
+
+            cache_name = cache_manager.get_or_create_cache(
+                model=resolved_model,
+                system_instruction=synthesis_system_prompt,
+                display_name="synthesis-guidelines",
+                ttl_seconds=ttl_seconds,
+            )
+
+            if cache_name:
+                logger.info(f"[SYNTHESIS] Using explicit cache: {cache_name}")
+                try:
+                    # Streaming with explicit cache
+                    chunk_index = 1
+                    for text_chunk in cache_manager.generate_content_stream(
+                        cache_name=cache_name,
+                        model=resolved_model,
+                        contents=synthesis_prompt,
+                        temperature=0.5,
+                        enable_thinking=enable_thinking,
+                    ):
+                        accumulated_answer += text_chunk
+                        stream_manager.publish_message(
+                            query_id,
+                            'answer_chunk',
+                            text_chunk,
+                            chunk_index=chunk_index,
+                        )
+                        chunk_index += 1
+
+                    logger.info("[SYNTHESIS] Explicit cache streaming completed successfully")
+                    return accumulated_answer
+
+                except Exception as explicit_stream_err:
+                    logger.warning(f"[SYNTHESIS] Explicit cache streaming failed, trying non-streaming: {explicit_stream_err}")
+                    # Try non-streaming with explicit cache
+                    try:
+                        response = cache_manager.generate_content(
+                            cache_name=cache_name,
+                            model=resolved_model,
+                            contents=synthesis_prompt,
+                            temperature=0.5,
+                            enable_thinking=enable_thinking,
+                        )
+                        if response:
+                            accumulated_answer = response
+                            chunk_size = 100
+                            chunk_index = 1
+                            for i in range(0, len(response), chunk_size):
+                                chunk_text = response[i:i + chunk_size]
+                                stream_manager.publish_message(
+                                    query_id,
+                                    'answer_chunk',
+                                    chunk_text,
+                                    chunk_index=chunk_index,
+                                )
+                                chunk_index += 1
+                            logger.info("[SYNTHESIS] Explicit cache non-streaming completed successfully")
+                            return accumulated_answer
+                    except Exception as explicit_nonstream_err:
+                        logger.warning(f"[SYNTHESIS] Explicit cache non-streaming also failed: {explicit_nonstream_err}")
+
+        except Exception as explicit_cache_err:
+            logger.warning(f"[SYNTHESIS] Explicit cache setup failed, falling back to LiteLLM: {explicit_cache_err}")
+
+        # Reset accumulated answer before falling through to LiteLLM
+        accumulated_answer = ""
+
+    # =========================================================================
+    # Tier 2/3: LiteLLM path (ephemeral cache annotation / no cache)
+    # =========================================================================
     try:
         logger.info(f"[SYNTHESIS] Starting streaming synthesis with model {model_name}")
 
