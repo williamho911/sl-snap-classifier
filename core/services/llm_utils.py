@@ -453,12 +453,10 @@ def build_extra_body(
     provider = get_provider_from_model(model)
 
     if provider == "gemini":
-        # Gemini 3+ uses thinking_level instead of thinking_budget
+        # Gemini 3+ does not support thinking_config via LiteLLM extra_body.
+        # The model uses its default thinking behavior; skip config entirely.
         if _is_gemini_3(model):
-            t_level = "high" if enable_thinking else "minimal"
-            return {
-                "thinking_config": {"thinking_level": t_level}
-            }
+            return None
 
         # Gemini 2.5 and earlier use thinking_budget
         # Pro models REQUIRE thinking (budget > 0 or -1)
