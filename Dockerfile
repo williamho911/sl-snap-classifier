@@ -33,8 +33,10 @@ WORKDIR /app
 COPY pyproject.toml poetry.lock ./
 
 # Create virtual environment and install dependencies
+# Run `poetry lock` first to ensure lock file is compatible with the Docker Poetry version
 RUN python -m venv /app/.venv && \
     . /app/.venv/bin/activate && \
+    poetry lock && \
     poetry install --only=main --no-root && \
     rm -rf $POETRY_CACHE_DIR
 
