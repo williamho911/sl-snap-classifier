@@ -129,14 +129,12 @@ class Config(BaseConfig):
             "openrouter/google/gemini-3-flash-preview",
         ],
         "Fast": [
-            "gemini/gemini-3-flash-preview",
-            "openrouter/google/gemini-3-flash-preview",
-            "gemini/gemini-2.5-flash",  # fallback
+            "gemini/gemini-2.5-flash",
+            "openrouter/google/gemini-2.5-flash",
         ],
         "Basic": [
-            "gemini/gemini-3-flash-lite-preview",
-            "openrouter/google/gemini-3-flash-lite-preview",
-            "gemini/gemini-2.5-flash-lite",  # fallback
+            "gemini/gemini-2.5-flash-lite",
+            "openrouter/google/gemini-2.5-flash",  # flash-lite not on openrouter, use flash
         ],
     }
 
