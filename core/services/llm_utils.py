@@ -364,13 +364,19 @@ def build_messages(
     prompt: str,
     system_prompt: Optional[str] = None,
     chat_history: Optional[List[Dict[str, str]]] = None,
-) -> List[Dict[str, str]]:
+    cache_system_prompt: bool = False,
+    cache_ttl: Optional[str] = None,
+    model: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     """Build messages array for LiteLLM completion.
 
     Args:
         prompt: User prompt/question
         system_prompt: Optional system instruction
         chat_history: Optional list of previous messages
+        cache_system_prompt: Whether to add cache_control to the system prompt
+        cache_ttl: Optional TTL for cached content (e.g., "3600s")
+        model: Resolved model string, used to determine if provider supports caching
 
     Returns:
         List of message dicts for LiteLLM
@@ -378,7 +384,31 @@ def build_messages(
     messages = []
 
     if system_prompt:
-        messages.append({"role": "system", "content": system_prompt})
+        provider = get_provider_from_model(model) if model else None
+        # Gemini and Anthropic both support cache_control on content blocks.
+        # OpenAI uses automatic prefix caching (no annotation needed).
+        # Gemini requires minimum 1,024 tokens (~4,096 chars) for explicit caching.
+        min_chars = 4096 if provider == "gemini" else 0
+        should_cache = (
+            cache_system_prompt
+            and provider in ("gemini", "anthropic")
+            and len(system_prompt) >= min_chars
+        )
+        if should_cache:
+            cache_ctrl: Dict[str, Any] = {"type": "ephemeral"}
+            # Gemini respects custom TTL; Anthropic ignores it (fixed 5-min)
+            if cache_ttl and provider == "gemini":
+                cache_ctrl["ttl"] = cache_ttl
+            messages.append({
+                "role": "system",
+                "content": [{
+                    "type": "text",
+                    "text": system_prompt,
+                    "cache_control": cache_ctrl,
+                }],
+            })
+        else:
+            messages.append({"role": "system", "content": system_prompt})
 
     if chat_history:
         messages.extend(chat_history)
@@ -423,12 +453,10 @@ def build_extra_body(
     provider = get_provider_from_model(model)
 
     if provider == "gemini":
-        # Gemini 3+ uses thinking_level instead of thinking_budget
+        # Gemini 3+ does not support thinking_config via LiteLLM extra_body.
+        # The model uses its default thinking behavior; skip config entirely.
         if _is_gemini_3(model):
-            t_level = "high" if enable_thinking else "minimal"
-            return {
-                "thinking_config": {"thinking_level": t_level}
-            }
+            return None
 
         # Gemini 2.5 and earlier use thinking_budget
         # Pro models REQUIRE thinking (budget > 0 or -1)

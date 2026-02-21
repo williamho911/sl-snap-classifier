@@ -91,6 +91,10 @@ def init_llm() -> None:
     """Initialize and validate LLM provider configuration."""
     config.validate_llm_providers()
 
+    if config.GEMINI_EXPLICIT_CACHING_ENABLED:
+        from core.services.gemini_cache_manager import get_cache_manager
+        get_cache_manager()  # Initialize singleton early
+
 
 def create_app() -> FastAPI:
     app_ = FastAPI(

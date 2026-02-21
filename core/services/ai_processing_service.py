@@ -19,6 +19,7 @@ from core.services.litellm_client import (
     get_available_models,
     sanitize_error_message,
 )
+from core.services.llm_utils import get_provider_from_model
 
 logger = logging.getLogger(__name__)
 
@@ -72,14 +73,15 @@ Make sure to answer in English and provide sufficient context to help the user u
 
 If you cannot find relevant information in the provided data to answer the question (or if the provided data is empty), state clearly: 'I could not find any relevant data to answer your question based on the current filters. Please try another question or adjust the filters.' Do not invent information."""
 
-# Simplified chunk processing prompt (uses assistant persona)
-CHUNK_ANALYSIS_PROMPT_TEMPLATE = """You are the SNAP by CMRS AI assistant developed in partnership with OOZOU. You are analyzing a segment of customer feedback data.
-
-Analyze this data segment and answer the user's question: {question}
+# Static system prompt for chunk analysis (cacheable across all N parallel chunks)
+CHUNK_ANALYSIS_SYSTEM_PROMPT = """You are the SNAP by CMRS AI assistant developed in partnership with OOZOU. You are analyzing a segment of customer feedback data.
 
 **NOTE:** The UID represents the row reference from the original uploaded spreadsheet.
 
-**CRITICAL RULE: You MUST link every answer to the data.** Include specific UIDs when referencing data points. Format your response as clear findings with supporting UIDs.
+**CRITICAL RULE: You MUST link every answer to the data.** Include specific UIDs when referencing data points. Format your response as clear findings with supporting UIDs."""
+
+# Dynamic user message template for chunk analysis (unique per chunk)
+CHUNK_ANALYSIS_USER_TEMPLATE = """Analyze this data segment and answer the following question: {question}
 
 Data:
 {chunk_csv}"""
@@ -204,10 +206,11 @@ async def _process_chunk_with_ai_internal(chunk_data: List[Dict[str, Any]], chun
 
     chunk_csv = '\n'.join(csv_rows)
 
-    # Create prompt using AI assistant persona template
-    system_prompt = CHUNK_ANALYSIS_PROMPT_TEMPLATE.format(
+    # Build separated prompts: static system prompt (cacheable) + dynamic user message
+    system_prompt = CHUNK_ANALYSIS_SYSTEM_PROMPT
+    user_prompt = CHUNK_ANALYSIS_USER_TEMPLATE.format(
         question=question,
-        chunk_csv=chunk_csv
+        chunk_csv=chunk_csv,
     )
 
     # Determine if thinking should be disabled via model name suffix
@@ -217,11 +220,12 @@ async def _process_chunk_with_ai_internal(chunk_data: List[Dict[str, Any]], chun
         # litellm_client handles retry logic and thinking budget internally
         response = await llm_acompletion(
             model=resolved_model,
-            prompt=question,
+            prompt=user_prompt,
             system_prompt=system_prompt,
             temperature=0.7,
             enable_thinking=enable_thinking,
-            # thinking_budget is auto-determined by litellm_client based on model
+            cache_system_prompt=config.GEMINI_CONTEXT_CACHING_ENABLED,
+            cache_ttl=config.GEMINI_CACHE_TTL,
         )
 
         return response if response else f"No response for chunk {chunk_idx + 1}"
@@ -302,13 +306,109 @@ def stream_synthesis_with_gemini(question: str, chunk_results: List[str], query_
         .replace("{combined_analysis}", combined_analysis)
     )
 
-    # Add CMRS Guidelines if selected
-    if "CMRS Guidelines" in answer_styles:
-        synthesis_prompt = f"**YOUR PRIMARY OBJECTIVE IS TO FOLLOW THESE GUIDELINES TO STRUCTURE YOUR ANSWER:**\n{CMRS_GUIDELINES}\n\n---\n\n{synthesis_prompt}"
+    # Move CMRS Guidelines to cacheable system prompt if selected
+    use_guidelines = "CMRS Guidelines" in answer_styles
+    synthesis_system_prompt = None
+    if use_guidelines:
+        synthesis_system_prompt = (
+            f"**YOUR PRIMARY OBJECTIVE IS TO FOLLOW THESE GUIDELINES TO STRUCTURE YOUR ANSWER:**\n"
+            f"{CMRS_GUIDELINES}"
+        )
 
     # Determine if thinking should be disabled via model name suffix
     enable_thinking = enable_dynamic_thinking and "-no-thinking" not in model_name
 
+    # Enable caching when guidelines are present (static across queries)
+    enable_cache = use_guidelines and config.GEMINI_CONTEXT_CACHING_ENABLED
+
+    # Resolve the model to check provider
+    resolved_model = resolve_model_alias(model_name)
+
+    # =========================================================================
+    # Tier 1: Explicit Cache (Google SDK) - guaranteed reduced pricing
+    # =========================================================================
+    use_explicit_cache = (
+        config.GEMINI_EXPLICIT_CACHING_ENABLED
+        and use_guidelines
+        and get_provider_from_model(resolved_model) == "gemini"
+    )
+
+    if use_explicit_cache:
+        try:
+            from core.services.gemini_cache_manager import get_cache_manager
+
+            cache_manager = get_cache_manager()
+            ttl_seconds = int(config.GEMINI_CACHE_TTL.rstrip("s")) if config.GEMINI_CACHE_TTL.endswith("s") else 3600
+
+            cache_name = cache_manager.get_or_create_cache(
+                model=resolved_model,
+                system_instruction=synthesis_system_prompt,
+                display_name="synthesis-guidelines",
+                ttl_seconds=ttl_seconds,
+            )
+
+            if cache_name:
+                logger.info(f"[SYNTHESIS] Using explicit cache: {cache_name}")
+                try:
+                    # Streaming with explicit cache
+                    chunk_index = 1
+                    for text_chunk in cache_manager.generate_content_stream(
+                        cache_name=cache_name,
+                        model=resolved_model,
+                        contents=synthesis_prompt,
+                        temperature=0.5,
+                        enable_thinking=enable_thinking,
+                    ):
+                        accumulated_answer += text_chunk
+                        stream_manager.publish_message(
+                            query_id,
+                            'answer_chunk',
+                            text_chunk,
+                            chunk_index=chunk_index,
+                        )
+                        chunk_index += 1
+
+                    logger.info("[SYNTHESIS] Explicit cache streaming completed successfully")
+                    return accumulated_answer
+
+                except Exception as explicit_stream_err:
+                    logger.warning(f"[SYNTHESIS] Explicit cache streaming failed, trying non-streaming: {explicit_stream_err}")
+                    # Try non-streaming with explicit cache
+                    try:
+                        response = cache_manager.generate_content(
+                            cache_name=cache_name,
+                            model=resolved_model,
+                            contents=synthesis_prompt,
+                            temperature=0.5,
+                            enable_thinking=enable_thinking,
+                        )
+                        if response:
+                            accumulated_answer = response
+                            chunk_size = 100
+                            chunk_index = 1
+                            for i in range(0, len(response), chunk_size):
+                                chunk_text = response[i:i + chunk_size]
+                                stream_manager.publish_message(
+                                    query_id,
+                                    'answer_chunk',
+                                    chunk_text,
+                                    chunk_index=chunk_index,
+                                )
+                                chunk_index += 1
+                            logger.info("[SYNTHESIS] Explicit cache non-streaming completed successfully")
+                            return accumulated_answer
+                    except Exception as explicit_nonstream_err:
+                        logger.warning(f"[SYNTHESIS] Explicit cache non-streaming also failed: {explicit_nonstream_err}")
+
+        except Exception as explicit_cache_err:
+            logger.warning(f"[SYNTHESIS] Explicit cache setup failed, falling back to LiteLLM: {explicit_cache_err}")
+
+        # Reset accumulated answer before falling through to LiteLLM
+        accumulated_answer = ""
+
+    # =========================================================================
+    # Tier 2/3: LiteLLM path (ephemeral cache annotation / no cache)
+    # =========================================================================
     try:
         logger.info(f"[SYNTHESIS] Starting streaming synthesis with model {model_name}")
 
@@ -318,8 +418,11 @@ def stream_synthesis_with_gemini(question: str, chunk_results: List[str], query_
             for text_chunk in llm_completion_stream(
                 model=model_name,  # resolve_model_alias is called internally
                 prompt=synthesis_prompt,
+                system_prompt=synthesis_system_prompt,
                 temperature=0.5,
                 enable_thinking=enable_thinking,
+                cache_system_prompt=enable_cache,
+                cache_ttl=config.GEMINI_CACHE_TTL,
             ):
                 accumulated_answer += text_chunk
                 stream_manager.publish_message(
@@ -340,8 +443,11 @@ def stream_synthesis_with_gemini(question: str, chunk_results: List[str], query_
             response = llm_completion(
                 model=model_name,
                 prompt=synthesis_prompt,
+                system_prompt=synthesis_system_prompt,
                 temperature=0.5,
                 enable_thinking=enable_thinking,
+                cache_system_prompt=enable_cache,
+                cache_ttl=config.GEMINI_CACHE_TTL,
             )
             if response:
                 accumulated_answer = response
