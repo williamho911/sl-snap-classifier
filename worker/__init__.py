@@ -108,15 +108,14 @@ celery_app.conf.update(
 # =============================================================================
 # WORKER SETTINGS
 # =============================================================================
-import platform
 celery_app.conf.update(
     # Prefetch multiplier: 1 for long-running tasks (classification)
     # This means each worker only reserves 1 task at a time
     worker_prefetch_multiplier=1,
 
-    # Use 'threads' pool on macOS to avoid SIGSEGV with LiteLLM/tokenizers
-    # fork() doesn't work well with threaded native libraries
-    worker_pool='threads' if platform.system() == 'Darwin' else 'prefork',
+    # Use 'threads' pool to avoid Bad file descriptor errors with LiteLLM/httpx
+    # fork() doesn't work well with HTTP connections and threaded native libraries
+    worker_pool='threads',
 
     # Disable task result for tasks that don't need it (saves memory/redis space)
     # task_ignore_result=False,  # We need results for job status tracking

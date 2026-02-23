@@ -430,16 +430,15 @@ def _is_gemini_3(model: str) -> bool:
     return "gemini-3" in model.lower()
 
 
-def build_extra_body(
+def build_thinking_param(
     enable_thinking: bool = True,
     thinking_budget: Optional[int] = None,
     model: str = "",
 ) -> Optional[Dict[str, Any]]:
-    """Build extra_body for provider-specific parameters.
+    """Build the litellm `thinking` parameter for Gemini models.
 
-    Handles Gemini's thinking mode configuration via extra_body.
-    - Gemini 3+ uses thinking_level ("minimal", "low", "medium", "high")
-    - Gemini 2.5 uses thinking_budget (integer token count)
+    Uses litellm's native `thinking` parameter (not extra_body) so litellm
+    correctly maps it to the Gemini API's generationConfig.
 
     Args:
         enable_thinking: Whether to enable thinking/reasoning mode
@@ -448,30 +447,38 @@ def build_extra_body(
         model: Model name to determine provider-specific handling
 
     Returns:
-        Dict with provider-specific params or None
+        Dict for litellm's `thinking` param, or None to skip
     """
     provider = get_provider_from_model(model)
 
     if provider == "gemini":
-        # Gemini 3+ does not support thinking_config via LiteLLM extra_body.
-        # The model uses its default thinking behavior; skip config entirely.
+        # Gemini 3+ — skip thinking config, model uses its default behavior
         if _is_gemini_3(model):
             return None
 
-        # Gemini 2.5 and earlier use thinking_budget
+        # Gemini 2.5 and earlier use budget_tokens
         # Pro models REQUIRE thinking (budget > 0 or -1)
         # Flash models can disable thinking (budget = 0)
         if thinking_budget is not None:
             t_budget = thinking_budget
         elif "pro" in model.lower():
-            # Pro models: use -1 for dynamic, 1024 minimum when disabled
             t_budget = -1 if enable_thinking else 1024
         else:
-            # Flash models: use -1 for dynamic, 0 to disable
             t_budget = -1 if enable_thinking else 0
 
-        return {
-            "thinking_config": {"thinking_budget": t_budget}
-        }
+        if t_budget == 0:
+            return {"type": "disabled"}
+
+        return {"type": "enabled", "budget_tokens": t_budget}
 
     return None
+
+
+# Backward compatibility alias
+def build_extra_body(
+    enable_thinking: bool = True,
+    thinking_budget: Optional[int] = None,
+    model: str = "",
+) -> Optional[Dict[str, Any]]:
+    """Deprecated: use build_thinking_param instead."""
+    return build_thinking_param(enable_thinking, thinking_budget, model)

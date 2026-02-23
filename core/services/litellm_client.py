@@ -35,6 +35,7 @@ from core.services.llm_utils import (
     # Message building
     build_messages,
     build_extra_body,
+    build_thinking_param,
 )
 
 logger = logging.getLogger(__name__)
@@ -160,7 +161,7 @@ def llm_completion(
         cache_ttl=cache_ttl,
         model=resolved_model,
     )
-    extra_body = build_extra_body(enable_thinking, thinking_budget, resolved_model)
+    thinking_param = build_thinking_param(enable_thinking, thinking_budget, resolved_model)
     provider = get_provider_from_model(resolved_model)
 
     last_error = None
@@ -170,16 +171,18 @@ def llm_completion(
         api_key = get_next_api_key(provider)
 
         try:
-            response = completion(
+            call_kwargs = dict(
                 model=resolved_model,
                 messages=messages,
                 temperature=temperature,
                 max_tokens=max_tokens,
                 response_format=response_format,
-                extra_body=extra_body,
                 api_key=api_key,
                 **kwargs,
             )
+            if thinking_param:
+                call_kwargs["thinking"] = thinking_param
+            response = completion(**call_kwargs)
 
             _log_cache_metrics(response, resolved_model)
             return response.choices[0].message.content or ""
@@ -256,7 +259,7 @@ async def llm_acompletion(
         cache_ttl=cache_ttl,
         model=resolved_model,
     )
-    extra_body = build_extra_body(enable_thinking, thinking_budget, resolved_model)
+    thinking_param = build_thinking_param(enable_thinking, thinking_budget, resolved_model)
     provider = get_provider_from_model(resolved_model)
 
     last_error = None
@@ -266,16 +269,18 @@ async def llm_acompletion(
         api_key = get_next_api_key(provider)
 
         try:
-            response = await acompletion(
+            call_kwargs = dict(
                 model=resolved_model,
                 messages=messages,
                 temperature=temperature,
                 max_tokens=max_tokens,
                 response_format=response_format,
-                extra_body=extra_body,
                 api_key=api_key,
                 **kwargs,
             )
+            if thinking_param:
+                call_kwargs["thinking"] = thinking_param
+            response = await acompletion(**call_kwargs)
 
             _log_cache_metrics(response, resolved_model)
             return response.choices[0].message.content or ""
@@ -350,7 +355,7 @@ def llm_completion_stream(
         cache_ttl=cache_ttl,
         model=resolved_model,
     )
-    extra_body = build_extra_body(enable_thinking, thinking_budget, resolved_model)
+    thinking_param = build_thinking_param(enable_thinking, thinking_budget, resolved_model)
     provider = get_provider_from_model(resolved_model)
 
     last_error = None
@@ -360,16 +365,18 @@ def llm_completion_stream(
         api_key = get_next_api_key(provider)
 
         try:
-            response = completion(
+            call_kwargs = dict(
                 model=resolved_model,
                 messages=messages,
                 temperature=temperature,
                 max_tokens=max_tokens,
                 stream=True,
-                extra_body=extra_body,
                 api_key=api_key,
                 **kwargs,
             )
+            if thinking_param:
+                call_kwargs["thinking"] = thinking_param
+            response = completion(**call_kwargs)
 
             for chunk in response:
                 if not chunk.choices:
@@ -453,7 +460,7 @@ async def llm_acompletion_stream(
         cache_ttl=cache_ttl,
         model=resolved_model,
     )
-    extra_body = build_extra_body(enable_thinking, thinking_budget, resolved_model)
+    thinking_param = build_thinking_param(enable_thinking, thinking_budget, resolved_model)
     provider = get_provider_from_model(resolved_model)
 
     last_error = None
@@ -463,16 +470,18 @@ async def llm_acompletion_stream(
         api_key = get_next_api_key(provider)
 
         try:
-            response = await acompletion(
+            call_kwargs = dict(
                 model=resolved_model,
                 messages=messages,
                 temperature=temperature,
                 max_tokens=max_tokens,
                 stream=True,
-                extra_body=extra_body,
                 api_key=api_key,
                 **kwargs,
             )
+            if thinking_param:
+                call_kwargs["thinking"] = thinking_param
+            response = await acompletion(**call_kwargs)
 
             async for chunk in response:
                 if not chunk.choices:

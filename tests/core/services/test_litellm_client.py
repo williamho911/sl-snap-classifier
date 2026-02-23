@@ -198,86 +198,81 @@ class TestMessageBuilding:
         assert messages[2]["content"] == "How are you?"
 
 
-class TestExtraBodyBuilding:
-    """Test cases for extra_body parameter building."""
+class TestThinkingParamBuilding:
+    """Test cases for thinking parameter building."""
 
-    def test_build_extra_body_gemini_with_thinking(self):
-        """Test building extra_body for Gemini with thinking enabled."""
-        from core.services.litellm_client import _build_extra_body
+    def test_build_thinking_gemini_with_thinking(self):
+        """Test building thinking param for Gemini with thinking enabled."""
+        from core.services.llm_utils import build_thinking_param
 
-        result = _build_extra_body(
+        result = build_thinking_param(
             enable_thinking=True,
             model="gemini/gemini-2.5-flash"
         )
         assert result is not None
-        assert "thinking_config" in result
-        assert result["thinking_config"]["thinking_budget"] == -1
+        assert result["type"] == "enabled"
+        assert result["budget_tokens"] == -1
 
-    def test_build_extra_body_gemini_without_thinking(self):
-        """Test building extra_body for Gemini with thinking disabled."""
-        from core.services.litellm_client import _build_extra_body
+    def test_build_thinking_gemini_without_thinking(self):
+        """Test building thinking param for Gemini with thinking disabled."""
+        from core.services.llm_utils import build_thinking_param
 
-        result = _build_extra_body(
+        result = build_thinking_param(
             enable_thinking=False,
             model="gemini/gemini-2.5-flash"
         )
         assert result is not None
-        assert result["thinking_config"]["thinking_budget"] == 0
+        assert result["type"] == "disabled"
 
-    def test_build_extra_body_gemini_pro_requires_thinking(self):
+    def test_build_thinking_gemini_pro_requires_thinking(self):
         """Test that Gemini Pro models use minimum budget when thinking disabled."""
-        from core.services.litellm_client import _build_extra_body
+        from core.services.llm_utils import build_thinking_param
 
-        result = _build_extra_body(
+        result = build_thinking_param(
             enable_thinking=False,
             model="gemini/gemini-2.5-pro"
         )
-        assert result["thinking_config"]["thinking_budget"] == 1024
+        assert result["type"] == "enabled"
+        assert result["budget_tokens"] == 1024
 
-    def test_build_extra_body_gemini_3_flash_uses_thinking_level_high(self):
-        """Test that Gemini 3 Flash uses thinking_level='high' when thinking enabled."""
-        from core.services.litellm_client import _build_extra_body
+    def test_build_thinking_gemini_3_returns_none(self):
+        """Test that Gemini 3 models return None (use default behavior)."""
+        from core.services.llm_utils import build_thinking_param
 
-        result = _build_extra_body(
+        result = build_thinking_param(
             enable_thinking=True,
             model="gemini/gemini-3-flash-preview"
         )
-        assert result is not None
-        assert "thinking_config" in result
-        assert result["thinking_config"]["thinking_level"] == "high"
-        assert "thinking_budget" not in result["thinking_config"]
+        assert result is None
 
-    def test_build_extra_body_gemini_3_flash_uses_thinking_level_minimal(self):
-        """Test that Gemini 3 Flash uses thinking_level='minimal' when thinking disabled."""
-        from core.services.litellm_client import _build_extra_body
+    def test_build_thinking_gemini_3_disabled_returns_none(self):
+        """Test that Gemini 3 models return None even when thinking disabled."""
+        from core.services.llm_utils import build_thinking_param
 
-        result = _build_extra_body(
+        result = build_thinking_param(
             enable_thinking=False,
             model="gemini/gemini-3-flash-preview"
         )
-        assert result is not None
-        assert result["thinking_config"]["thinking_level"] == "minimal"
-        assert "thinking_budget" not in result["thinking_config"]
+        assert result is None
 
-    def test_build_extra_body_gemini_3_ignores_thinking_budget(self):
-        """Test that Gemini 3 models ignore explicit thinking_budget and use thinking_level."""
-        from core.services.litellm_client import _build_extra_body
+    def test_build_thinking_gemini_3_ignores_budget(self):
+        """Test that Gemini 3 models ignore explicit thinking_budget."""
+        from core.services.llm_utils import build_thinking_param
 
-        result = _build_extra_body(
+        result = build_thinking_param(
             enable_thinking=True,
             thinking_budget=2048,
             model="gemini/gemini-3-flash-preview"
         )
-        assert result["thinking_config"]["thinking_level"] == "high"
-        assert "thinking_budget" not in result["thinking_config"]
+        assert result is None
 
-    def test_build_extra_body_non_gemini(self):
-        """Test that non-Gemini models return None for extra_body."""
-        from core.services.litellm_client import _build_extra_body
+    def test_build_thinking_non_gemini(self):
+        """Test that non-Gemini models return None for thinking param."""
+        from core.services.llm_utils import build_thinking_param
 
-        result = _build_extra_body(
+        result = build_thinking_param(
             enable_thinking=True,
-            model="gpt-4-turbo"
+            model="openai/gpt-4-turbo"
         )
         assert result is None
 
