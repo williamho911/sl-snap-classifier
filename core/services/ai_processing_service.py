@@ -5,6 +5,7 @@ Uses LiteLLM for unified multi-provider LLM access.
 """
 
 import asyncio
+import re
 from typing import List, Dict, Any, Optional, Tuple
 import logging
 
@@ -248,10 +249,11 @@ async def synthesize_results_with_gemini(question: str, chunk_results: List[str]
 
         combined_analysis = "\n\n".join([f"Segment {i+1}: {result}" for i, result in enumerate(chunk_results)])
 
-        # Use AI assistant persona template for synthesis
-        synthesis_prompt = SYNTHESIS_PROMPT_TEMPLATE.format(
-            question=question,
-            combined_analysis=combined_analysis
+        # Use string replacement instead of .format() — agent output may contain { }
+        synthesis_prompt = (
+            SYNTHESIS_PROMPT_TEMPLATE
+            .replace("{question}", question)
+            .replace("{combined_analysis}", combined_analysis)
         )
 
         # Determine if thinking should be disabled via model name suffix
@@ -297,10 +299,11 @@ def stream_synthesis_with_gemini(question: str, chunk_results: List[str], query_
 
     combined_analysis = "\n\n".join([f"Segment {i+1}: {result}" for i, result in enumerate(chunk_results)])
 
-    # Use AI assistant persona template for synthesis
-    synthesis_prompt = SYNTHESIS_PROMPT_TEMPLATE.format(
-        question=question,
-        combined_analysis=combined_analysis
+    # Use string replacement instead of .format() — agent output may contain { }
+    synthesis_prompt = (
+        SYNTHESIS_PROMPT_TEMPLATE
+        .replace("{question}", question)
+        .replace("{combined_analysis}", combined_analysis)
     )
 
     # Move CMRS Guidelines to cacheable system prompt if selected
@@ -476,3 +479,55 @@ def stream_synthesis_with_gemini(question: str, chunk_results: List[str], query_
     fallback_msg = "Analysis completed based on processed data segments."
     stream_manager.publish_message(query_id, 'answer_chunk', fallback_msg)
     return fallback_msg
+
+
+# ---------------------------------------------------------------------------
+# Chart fence extraction / restoration helpers
+# ---------------------------------------------------------------------------
+
+_CHART_FENCE_RE = re.compile(r"```chart\s*\n.*?\n\s*```", re.DOTALL)
+
+
+def extract_and_replace_chart_fences(text: str) -> Tuple[str, List[str]]:
+    """Replace ```chart...``` blocks with {{CHART_N}} placeholders.
+
+    Returns:
+        (text_with_placeholders, list_of_original_fence_strings)
+    """
+    fences: List[str] = []
+    counter = 0
+
+    def _replacer(match: re.Match) -> str:
+        nonlocal counter
+        fences.append(match.group(0))
+        placeholder = f"{{{{CHART_{counter}}}}}"
+        counter += 1
+        return placeholder
+
+    replaced = _CHART_FENCE_RE.sub(_replacer, text)
+    return replaced, fences
+
+
+def restore_chart_fences(text: str, fences: List[str]) -> str:
+    """Replace {{CHART_N}} placeholders with original fence strings.
+
+    Any fences whose placeholder was dropped by the synthesis LLM are
+    appended at the end so no chart data is lost.
+    """
+    used: set = set()
+    for i, fence in enumerate(fences):
+        placeholder = f"{{{{CHART_{i}}}}}"
+        if placeholder in text:
+            text = text.replace(placeholder, fence, 1)
+            used.add(i)
+
+    # Append orphaned fences at the end
+    orphaned = [f for i, f in enumerate(fences) if i not in used]
+    if orphaned:
+        logger.warning(
+            "Synthesis dropped %d chart placeholder(s) — appending at end",
+            len(orphaned),
+        )
+        text = text.rstrip() + "\n\n" + "\n\n".join(orphaned)
+
+    return text

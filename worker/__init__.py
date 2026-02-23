@@ -21,7 +21,11 @@ celery_app.conf.task_routes = {
     "process_rag_with_celery": "ama-queue",
     "worker.tasks.ama.process_rag_with_celery": "ama-queue",
     "worker.tasks.ama.process_single_chunk_parallel": "ama-queue",
-    "worker.tasks.ama.combine_chunk_results": "ama-queue"
+    "worker.tasks.ama.combine_chunk_results": "ama-queue",
+    "process_analytics_with_celery": "ama-queue",
+    "worker.tasks.analytics.process_analytics_with_celery": "ama-queue",
+    "process_ama_agent": "ama-queue",
+    "worker.tasks.ama_agent.process_ama_agent": "ama-queue",
 }
 
 # =============================================================================
@@ -191,7 +195,14 @@ if os.getenv('ENV', 'development') == 'production':
     )
 
 # Import tasks to register them
-from worker.tasks import classification, ama
+from worker.tasks import classification, ama, analytics, ama_agent
 
-# Explicitly import specific tasks to ensure registration
-from worker.tasks.ama import process_rag_with_celery, process_single_chunk_parallel, combine_chunk_results
+# Explicitly import specific tasks to ensure registration.
+# NOTE: process_rag_with_celery and process_analytics_with_celery are kept for
+# backwards compatibility (existing queued tasks / Celery beat schedules) but are
+# no longer called from the API.  All new /ask traffic is routed through
+# process_ama_agent, which supersedes both old tasks.  These can be removed once
+# all in-flight tasks have drained and no external callers remain.
+from worker.tasks.ama import process_rag_with_celery, process_single_chunk_parallel, combine_chunk_results  # noqa: F401 — legacy
+from worker.tasks.analytics import process_analytics_with_celery  # noqa: F401 — legacy
+from worker.tasks.ama_agent import process_ama_agent

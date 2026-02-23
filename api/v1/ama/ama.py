@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 
 ama_router = APIRouter()
 
+
 # Global variables - mirrors cmrs-poc structure
 REDIS_AVAILABLE = False
 stream_manager = None
@@ -138,26 +139,28 @@ async def ask_question(
         else:
             print(f"[AMA] ⚠️ No userId provided - chat history will NOT be saved! chatId={chat_id}")
 
-        # Queue the processing task in Celery with production parameters
-        from worker.tasks.ama import process_rag_with_celery
-        task = process_rag_with_celery.delay(
+        # Extract charts toggle from filters
+        charts_enabled = False
+        if filters:
+            tool_mode = filters.pop('toolMode', None)
+            charts_enabled = (tool_mode == 'analytics')
+
+        # Route all questions to the AMA agent
+        from worker.tasks.ama_agent import process_ama_agent
+        task = process_ama_agent.delay(
             query_id=query_id,
             question=request.question,
             filters=filters,
             model=request.model,
-            answer_style=request.answerStyle,
-            answer_styles=request.answerStyles,  # Multi-select support
-            include_thinking=request.includeThinking,
             history=history,
-            max_workers_key=request.maxWorkersKey,
-            enable_dynamic_thinking=request.enableDynamicThinking,  # Dynamic thinking budget
-            # Chat history params (for saving assistant response)
+            answer_styles=request.answerStyles,
+            charts_enabled=charts_enabled,
+            enable_dynamic_thinking=request.enableDynamicThinking,
             chat_id=chat_id,
             message_sequence=message_sequence,
             user_id=user_id,
-            # Tenant identifier for OpenSearch
-            tenant_slug=tenant_slug
         )
+        print(f"[AMA] 🤖 Routed to AMA agent (charts_enabled={charts_enabled})")
 
         # Store query status in Redis
         await stream_manager.set_query_status(
@@ -174,7 +177,7 @@ async def ask_question(
             "query_id": query_id,
             "task_id": task.id,
             "status": "queued",
-            "message": "Production RAG processing queued successfully. Use query_id to stream results.",
+            "message": "AMA agent processing queued successfully. Use query_id to stream results.",
             "stream_url": f"/classifier/v1/ama/stream/{query_id}",
             "model": request.model,
             "answer_style": request.answerStyle,
