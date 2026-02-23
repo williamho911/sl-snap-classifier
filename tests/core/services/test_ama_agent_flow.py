@@ -1979,7 +1979,7 @@ class TestSQLToolDescription:
         """OpenSearch schema must recommend LIKE for text search."""
         from core.services.analytics.sql_tool import OS_COMMENTS_SCHEMA_DESCRIPTION
         assert "LIKE" in OS_COMMENTS_SCHEMA_DESCRIPTION
-        assert "LOWER(" in OS_COMMENTS_SCHEMA_DESCRIPTION
+        assert "case-insensitive" in OS_COMMENTS_SCHEMA_DESCRIPTION.lower()
 
 
 class TestTextSearchHints:
@@ -2006,7 +2006,7 @@ class TestTextSearchHints:
             text_search_hint=_OS_TEXT_SEARCH_HINT,
         )
         assert "Do NOT use ILIKE" in result
-        assert "LOWER(comment_message)" in result
+        assert "comment_message LIKE" in result
 
     def test_prompt_formats_with_pg_hint(self):
         from core.services.analytics.agent_service import (

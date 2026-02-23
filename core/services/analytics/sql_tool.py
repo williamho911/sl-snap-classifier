@@ -39,7 +39,7 @@ _DB_ERROR_HINT = (
 _SYNTAX_ERROR_HINT = (
     " The query uses unsupported SQL syntax. "
     "Retry with standard SQL: use LIKE (not ILIKE), no MATCH...AGAINST, "
-    "no CTEs. For case-insensitive search use LOWER(column) LIKE LOWER('%term%')."
+    "no LOWER(), no CTEs. LIKE is already case-insensitive on text fields."
 )
 
 _CONNECTIVITY_ERROR_HINT = _DB_ERROR_HINT
@@ -68,8 +68,8 @@ Available columns:
 
 Important SQL notes:
   - Text search: use `LIKE '%term%'` — this is the ONLY supported text search syntax
-  - For case-insensitive search: `WHERE LOWER(comment_message) LIKE LOWER('%term%')`
-  - DO NOT USE: ILIKE (not supported), MATCH...AGAINST (not supported), full-text functions
+  - LIKE is already case-insensitive on text fields — do NOT wrap with LOWER()
+  - DO NOT USE: ILIKE, MATCH...AGAINST, LOWER(), full-text functions — none are supported
   - No CTEs (WITH clauses) — not supported by OpenSearch SQL
   - No subqueries — not supported by OpenSearch SQL
   - No JSONB operators — data is denormalized, use main_sentiment/main_category/main_product directly

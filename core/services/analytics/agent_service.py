@@ -285,8 +285,9 @@ call `final_answer()` with a plain string.
 
 _OS_TEXT_SEARCH_HINT = """\
 - For `sql_query` text searches: use LIKE with OR conditions for English AND Chinese terms. \
-Example: `WHERE LOWER(comment_message) LIKE LOWER('%credit%') OR LOWER(comment_message) LIKE LOWER('%信用%')`
-- IMPORTANT: Do NOT use ILIKE or MATCH...AGAINST — they are not supported. Use LIKE only."""
+LIKE is already case-insensitive on text fields — do NOT wrap with LOWER(). \
+Example: `WHERE comment_message LIKE '%credit%' OR comment_message LIKE '%信用%'`
+- IMPORTANT: Do NOT use ILIKE, MATCH...AGAINST, or LOWER() — none are supported. Use LIKE only."""
 
 _PG_TEXT_SEARCH_HINT = """\
 - For `sql_query` text searches: use ILIKE with OR conditions for English AND Chinese terms. \
