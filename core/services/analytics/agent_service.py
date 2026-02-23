@@ -18,20 +18,28 @@ from typing import Any, Callable, Dict, List, Optional
 from smolagents import ToolCallingAgent
 from smolagents.memory import ActionStep
 
+from sqlalchemy import create_engine
+
+from core.config import config
 from core.services.analytics.litellm_model import RotatingKeyLiteLLMModel
 from core.services.analytics.sql_tool import (
     AnalyticsSQLTool,
+    PGAnalyticsSQLTool,
+    OS_COMMENTS_SCHEMA_DESCRIPTION,
+    PG_COMMENTS_SCHEMA_DESCRIPTION,
     COMMENTS_SCHEMA_DESCRIPTION,
+    _build_sync_database_url,
 )
-from core.services.analytics.search_tool import SearchCommentsTool
-from core.services.analytics.analyze_tool import AnalyzeCommentsTool
+from core.services.analytics.search_tool import SearchCommentsTool, PGSearchCommentsTool
+from core.services.analytics.analyze_tool import AnalyzeCommentsTool, PGAnalyzeCommentsTool
 from core.services.analytics.think_tool import ThinkTool
 
 _TOOL_LABELS = {
     "think": "Thinking",
-    "sql_query": "Running SQL query",
+    "sql_query": "Running queries",
     "search_comments": "Searching comments",
     "analyze_comments": "Analyzing comments",
+    "final_answer": "Preparing answer",
 }
 
 
@@ -102,6 +110,8 @@ Rules:
 - Round percentages to 1 decimal place
 - Reference exact numbers in the narrative
 - If data is empty, say so clearly
+- If any tool returns an error about database connectivity, do NOT make up data. \
+Tell the user clearly that data is temporarily unavailable and suggest trying again.
 - Your FINAL step must call `final_answer(markdown_string)` where `markdown_string` \
 is the full markdown text with embedded ```chart fences. Do NOT return a dict — \
 call `final_answer()` with a plain string.
@@ -137,7 +147,7 @@ def _build_answering_style(answer_styles: Optional[List[str]] = None) -> str:
     return "\n".join(parts) if parts else _DEFAULT_ANSWERING_STYLE
 
 
-def _describe_active_filters(filters: Dict[str, Any]) -> str:
+def _describe_active_filters(filters: Dict[str, Any], backend: str = "opensearch") -> str:
     """Build a human-readable summary of which filters the user has applied."""
     parts: list[str] = []
 
@@ -170,9 +180,16 @@ def _describe_active_filters(filters: Dict[str, Any]) -> str:
     if not parts:
         return "No filters applied — querying all available comments."
 
+    if backend == "postgresql":
+        table_name = "filtered_comments"
+        mechanism = "the CTE"
+    else:
+        table_name = "comments"
+        mechanism = "automatic filtering"
+
     return (
-        "The following filters are pre-applied via automatic filtering. "
-        "Your queries against `comments` already respect these filters — "
+        f"The following filters are pre-applied via {mechanism}. "
+        f"Your queries against `{table_name}` already respect these filters — "
         "do NOT add extra WHERE clauses for them unless you need to sub-filter further.\n"
         + "\n".join(f"- {p}" for p in parts)
     )
@@ -260,6 +277,8 @@ Rules:
 - Reference exact numbers in the narrative
 - When quoting customer comments, use blockquotes (> ) and include the sentiment
 - If data is empty, say so clearly
+- If any tool returns an error about database connectivity, do NOT make up data. \
+Tell the user clearly that data is temporarily unavailable and suggest trying again.
 - Your FINAL step must call `final_answer(markdown_string)` where `markdown_string` \
 is the full markdown text with embedded ```chart fences. Do NOT return a dict — \
 call `final_answer()` with a plain string.
@@ -274,6 +293,84 @@ Prefer bar charts for >4 categories, pie charts for <=4."""
 _CHARTS_DISABLED_INSTRUCTION = """\
 ## Charts
 Focus on narrative analysis. Only include charts if the user explicitly asks for them."""
+
+
+_DATA_UNAVAILABLE_MSG = (
+    "I'm unable to access the data right now. The system is experiencing "
+    "connectivity issues with the database. Please try again in a few moments, "
+    "or contact support if the problem persists."
+)
+
+
+def _create_tools(
+    filters: Dict[str, Any],
+    model_alias: str,
+    tenant_slug: str,
+    include_search: bool = True,
+    include_analyze: bool = True,
+) -> tuple:
+    """Create agent tools with OpenSearch-first, PostgreSQL-fallback.
+
+    Returns:
+        ``(tools_list, schema_description, backend_name, shared_engine_or_None)``
+
+        * ``tools_list`` — ordered ``[sql, search?, analyze?]``
+        * ``schema_description`` — the schema string matching the active backend
+        * ``backend_name`` — ``"opensearch"`` or ``"postgresql"``
+        * ``shared_engine_or_None`` — the caller must dispose this in a finally block
+          when it is not None (PostgreSQL backend).
+    """
+    if config.OPENSEARCH_ENABLED:
+        try:
+            from core.services.opensearch_service import get_opensearch_service
+            os_service = get_opensearch_service()
+            health = os_service.health_check()
+            if health.get("status") == "error":
+                raise ConnectionError(f"OpenSearch unhealthy: {health.get('error')}")
+
+            tools = [AnalyticsSQLTool(filters=filters, tenant_slug=tenant_slug)]
+            if include_search:
+                tools.append(SearchCommentsTool(filters=filters, tenant_slug=tenant_slug))
+            if include_analyze:
+                tools.append(AnalyzeCommentsTool(
+                    filters=filters, model_alias=model_alias, tenant_slug=tenant_slug,
+                ))
+
+            logger.info("Using OpenSearch backend for agent tools")
+            return tools, OS_COMMENTS_SCHEMA_DESCRIPTION, "opensearch", None
+
+        except Exception as e:
+            logger.warning(f"OpenSearch unavailable, falling back to PostgreSQL: {e}")
+
+    # PostgreSQL fallback
+    from sqlalchemy import text as sa_text
+    try:
+        shared_engine = create_engine(
+            _build_sync_database_url(),
+            pool_size=1,
+            max_overflow=0,
+            pool_pre_ping=True,
+        )
+        # Quick connectivity check
+        with shared_engine.connect() as conn:
+            conn.execute(sa_text("SELECT 1"))
+    except Exception as pg_err:
+        logger.error(f"PostgreSQL also unavailable: {pg_err}")
+        raise ConnectionError(
+            "Both OpenSearch and PostgreSQL are unavailable. "
+            "Cannot create agent tools."
+        ) from pg_err
+
+    tools = [PGAnalyticsSQLTool(filters=filters, engine=shared_engine)]
+    if include_search:
+        tools.append(PGSearchCommentsTool(filters=filters, engine=shared_engine))
+    if include_analyze:
+        tools.append(PGAnalyzeCommentsTool(
+            filters=filters, model_alias=model_alias, engine=shared_engine,
+        ))
+
+    logger.info("Using PostgreSQL backend for agent tools (fallback)")
+    return tools, PG_COMMENTS_SCHEMA_DESCRIPTION, "postgresql", shared_engine
 
 
 class AnalyticsAgentService:
@@ -365,12 +462,20 @@ class AnalyticsAgentService:
         Returns:
             Dict with "narrative" (str), "charts" (list), and "uids" (list) keys
         """
-        sql_tool = AnalyticsSQLTool(filters=filters, tenant_slug=tenant_slug)
+        try:
+            tools, schema_desc, backend, shared_engine = _create_tools(
+                filters, model_alias, tenant_slug,
+                include_search=False, include_analyze=False,
+            )
+        except ConnectionError:
+            return {"narrative": _DATA_UNAVAILABLE_MSG, "charts": [], "uids": []}
+
+        sql_tool = tools[0]
 
         try:
             instructions = _ANALYTICS_BASE_PROMPT.format(
-                schema=COMMENTS_SCHEMA_DESCRIPTION,
-                active_filters=_describe_active_filters(filters),
+                schema=schema_desc,
+                active_filters=_describe_active_filters(filters, backend=backend),
                 answering_style=_build_answering_style(answer_styles),
             )
 
@@ -386,7 +491,6 @@ class AnalyticsAgentService:
                 on_step=on_step,
             )
 
-            # Collect UIDs from the SQL tool for the related-data section
             parsed["uids"] = sql_tool.fetch_sample_uids(limit=50)
 
             return parsed
@@ -400,6 +504,8 @@ class AnalyticsAgentService:
             }
         finally:
             sql_tool.cleanup()
+            if shared_engine:
+                shared_engine.dispose()
 
     # Regex to match ```chart\n{...}\n``` blocks
     _CHART_FENCE_RE = re.compile(
@@ -531,6 +637,8 @@ class AnalyticsAgentService:
     ) -> Dict[str, Any]:
         """Run the agent with SQL, search, and analysis tools.
 
+        Uses OpenSearch when available, falls back to PostgreSQL otherwise.
+
         Args:
             question: The user's question
             filters: Active filter context (datasets, brands, sentiments, etc.)
@@ -544,11 +652,16 @@ class AnalyticsAgentService:
         Returns:
             Dict with "narrative" (str), "charts" (list), and "uids" (list) keys
         """
-        sql_tool = AnalyticsSQLTool(filters=filters, tenant_slug=tenant_slug)
-        search_tool = SearchCommentsTool(filters=filters, tenant_slug=tenant_slug)
-        analyze_tool = AnalyzeCommentsTool(
-            filters=filters, model_alias=model_alias, tenant_slug=tenant_slug,
-        )
+        try:
+            tools, schema_desc, backend, shared_engine = _create_tools(
+                filters, model_alias, tenant_slug,
+                include_search=True, include_analyze=True,
+            )
+        except ConnectionError:
+            return {"narrative": _DATA_UNAVAILABLE_MSG, "charts": [], "uids": []}
+
+        # tools = [sql_tool, search_tool, analyze_tool]
+        sql_tool, search_tool, analyze_tool = tools[0], tools[1], tools[2]
 
         try:
             charts_instruction = (
@@ -557,8 +670,8 @@ class AnalyticsAgentService:
             )
 
             instructions = _UNIFIED_BASE_PROMPT.format(
-                schema=COMMENTS_SCHEMA_DESCRIPTION,
-                active_filters=_describe_active_filters(filters),
+                schema=schema_desc,
+                active_filters=_describe_active_filters(filters, backend=backend),
                 answering_style=_build_answering_style(answer_styles),
                 charts_instruction=charts_instruction,
             )
@@ -601,3 +714,5 @@ class AnalyticsAgentService:
             sql_tool.cleanup()
             search_tool.cleanup()
             analyze_tool.cleanup()
+            if shared_engine:
+                shared_engine.dispose()

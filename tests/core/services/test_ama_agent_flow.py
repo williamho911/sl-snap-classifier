@@ -80,6 +80,34 @@ def _make_os_search_response(hits_sources, scroll_id=None):
     return response
 
 
+def _make_mock_pg_engine():
+    """Create a mock SQLAlchemy engine for PG tool tests.
+
+    Returns (engine_mock, conn_mock). Use conn_mock.execute.side_effect
+    to configure return values for SET + query calls.
+    """
+    engine = MagicMock()
+    conn = MagicMock()
+    engine.connect.return_value.__enter__ = MagicMock(return_value=conn)
+    engine.connect.return_value.__exit__ = MagicMock(return_value=False)
+    return engine, conn
+
+
+def _setup_pg_query_result(conn, columns, rows):
+    """Configure mock PG connection to return results after SET commands.
+
+    The PG tools call conn.execute() three times:
+      1. SET TRANSACTION READ ONLY
+      2. SET statement_timeout
+      3. The actual query → returns this result
+    """
+    result = MagicMock()
+    result.keys.return_value = columns
+    result.fetchall.return_value = [tuple(r) for r in rows]
+    conn.execute.side_effect = [MagicMock(), MagicMock(), result]
+    return result
+
+
 # ============================================================================
 # 1. SQL Tool Tests
 # ============================================================================
@@ -451,6 +479,480 @@ class TestBuildDslFilter:
 
 
 # ============================================================================
+# 4b. CTE SQL Builder Tests (PostgreSQL)
+# ============================================================================
+
+class TestBuildCteSql:
+    """Tests for the PostgreSQL CTE filter builder."""
+
+    def test_empty_filters(self):
+        from core.services.analytics.sql_tool import _build_cte_sql
+        cte, params = _build_cte_sql({})
+        assert "WITH filtered_comments AS" in cte
+        assert "c.has_error = false" in cte
+        assert params == {}
+
+    def test_datasets_filter(self):
+        from core.services.analytics.sql_tool import _build_cte_sql
+        cte, params = _build_cte_sql({"datasets": ["DS1", "DS2"]})
+        assert "d.name = ANY(:datasets)" in cte
+        assert params["datasets"] == ["DS1", "DS2"]
+
+    def test_brands_filter(self):
+        from core.services.analytics.sql_tool import _build_cte_sql
+        cte, params = _build_cte_sql({"brands": ["Brand A"]})
+        assert "brand_name::jsonb ?| :brands" in cte
+        assert params["brands"] == ["Brand A"]
+
+    def test_sentiments_capitalized(self):
+        from core.services.analytics.sql_tool import _build_cte_sql
+        cte, params = _build_cte_sql({"sentiments": ["positive", "negative"]})
+        assert "main_sentiment" in cte
+        assert params["sentiments"] == ["Positive", "Negative"]
+
+    def test_categories_filter(self):
+        from core.services.analytics.sql_tool import _build_cte_sql
+        cte, params = _build_cte_sql({"categories": ["Service"]})
+        assert "category_name" in cte
+        assert params["categories"] == ["Service"]
+
+    def test_products_filter(self):
+        from core.services.analytics.sql_tool import _build_cte_sql
+        cte, params = _build_cte_sql({"products": ["Product X"]})
+        assert "product_name" in cte
+        assert params["products"] == ["Product X"]
+
+    def test_date_range(self):
+        from core.services.analytics.sql_tool import _build_cte_sql
+        cte, params = _build_cte_sql({
+            "start_date": "2025-01-01",
+            "end_date": "2025-12-31",
+        })
+        assert "c.comment_date >= :start_date" in cte
+        assert "c.comment_date <= :end_date" in cte
+
+    def test_all_filters_combined(self):
+        from core.services.analytics.sql_tool import _build_cte_sql
+        cte, params = _build_cte_sql({
+            "datasets": ["DS1"],
+            "brands": ["B1"],
+            "sentiments": ["positive"],
+            "categories": ["Cat1"],
+            "products": ["Prod1"],
+            "start_date": "2025-01-01",
+            "end_date": "2025-12-31",
+        })
+        assert "d.name = ANY(:datasets)" in cte
+        assert "brand_name::jsonb ?| :brands" in cte
+        assert "main_sentiment" in cte
+        assert "category_name" in cte
+        assert "product_name" in cte
+        assert "c.comment_date >= :start_date" in cte
+        assert "c.comment_date <= :end_date" in cte
+
+
+# ============================================================================
+# 4c. PG SQL Tool Tests
+# ============================================================================
+
+class TestPGAnalyticsSQLTool:
+    """Tests for the PostgreSQL fallback sql_query tool."""
+
+    def _make_tool(self):
+        engine, conn = _make_mock_pg_engine()
+        from core.services.analytics.sql_tool import PGAnalyticsSQLTool
+        tool = PGAnalyticsSQLTool(filters=SAMPLE_FILTERS, engine=engine)
+        return tool, engine, conn
+
+    def test_rejects_non_select(self):
+        tool, _, _ = self._make_tool()
+        assert "Error: Only SELECT" in tool.forward("DELETE FROM filtered_comments")
+
+    def test_rejects_forbidden_statements(self):
+        tool, _, _ = self._make_tool()
+        result = tool.forward("SELECT * FROM filtered_comments; DROP TABLE comments")
+        assert "forbidden" in result.lower()
+
+    def test_wraps_query_in_cte(self):
+        tool, _, conn = self._make_tool()
+        _setup_pg_query_result(conn, ["cnt"], [(42,)])
+
+        tool.forward("SELECT COUNT(*) AS cnt FROM filtered_comments")
+
+        sent_sql = str(conn.execute.call_args_list[2][0][0])
+        assert "WITH filtered_comments AS" in sent_sql
+
+    def test_auto_appends_limit(self):
+        tool, _, conn = self._make_tool()
+        _setup_pg_query_result(conn, ["cnt"], [(42,)])
+
+        tool.forward("SELECT COUNT(*) AS cnt FROM filtered_comments")
+
+        sent_sql = str(conn.execute.call_args_list[2][0][0])
+        assert "LIMIT" in sent_sql
+
+    def test_does_not_double_limit(self):
+        tool, _, conn = self._make_tool()
+        _setup_pg_query_result(conn, ["cnt"], [(42,)])
+
+        tool.forward("SELECT COUNT(*) AS cnt FROM filtered_comments LIMIT 10")
+
+        sent_sql = str(conn.execute.call_args_list[2][0][0])
+        assert sent_sql.upper().count("LIMIT") == 1
+
+    def test_returns_csv_format(self):
+        tool, _, conn = self._make_tool()
+        _setup_pg_query_result(
+            conn, ["uid", "sentiment"],
+            [("uid1", "Positive"), ("uid2", "Negative")],
+        )
+
+        result = tool.forward("SELECT uid, sentiment FROM filtered_comments LIMIT 10")
+
+        assert "2 rows returned:" in result
+        assert "uid, sentiment" in result
+        assert "uid1, Positive" in result
+        assert "uid2, Negative" in result
+
+    def test_collects_uids(self):
+        tool, _, conn = self._make_tool()
+        _setup_pg_query_result(
+            conn, ["uid", "sentiment"],
+            [("uid1", "Positive"), ("uid2", "Negative")],
+        )
+
+        tool.forward("SELECT uid, sentiment FROM filtered_comments LIMIT 10")
+
+        assert tool.collected_uids == ["uid1", "uid2"]
+
+    def test_empty_result(self):
+        tool, _, conn = self._make_tool()
+        _setup_pg_query_result(conn, ["cnt"], [])
+
+        result = tool.forward("SELECT COUNT(*) FROM filtered_comments LIMIT 10")
+        assert "0 rows" in result
+
+    def test_error_includes_hint(self):
+        tool, _, conn = self._make_tool()
+        conn.execute.side_effect = Exception("connection refused")
+
+        result = tool.forward("SELECT COUNT(*) FROM filtered_comments")
+        assert "do not guess" in result.lower()
+
+    def test_cleanup_disposes_own_engine(self):
+        from core.services.analytics.sql_tool import PGAnalyticsSQLTool
+        engine_mock = MagicMock()
+        tool = PGAnalyticsSQLTool(filters=SAMPLE_FILTERS, engine=engine_mock)
+        tool._owns_engine = True
+        tool.cleanup()
+        engine_mock.dispose.assert_called_once()
+
+    def test_cleanup_skips_shared_engine(self):
+        tool, engine, _ = self._make_tool()
+        tool.cleanup()
+        engine.dispose.assert_not_called()
+
+
+# ============================================================================
+# 4d. PG Search Tool Tests
+# ============================================================================
+
+class TestPGSearchCommentsTool:
+    """Tests for the PostgreSQL fallback search_comments tool."""
+
+    def _make_tool(self):
+        engine, conn = _make_mock_pg_engine()
+        from core.services.analytics.search_tool import PGSearchCommentsTool
+        tool = PGSearchCommentsTool(filters=SAMPLE_FILTERS, engine=engine)
+        return tool, engine, conn
+
+    def test_empty_query_rejected(self):
+        tool, _, _ = self._make_tool()
+        assert "Error" in tool.forward("")
+
+    def test_uses_fulltext_search(self):
+        tool, _, conn = self._make_tool()
+        _setup_pg_query_result(
+            conn, ["uid", "sentiment", "date", "comment"],
+            [("uid1", "Positive", "2025-03-01", "credit card issue")],
+        )
+
+        tool.forward("credit")
+
+        sent_sql = str(conn.execute.call_args_list[2][0][0])
+        assert "to_tsvector" in sent_sql
+        assert "plainto_tsquery" in sent_sql
+
+    def test_respects_max_limit(self):
+        tool, _, conn = self._make_tool()
+        _setup_pg_query_result(conn, ["uid", "sentiment", "date", "comment"], [])
+
+        tool.forward("test", limit=999)
+
+        params = conn.execute.call_args_list[2][0][1]
+        assert params["search_limit"] <= 200
+
+    def test_collects_uids(self):
+        tool, _, conn = self._make_tool()
+        _setup_pg_query_result(
+            conn, ["uid", "sentiment", "date", "comment"],
+            [
+                ("uid1", "Positive", "2025-03-01", "comment 1"),
+                ("uid2", "Negative", "2025-03-02", "comment 2"),
+            ],
+        )
+
+        tool.forward("test")
+        assert tool.collected_uids == ["uid1", "uid2"]
+
+    def test_no_results_message(self):
+        tool, _, conn = self._make_tool()
+        _setup_pg_query_result(conn, ["uid", "sentiment", "date", "comment"], [])
+
+        result = tool.forward("nonexistent_xyz")
+        assert "No comments found" in result
+
+    def test_output_format(self):
+        tool, _, conn = self._make_tool()
+        _setup_pg_query_result(
+            conn, ["uid", "sentiment", "date", "comment"],
+            [("uid42", "Negative", "2025-06-15", "terrible service")],
+        )
+
+        result = tool.forward("terrible")
+        assert "[UID: uid42]" in result
+        assert "[Negative]" in result
+        assert "terrible service" in result
+
+    def test_error_includes_hint(self):
+        tool, _, conn = self._make_tool()
+        conn.execute.side_effect = Exception("connection refused")
+
+        result = tool.forward("test query")
+        assert "do not guess" in result.lower()
+
+    def test_cleanup_skips_shared_engine(self):
+        tool, engine, _ = self._make_tool()
+        tool.cleanup()
+        engine.dispose.assert_not_called()
+
+
+# ============================================================================
+# 4e. PG Analyze Tool Tests
+# ============================================================================
+
+class TestPGAnalyzeCommentsTool:
+    """Tests for the PostgreSQL fallback analyze_comments tool."""
+
+    def _make_tool(self):
+        engine, conn = _make_mock_pg_engine()
+        from core.services.analytics.analyze_tool import PGAnalyzeCommentsTool
+        tool = PGAnalyzeCommentsTool(
+            filters=SAMPLE_FILTERS, model_alias="Fast", engine=engine,
+        )
+        return tool, engine, conn
+
+    def test_empty_question_rejected(self):
+        tool, _, _ = self._make_tool()
+        assert "Error" in tool.forward("")
+
+    def test_no_comments_returns_message(self):
+        tool, _, conn = self._make_tool()
+        _setup_pg_query_result(conn, ["uid", "sentiment", "comment"], [])
+
+        result = tool.forward("Why are customers negative?")
+        assert "No comments found" in result
+
+    @patch("core.services.analytics.analyze_tool._analyze_one_chunk")
+    def test_chunks_comments_correctly(self, mock_analyze_chunk):
+        tool, _, conn = self._make_tool()
+        rows = [(f"uid{i}", "Positive", f"comment {i}") for i in range(1000)]
+        _setup_pg_query_result(conn, ["uid", "sentiment", "comment"], rows)
+        mock_analyze_chunk.return_value = "Chunk analysis result"
+
+        result = tool.forward("What are the main themes?")
+
+        # 1000 / 400 = 2.5 → 3 chunks
+        assert mock_analyze_chunk.call_count == 3
+        assert "1,000 comments" in result
+        assert "3 segments" in result
+
+    @patch("core.services.analytics.analyze_tool._analyze_one_chunk")
+    def test_collects_uids(self, mock_analyze_chunk):
+        tool, _, conn = self._make_tool()
+        rows = [(f"uid{i}", "Positive", f"comment {i}") for i in range(5)]
+        _setup_pg_query_result(conn, ["uid", "sentiment", "comment"], rows)
+        mock_analyze_chunk.return_value = "Analysis result"
+
+        tool.forward("Question?")
+        assert len(tool.collected_uids) == 5
+
+    @patch("core.services.analytics.analyze_tool._analyze_one_chunk")
+    def test_rate_limit_second_call(self, mock_analyze_chunk):
+        tool, _, conn = self._make_tool()
+        rows = [(f"uid{i}", "Positive", f"comment {i}") for i in range(5)]
+        _setup_pg_query_result(conn, ["uid", "sentiment", "comment"], rows)
+        mock_analyze_chunk.return_value = "Analysis result"
+
+        result1 = tool.forward("What are the themes?")
+        assert "Analysis result" in result1 or "comments" in result1
+
+        result2 = tool.forward("What else?")
+        assert "can only be called once" in result2
+
+    def test_error_includes_hint(self):
+        tool, _, _ = self._make_tool()
+        # Mock _fetch_comments to raise (it normally catches its own exceptions)
+        tool._fetch_comments = MagicMock(side_effect=RuntimeError("connection lost"))
+
+        result = tool.forward("Why negative?")
+        assert "do not guess" in result.lower()
+
+    def test_cleanup_disposes_own_engine(self):
+        from core.services.analytics.analyze_tool import PGAnalyzeCommentsTool
+        engine_mock = MagicMock()
+        tool = PGAnalyzeCommentsTool(
+            filters=SAMPLE_FILTERS, model_alias="Fast", engine=engine_mock,
+        )
+        tool._owns_engine = True
+        tool.cleanup()
+        engine_mock.dispose.assert_called_once()
+
+    def test_cleanup_skips_shared_engine(self):
+        tool, engine, _ = self._make_tool()
+        tool.cleanup()
+        engine.dispose.assert_not_called()
+
+
+# ============================================================================
+# 4f. Backend Selection Tests
+# ============================================================================
+
+class TestCreateTools:
+    """Tests for _create_tools backend selection (OpenSearch vs PostgreSQL)."""
+
+    @patch("core.services.analytics.agent_service.AnalyzeCommentsTool")
+    @patch("core.services.analytics.agent_service.SearchCommentsTool")
+    @patch("core.services.analytics.agent_service.AnalyticsSQLTool")
+    @patch("core.services.opensearch_service.get_opensearch_service")
+    @patch("core.services.analytics.agent_service.config")
+    def test_os_healthy_returns_os_tools(
+        self, mock_config, mock_get_os, MockSQL, MockSearch, MockAnalyze,
+    ):
+        mock_config.OPENSEARCH_ENABLED = True
+        os_service = MagicMock()
+        os_service.health_check.return_value = {"status": "green"}
+        mock_get_os.return_value = os_service
+
+        from core.services.analytics.agent_service import _create_tools
+        tools, schema, backend, engine = _create_tools(
+            SAMPLE_FILTERS, "Fast", "default",
+        )
+
+        assert backend == "opensearch"
+        assert engine is None
+        assert len(tools) == 3
+        MockSQL.assert_called_once()
+        MockSearch.assert_called_once()
+        MockAnalyze.assert_called_once()
+
+    @patch("core.services.analytics.agent_service.PGAnalyzeCommentsTool")
+    @patch("core.services.analytics.agent_service.PGSearchCommentsTool")
+    @patch("core.services.analytics.agent_service.PGAnalyticsSQLTool")
+    @patch("core.services.analytics.agent_service.create_engine")
+    @patch("core.services.analytics.agent_service._build_sync_database_url")
+    @patch("core.services.opensearch_service.get_opensearch_service")
+    @patch("core.services.analytics.agent_service.config")
+    def test_os_unhealthy_falls_back_to_pg(
+        self, mock_config, mock_get_os, mock_build_url, mock_engine,
+        MockPGSQL, MockPGSearch, MockPGAnalyze,
+    ):
+        mock_config.OPENSEARCH_ENABLED = True
+        os_service = MagicMock()
+        os_service.health_check.return_value = {"status": "error", "error": "down"}
+        mock_get_os.return_value = os_service
+
+        mock_build_url.return_value = "postgresql+psycopg2://u:p@localhost/db"
+        engine_mock, _ = _make_mock_pg_engine()
+        mock_engine.return_value = engine_mock
+
+        from core.services.analytics.agent_service import _create_tools
+        tools, schema, backend, shared_engine = _create_tools(
+            SAMPLE_FILTERS, "Fast", "default",
+        )
+
+        assert backend == "postgresql"
+        assert shared_engine is engine_mock
+        assert "filtered_comments" in schema
+        MockPGSQL.assert_called_once()
+        MockPGSearch.assert_called_once()
+        MockPGAnalyze.assert_called_once()
+
+    @patch("core.services.analytics.agent_service.PGAnalyzeCommentsTool")
+    @patch("core.services.analytics.agent_service.PGSearchCommentsTool")
+    @patch("core.services.analytics.agent_service.PGAnalyticsSQLTool")
+    @patch("core.services.analytics.agent_service.create_engine")
+    @patch("core.services.analytics.agent_service._build_sync_database_url")
+    @patch("core.services.analytics.agent_service.config")
+    def test_os_disabled_uses_pg(
+        self, mock_config, mock_build_url, mock_engine,
+        MockPGSQL, MockPGSearch, MockPGAnalyze,
+    ):
+        mock_config.OPENSEARCH_ENABLED = False
+
+        mock_build_url.return_value = "postgresql+psycopg2://u:p@localhost/db"
+        engine_mock, _ = _make_mock_pg_engine()
+        mock_engine.return_value = engine_mock
+
+        from core.services.analytics.agent_service import _create_tools
+        tools, schema, backend, shared_engine = _create_tools(
+            SAMPLE_FILTERS, "Fast", "default",
+        )
+
+        assert backend == "postgresql"
+        assert shared_engine is engine_mock
+        MockPGSQL.assert_called_once()
+
+    @patch("core.services.analytics.agent_service.create_engine")
+    @patch("core.services.analytics.agent_service._build_sync_database_url")
+    @patch("core.services.opensearch_service.get_opensearch_service")
+    @patch("core.services.analytics.agent_service.config")
+    def test_both_backends_down_raises(
+        self, mock_config, mock_get_os, mock_build_url, mock_engine,
+    ):
+        mock_config.OPENSEARCH_ENABLED = True
+        os_service = MagicMock()
+        os_service.health_check.return_value = {"status": "error", "error": "down"}
+        mock_get_os.return_value = os_service
+
+        mock_build_url.return_value = "postgresql+psycopg2://u:p@localhost/db"
+        mock_engine.side_effect = Exception("PG connection failed")
+
+        from core.services.analytics.agent_service import _create_tools
+        with pytest.raises(ConnectionError, match="Both OpenSearch and PostgreSQL"):
+            _create_tools(SAMPLE_FILTERS, "Fast", "default")
+
+    @patch("core.services.analytics.agent_service.AnalyticsSQLTool")
+    @patch("core.services.opensearch_service.get_opensearch_service")
+    @patch("core.services.analytics.agent_service.config")
+    def test_include_flags_control_tool_count(
+        self, mock_config, mock_get_os, MockSQL,
+    ):
+        mock_config.OPENSEARCH_ENABLED = True
+        os_service = MagicMock()
+        os_service.health_check.return_value = {"status": "green"}
+        mock_get_os.return_value = os_service
+
+        from core.services.analytics.agent_service import _create_tools
+        tools, _, _, _ = _create_tools(
+            SAMPLE_FILTERS, "Fast", "default",
+            include_search=False, include_analyze=False,
+        )
+
+        assert len(tools) == 1  # Only SQL tool
+
+
+# ============================================================================
 # 5. Agent Service Tests
 # ============================================================================
 
@@ -748,6 +1250,18 @@ class TestAgentServiceRunAgent:
         prompt = MockAgent.return_value.run.call_args[0][0]
         assert "Previous question" in prompt
         assert "follow up" in prompt
+
+    @patch("core.services.analytics.agent_service._create_tools")
+    def test_connection_error_returns_unavailable_msg(self, mock_create_tools):
+        mock_create_tools.side_effect = ConnectionError("Both backends down")
+
+        from core.services.analytics.agent_service import AnalyticsAgentService
+        service = AnalyticsAgentService()
+        result = service.run_agent(question="test", filters=SAMPLE_FILTERS)
+
+        assert "unable to access" in result["narrative"].lower()
+        assert result["charts"] == []
+        assert result["uids"] == []
 
 
 # ============================================================================
@@ -1299,6 +1813,18 @@ class TestDescribeActiveFilters:
         desc = _describe_active_filters({"datasets": ["DS1"]})
         assert "do NOT add extra WHERE" in desc or "already respect" in desc
 
+    def test_postgresql_backend_mentions_cte(self):
+        from core.services.analytics.agent_service import _describe_active_filters
+        desc = _describe_active_filters({"datasets": ["DS1"]}, backend="postgresql")
+        assert "filtered_comments" in desc
+        assert "CTE" in desc
+
+    def test_opensearch_backend_mentions_comments(self):
+        from core.services.analytics.agent_service import _describe_active_filters
+        desc = _describe_active_filters({"datasets": ["DS1"]}, backend="opensearch")
+        assert "`comments`" in desc
+        assert "automatic filtering" in desc
+
 
 # ============================================================================
 # 12. Parse Result Tests
@@ -1409,7 +1935,7 @@ class TestDescribeStep:
         from core.services.analytics.agent_service import _describe_step
         step = self._make_step(tool_calls=[self._make_tool_call("sql_query")])
         result = _describe_step(step)
-        assert result == "Running SQL query..."
+        assert result == "Running queries..."
 
     def test_tool_call_search(self):
         from core.services.analytics.agent_service import _describe_step
@@ -1422,6 +1948,12 @@ class TestDescribeStep:
         step = self._make_step(tool_calls=[self._make_tool_call("analyze_comments")])
         result = _describe_step(step)
         assert result == "Analyzing comments..."
+
+    def test_tool_call_final_answer(self):
+        from core.services.analytics.agent_service import _describe_step
+        step = self._make_step(tool_calls=[self._make_tool_call("final_answer")])
+        result = _describe_step(step)
+        assert result == "Preparing answer..."
 
     def test_tool_call_unknown_tool(self):
         from core.services.analytics.agent_service import _describe_step
