@@ -251,6 +251,13 @@ class Config(BaseConfig):
                 "OPENAI_API_KEY, or ANTHROPIC_API_KEY in your .env file."
             )
 
+    # Gemini Batch API
+    GEMINI_BATCH_API_ENABLED: bool = True
+    GEMINI_BATCH_THRESHOLD_ROWS: int = 10
+    # GEMINI_BATCH_POLL_INTERVAL: int = 1800  # seconds (30 minutes)
+    GEMINI_BATCH_POLL_INTERVAL: int = 30  # seconds
+    GEMINI_BATCH_MAX_POLL_HOURS: int = 48
+
     # AWS S3 Configuration (load from environment)
     AWS_ACCESS_KEY_ID: Optional[str] = None
     AWS_SECRET_ACCESS_KEY: Optional[str] = None

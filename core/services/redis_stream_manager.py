@@ -25,11 +25,18 @@ class RedisStreamManager:
             redis_url = config.redis_url
             
             # Async client for async operations
+            async_ssl_config = {}
+            if config.redis_tls_enabled:
+                async_ssl_config = {
+                    'ssl_cert_reqs': None,
+                    'ssl_check_hostname': False,
+                    'ssl_ca_certs': None,
+                }
             self.redis_client = aioredis.from_url(
                 redis_url,
                 socket_connect_timeout=5,
                 socket_timeout=5,
-                ssl_cert_reqs=None if config.redis_tls_enabled else None  # Don't verify SSL certs for ElastiCache
+                **async_ssl_config,
             )
             
             # Sync client for stream operations

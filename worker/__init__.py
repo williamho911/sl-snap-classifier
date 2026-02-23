@@ -26,6 +26,8 @@ celery_app.conf.task_routes = {
     "worker.tasks.analytics.process_analytics_with_celery": "ama-queue",
     "process_ama_agent": "ama-queue",
     "worker.tasks.ama_agent.process_ama_agent": "ama-queue",
+    "poll_batch_classification": "classification-queue",
+    "worker.tasks.classification.poll_batch_classification": "classification-queue",
 }
 
 # =============================================================================
@@ -206,3 +208,4 @@ from worker.tasks import classification, ama, analytics, ama_agent
 from worker.tasks.ama import process_rag_with_celery, process_single_chunk_parallel, combine_chunk_results  # noqa: F401 — legacy
 from worker.tasks.analytics import process_analytics_with_celery  # noqa: F401 — legacy
 from worker.tasks.ama_agent import process_ama_agent
+from worker.tasks.classification import poll_batch_classification  # noqa: F401 — batch API polling

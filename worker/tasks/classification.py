@@ -2,7 +2,11 @@
 Celery tasks for S3 file classification processing.
 """
 import tempfile
+import io
+import gzip
+import json
 import pandas as pd
+import redis as redis_lib
 from typing import Optional, Dict, Any
 from celery import current_task
 import traceback
@@ -12,6 +16,7 @@ import asyncio
 from worker import celery_app
 from core.services.s3_client import S3Client
 from core.services.gemini_client import GeminiClient
+from core.services.gemini_batch_service import GeminiBatchService
 from core.config import config
 from app.repositories.comment import CommentRepository
 from app.repositories.dataset import DatasetRepository
@@ -120,6 +125,123 @@ async def _mark_job_failed(celery_task_id: str, error_message: str):
             return await job_repo.mark_failed(celery_task_id, error_message)
     finally:
         await engine.dispose()
+
+
+async def _update_job_batch_info(celery_task_id: str, batch_job_names_json: str):
+    """Update ClassificationJob with batch mode fields."""
+    engine, async_session = _get_db_session()
+    try:
+        async with async_session() as session:
+            job_repo = ClassificationJobRepository(ClassificationJob, session)
+            return await job_repo.update_status(
+                celery_task_id,
+                status="STARTED",
+                is_batch_mode=True,
+                gemini_batch_job_name=batch_job_names_json,
+            )
+    finally:
+        await engine.dispose()
+
+
+def _get_redis_client():
+    """Create a sync Redis client for batch data storage."""
+    redis_url = config.redis_url
+    ssl_config = {}
+    if config.redis_tls_enabled:
+        ssl_config = {
+            'ssl_cert_reqs': None,
+            'ssl_check_hostname': False,
+            'ssl_ca_certs': None,
+        }
+    return redis_lib.from_url(
+        redis_url,
+        socket_connect_timeout=10,
+        socket_timeout=30,
+        **ssl_config,
+    )
+
+
+def _store_batch_data(celery_task_id: str, df: pd.DataFrame, context: dict):
+    """Store DataFrame and context in Redis for batch polling task."""
+    r = _get_redis_client()
+    ttl = 172800  # 48 hours
+
+    # Store context as JSON
+    ctx_key = f"batch_ctx:{celery_task_id}"
+    r.set(ctx_key, json.dumps(context), ex=ttl)
+
+    # Store DataFrame as gzip-compressed pickle
+    df_key = f"batch_df:{celery_task_id}"
+    buffer = io.BytesIO()
+    df.to_pickle(buffer)
+    compressed = gzip.compress(buffer.getvalue())
+    r.set(df_key, compressed, ex=ttl)
+
+    logger.info(
+        f"[BATCH] Stored batch data in Redis: context={len(json.dumps(context))} bytes, "
+        f"df={len(compressed)} bytes ({len(df)} rows)"
+    )
+
+
+def _load_batch_data(celery_task_id: str):
+    """Load DataFrame and context from Redis."""
+    r = _get_redis_client()
+
+    # Load context
+    ctx_key = f"batch_ctx:{celery_task_id}"
+    ctx_raw = r.get(ctx_key)
+    if not ctx_raw:
+        raise Exception(f"Batch context not found in Redis for {celery_task_id}")
+    context = json.loads(ctx_raw)
+
+    # Load DataFrame
+    df_key = f"batch_df:{celery_task_id}"
+    df_raw = r.get(df_key)
+    if not df_raw:
+        raise Exception(f"Batch DataFrame not found in Redis for {celery_task_id}")
+    decompressed = gzip.decompress(df_raw)
+    df = pd.read_pickle(io.BytesIO(decompressed))
+
+    return df, context
+
+
+def _load_batch_context(celery_task_id: str):
+    """Load only the small batch context JSON from Redis (not the DataFrame).
+
+    Returns:
+        Parsed context dict, or None if the key is missing / expired.
+    """
+    try:
+        r = _get_redis_client()
+        ctx_raw = r.get(f"batch_ctx:{celery_task_id}")
+        if not ctx_raw:
+            return None
+        return json.loads(ctx_raw)
+    except Exception as e:
+        logger.warning(f"[BATCH] Failed to load batch context: {e}")
+        return None
+
+
+def _cleanup_batch_data(celery_task_id: str):
+    """Remove batch data from Redis."""
+    try:
+        r = _get_redis_client()
+        r.delete(f"batch_ctx:{celery_task_id}", f"batch_df:{celery_task_id}")
+    except Exception as e:
+        logger.warning(f"[BATCH] Failed to cleanup Redis data: {e}")
+
+
+def _collect_brands_from_df(df: pd.DataFrame, brands_set: set):
+    """Collect unique brand names from a DataFrame."""
+    for col in ['brand_name', 'Brand', 'brand', 'Brand Name', 'BRAND']:
+        if col in df.columns:
+            for val in df[col].dropna().unique():
+                if isinstance(val, str):
+                    for brand in val.split(','):
+                        brand = brand.strip()
+                        if brand:
+                            brands_set.add(brand)
+            break
 
 
 def apply_column_mapping(df: pd.DataFrame, column_mapping: Dict[str, str]) -> pd.DataFrame:
@@ -357,6 +479,7 @@ def classify_s3_file_task(
         Dict with processing results and statistics
     """
     try:
+        print("CMRSMSMSMSMSMSMSMMSMSS")
         # Get the Celery task ID
         celery_task_id = current_task.request.id
         logger.info(f"Starting classification task: {celery_task_id}")
@@ -417,7 +540,8 @@ def classify_s3_file_task(
         )
         
         # Process file in batches
-        for batch_df in s3_client.stream_excel_in_batches(s3_file_key, batch_size):
+        batch_generator = s3_client.stream_excel_in_batches(s3_file_key, batch_size)
+        for batch_df in batch_generator:
             batch_count += 1
             batch_info = batch_df.attrs.get('batch_info', {})
             
@@ -511,6 +635,113 @@ def classify_s3_file_task(
                 except Exception as dataset_error:
                     logger.warning(f"Dataset creation failed: {str(dataset_error)}, proceeding without dataset association")
                     dataset = None
+
+                # ============================================================
+                # BATCH MODE DECISION
+                # Auto-switch to Gemini Batch API for large datasets (50% cost savings)
+                # ============================================================
+                if (total_rows > config.GEMINI_BATCH_THRESHOLD_ROWS
+                        and config.GEMINI_BATCH_API_ENABLED):
+                    logger.info(
+                        f"[BATCH MODE] {total_rows} rows exceeds threshold "
+                        f"({config.GEMINI_BATCH_THRESHOLD_ROWS}). Using Gemini Batch API."
+                    )
+
+                    current_task.update_state(
+                        state='PROGRESS',
+                        meta={
+                            'status': 'Reading all data for batch submission...',
+                            'total_rows': total_rows,
+                            'is_batch_mode': True,
+                        }
+                    )
+
+                    # 1. Collect all raw batch DataFrames (first batch already loaded)
+                    all_raw_batches = [batch_df]
+                    _collect_brands_from_df(batch_df, all_brands)
+
+                    # Read remaining batches from the same generator
+                    for remaining_df in batch_generator:
+                        all_raw_batches.append(remaining_df)
+                        _collect_brands_from_df(remaining_df, all_brands)
+
+                    # 2. Combine all raw data into one DataFrame
+                    full_raw_df = pd.concat(all_raw_batches, ignore_index=True)
+
+                    # 3. Apply column mapping once on the full dataset
+                    if column_mapping:
+                        full_raw_df = apply_column_mapping(full_raw_df, column_mapping)
+
+                    # 4. Standardize once (assigns unique UIDs for the full dataset)
+                    full_df = standardize_excel_dataframe(full_raw_df, brand_name, country)
+                    logger.info(f"[BATCH MODE] Combined and standardized {len(full_df)} rows")
+
+                    # 5. Submit batch jobs (one per classification type)
+                    batch_service = GeminiBatchService()
+                    batch_job_names = batch_service.submit_classification_batch_jobs(
+                        full_df, classifications_to_run
+                    )
+                    batch_job_names_json = json.dumps(batch_job_names)
+
+                    # 6. Update ClassificationJob with batch info
+                    try:
+                        _run_async(_update_job_batch_info(
+                            celery_task_id, batch_job_names_json
+                        ))
+                    except Exception as e:
+                        logger.warning(f"[BATCH MODE] Failed to update job batch info: {e}")
+
+                    # 7. Store DataFrame and context in Redis (48h TTL)
+                    from datetime import datetime as _dt
+                    _store_batch_data(
+                        celery_task_id,
+                        full_df,
+                        {
+                            "dataset_id": str(dataset.id) if dataset else None,
+                            "dataset_name": final_dataset_name,
+                            "brand_name": ', '.join(sorted(all_brands)) if all_brands else brand_name,
+                            "country": country,
+                            "s3_file_key": s3_file_key,
+                            "total_rows": total_rows,
+                            "save_to_database": save_to_database,
+                            "batch_submitted_at": _dt.utcnow().isoformat(),
+                        }
+                    )
+
+                    # 8. Schedule polling task
+                    poll_batch_classification.apply_async(
+                        args=[celery_task_id, batch_job_names_json],
+                        countdown=config.GEMINI_BATCH_POLL_INTERVAL,
+                    )
+
+                    # 9. Update task state and return early
+                    current_task.update_state(
+                        state='PROGRESS',
+                        meta={
+                            'status': 'Batch jobs submitted to Gemini API (50% cost savings)',
+                            'is_batch_mode': True,
+                            'total_rows': total_rows,
+                            'batch_job_names': batch_job_names,
+                            'progress_percentage': 5,
+                        }
+                    )
+
+                    result = {
+                        'status': 'BATCH_SUBMITTED',
+                        'message': f'Submitted {len(batch_job_names)} batch jobs for {total_rows} rows',
+                        'is_batch_mode': True,
+                        'total_rows': total_rows,
+                        'batch_job_names': batch_job_names,
+                        'brand_name': ', '.join(sorted(all_brands)) if all_brands else brand_name,
+                        'country': country,
+                        's3_file_key': s3_file_key,
+                    }
+                    logger.info(f"[BATCH MODE] Batch jobs submitted: {batch_job_names}")
+                    return result
+
+            # ============================================================
+            # REAL-TIME PATH (existing behavior for small datasets)
+            # ============================================================
 
             # Collect all unique brands from this batch (runs for every batch)
             brand_columns = ['brand_name', 'Brand', 'brand', 'Brand Name', 'BRAND']
@@ -772,3 +1003,1275 @@ def classify_s3_file_task(
         )
 
         raise Exception(f"Classification task failed: {str(e)}")
+
+
+@celery_app.task(bind=True, name="poll_batch_classification")
+def poll_batch_classification(self, celery_task_id: str, batch_job_names_json: str):
+    """Poll Gemini Batch API status and process results when all jobs complete.
+
+    Self-rescheduling task that checks batch job states every GEMINI_BATCH_POLL_INTERVAL
+    seconds. When all jobs succeed, it parses results, merges them into the original
+    DataFrame, saves to DB, indexes to OpenSearch, and marks the job as complete.
+
+    Args:
+        celery_task_id: The original classify_s3_file_task's Celery task ID.
+        batch_job_names_json: JSON string mapping classification types to batch job names.
+    """
+    logger.info(f"[BATCH POLL] Checking batch jobs for task: {celery_task_id}")
+
+    try:
+        batch_job_names = json.loads(batch_job_names_json)
+        batch_service = GeminiBatchService()
+
+        # --- Timeout guard ---------------------------------------------------
+        from datetime import datetime as _dt
+
+        ctx = _load_batch_context(celery_task_id)
+        if ctx is None:
+            error_msg = (
+                "Batch context missing from Redis (expired or evicted). "
+                "Cannot continue polling."
+            )
+            logger.error(f"[BATCH POLL] {error_msg}")
+            _run_async(_mark_job_failed(celery_task_id, error_msg))
+            return {"status": "failed", "error": error_msg}
+
+        submitted_at_str = ctx.get("batch_submitted_at")
+        if submitted_at_str:
+            submitted_at = _dt.fromisoformat(submitted_at_str)
+            elapsed_hours = (_dt.utcnow() - submitted_at).total_seconds() / 3600
+
+            logger.info(
+                f"[BATCH POLL] Elapsed: {elapsed_hours:.1f}h "
+                f"(max {config.GEMINI_BATCH_MAX_POLL_HOURS}h)"
+            )
+
+            if elapsed_hours > config.GEMINI_BATCH_MAX_POLL_HOURS:
+                timeout_msg = (
+                    f"Batch polling timed out after {elapsed_hours:.1f} hours "
+                    f"(limit: {config.GEMINI_BATCH_MAX_POLL_HOURS}h). "
+                    f"Cancelling Gemini batch jobs."
+                )
+                logger.error(f"[BATCH POLL] {timeout_msg}")
+
+                # Cancel all Gemini batch jobs
+                try:
+                    batch_service.cancel_all_batch_jobs(batch_job_names)
+                    logger.info("[BATCH POLL] Cancelled all Gemini batch jobs")
+                except Exception as cancel_err:
+                    logger.warning(
+                        f"[BATCH POLL] Error cancelling batch jobs: {cancel_err}"
+                    )
+
+                _run_async(_mark_job_failed(celery_task_id, timeout_msg))
+                _cleanup_batch_data(celery_task_id)
+                return {
+                    "status": "timeout",
+                    "elapsed_hours": round(elapsed_hours, 1),
+                    "error": timeout_msg,
+                }
+        else:
+            # Old job without batch_submitted_at — skip timeout check
+            logger.info(
+                "[BATCH POLL] No batch_submitted_at in context, "
+                "skipping timeout check (legacy job)"
+            )
+        # --- End timeout guard ------------------------------------------------
+
+        # Check all batch job statuses
+        status_result = batch_service.check_all_batch_statuses(batch_job_names)
+        logger.info(f"[BATCH POLL] Statuses: {status_result['statuses']}")
+
+        if not status_result["all_complete"]:
+            # Not all jobs complete yet - reschedule
+            # Count individual succeeded jobs across all types
+            completed_count = sum(
+                1
+                for type_statuses in status_result["statuses"].values()
+                for s in (type_statuses if isinstance(type_statuses, list) else [type_statuses])
+                if s == "JOB_STATE_SUCCEEDED"
+            )
+            total_jobs = sum(
+                len(v) if isinstance(v, list) else 1
+                for v in status_result["statuses"].values()
+            )
+
+            # Update job progress
+            try:
+                _run_async(_update_job_progress(
+                    celery_task_id,
+                    current_batch=completed_count,
+                    processed_rows=0,
+                    total_rows=total_jobs,
+                ))
+            except Exception:
+                pass
+
+            # Reschedule
+            poll_batch_classification.apply_async(
+                args=[celery_task_id, batch_job_names_json],
+                countdown=config.GEMINI_BATCH_POLL_INTERVAL,
+            )
+            return {
+                "status": "polling",
+                "statuses": status_result["statuses"],
+            }
+
+        # All jobs complete
+        if not status_result["all_succeeded"]:
+            # Some jobs failed — collect types with any non-succeeded job
+            failed = {}
+            for t, type_statuses in status_result["statuses"].items():
+                states = type_statuses if isinstance(type_statuses, list) else [type_statuses]
+                non_succeeded = [s for s in states if s != "JOB_STATE_SUCCEEDED"]
+                if non_succeeded:
+                    failed[t] = non_succeeded
+            error_msg = f"Batch jobs failed: {failed}"
+            logger.error(f"[BATCH POLL] {error_msg}")
+            _run_async(_mark_job_failed(celery_task_id, error_msg))
+            _cleanup_batch_data(celery_task_id)
+            return {"status": "failed", "failed_types": failed}
+
+        # === ALL SUCCEEDED - Process results ===
+        logger.info(f"[BATCH POLL] All batch jobs succeeded, processing results...")
+
+        # 1. Collect results from batch API
+        all_results = batch_service.collect_all_results(batch_job_names)
+        logger.info(f"[BATCH POLL] Collected results for {len(all_results)} UIDs")
+
+        # 2. Load DataFrame and context from Redis
+        full_df, context = _load_batch_data(celery_task_id)
+        logger.info(f"[BATCH POLL] Loaded DataFrame ({len(full_df)} rows) from Redis")
+
+        # 3. Merge classification results into DataFrame
+        final_df = batch_service.merge_results_into_dataframe(full_df, all_results)
+        total_rows = context.get("total_rows", len(final_df))
+
+        # 4. Save to database if requested
+        total_saved_comments = 0
+        dataset_id_str = context.get("dataset_id")
+        dataset_name = context.get("dataset_name", "")
+        save_to_database = context.get("save_to_database", True)
+
+        if save_to_database and len(final_df) > 0:
+            from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
+            from sqlalchemy.orm import sessionmaker
+            from uuid import UUID
+
+            dataset_id = UUID(dataset_id_str) if dataset_id_str else None
+
+            # Save in chunks of 100 rows
+            chunk_size = 100
+            for start_idx in range(0, len(final_df), chunk_size):
+                chunk_df = final_df.iloc[start_idx:start_idx + chunk_size]
+                start_row_number = start_idx + 1
+
+                try:
+                    engine = create_async_engine(config.database_url, echo=False)
+                    async_session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+                    async def save_chunk(
+                        _engine=engine,
+                        _async_session=async_session,
+                        _chunk_df=chunk_df,
+                        _dataset_id=dataset_id,
+                        _start_row=start_row_number,
+                    ):
+                        try:
+                            async with _async_session() as session:
+                                comment_repo = CommentRepository(Comment, session)
+                                saved = await comment_repo.create_from_dataframe_batch(
+                                    _chunk_df,
+                                    dataset_id=_dataset_id,
+                                    session=session,
+                                    start_row_number=_start_row,
+                                )
+                                return saved
+                        finally:
+                            await _engine.dispose()
+
+                    saved_comments = _run_async(save_chunk())
+                    total_saved_comments += len(saved_comments)
+
+                    # Index to OpenSearch
+                    if config.OPENSEARCH_ENABLED and saved_comments:
+                        try:
+                            from core.services.opensearch_service import get_opensearch_service
+                            os_service = get_opensearch_service()
+                            tenant_slug = "cmrs"
+                            os_service.create_index(tenant_slug)
+
+                            os_docs = []
+                            for comment in saved_comments:
+                                doc = os_service.transform_comment_for_indexing(
+                                    comment.__dict__,
+                                    dataset_name=dataset_name,
+                                    tenant_slug=tenant_slug,
+                                )
+                                os_docs.append(doc)
+
+                            if os_docs:
+                                os_result = os_service.bulk_index(tenant_slug, os_docs)
+                                logger.info(
+                                    f"[BATCH POLL] Indexed chunk to OpenSearch: "
+                                    f"{os_result['success']} docs"
+                                )
+                        except Exception as os_error:
+                            logger.warning(
+                                f"[BATCH POLL] OpenSearch indexing error: {os_error}"
+                            )
+
+                except Exception as db_error:
+                    logger.error(
+                        f"[BATCH POLL] DB save error at row {start_idx}: {db_error}"
+                    )
+                    logger.error(f"[BATCH POLL] Traceback: {traceback.format_exc()}")
+
+            logger.info(f"[BATCH POLL] Saved {total_saved_comments} comments to DB")
+
+        # 5. Get validation summary
+        validation_summary = None
+        if save_to_database and dataset_id_str:
+            try:
+                from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
+                from sqlalchemy.orm import sessionmaker
+                from uuid import UUID
+
+                engine = create_async_engine(config.database_url, echo=False)
+                async_session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+                async def get_summary():
+                    try:
+                        async with async_session() as session:
+                            comment_repo = CommentRepository(Comment, session)
+                            return await comment_repo.get_validation_summary(
+                                UUID(dataset_id_str)
+                            )
+                    finally:
+                        await engine.dispose()
+
+                validation_summary = _run_async(get_summary())
+            except Exception as e:
+                logger.warning(f"[BATCH POLL] Failed to get validation summary: {e}")
+
+        # 6. Mark job completed
+        result = {
+            'status': 'SUCCESS',
+            'message': f'Batch classification completed for {total_rows} rows',
+            'is_batch_mode': True,
+            'total_rows': total_rows,
+            'total_processed_rows': len(final_df),
+            'total_saved_comments': total_saved_comments,
+            'brand_name': context.get('brand_name', ''),
+            'country': context.get('country', ''),
+            's3_file_key': context.get('s3_file_key', ''),
+            'saved_to_database': save_to_database,
+            'validation_summary': validation_summary,
+            'batch_job_names': batch_job_names,
+        }
+
+        try:
+            _run_async(_mark_job_completed(celery_task_id, result))
+            logger.info(f"[BATCH POLL] Marked job as completed: {celery_task_id}")
+        except Exception as e:
+            logger.warning(f"[BATCH POLL] Failed to mark job completed: {e}")
+
+        # 7. Cleanup Redis
+        _cleanup_batch_data(celery_task_id)
+
+        logger.info(f"[BATCH POLL] Batch classification completed: {result}")
+        return result
+
+    except Exception as e:
+        error_traceback = traceback.format_exc()
+        logger.error(f"[BATCH POLL] Error: {e}\n{error_traceback}")
+
+        try:
+            _run_async(_mark_job_failed(celery_task_id, str(e)))
+        except Exception:
+            pass
+
+        _cleanup_batch_data(celery_task_id)
+        raise
+
+
+# ============================================================
+# V2: Memory-Safe Classification Pipeline
+# ============================================================
+#
+# All functions below are self-contained; they do NOT reuse any
+# of the v1 helpers above (apply_column_mapping,
+# standardize_excel_dataframe, _store_batch_data, etc.).
+#
+# Peak memory target: 1 batch (~100 rows) resident at any time.
+# ============================================================
+
+
+# --------------- Step 1: Single-batch processing ---------------
+
+def _process_single_batch_v2(
+    raw_df: pd.DataFrame,
+    column_mapping: Dict[str, str],
+    uid_offset: int,
+) -> tuple:
+    """Process one raw Excel batch into a standardised DataFrame.
+
+    1. Apply column mapping (rename user columns -> system columns).
+    2. Ensure all required system columns exist, fill defaults.
+    3. Assign UIDs: UID{offset+1:05d} … UID{offset+N:05d}.
+
+    Args:
+        raw_df: Raw DataFrame straight from S3 streaming.
+        column_mapping: ``{system_field: source_column}`` mapping.
+        uid_offset: 0-based offset for UID numbering.
+
+    Returns:
+        ``(standardised_df, brands_set)``
+    """
+    df = raw_df  # operate on the batch directly — no full-dataset copy
+
+    # 1. Apply column mapping: source_column -> system_field
+    if column_mapping:
+        rename_dict = {}
+        for system_field, source_column in column_mapping.items():
+            if source_column and source_column in df.columns:
+                rename_dict[source_column] = system_field
+        if rename_dict:
+            df = df.rename(columns=rename_dict)
+
+    # 2. Ensure required system columns exist
+    REQUIRED_COLUMNS = [
+        'uid', 'comment_message', 'comment_date', 'brand_name',
+        'country', 'original_post_title', 'commenter_name',
+        'original_sentiment', 'comment_id',
+    ]
+    DEFAULTS = {
+        'uid': None,
+        'comment_message': '',
+        'comment_date': None,
+        'brand_name': None,
+        'country': None,
+        'original_post_title': '',
+        'commenter_name': 'Unknown',
+        'original_sentiment': 'neutral',
+        'comment_id': None,
+    }
+    for col in REQUIRED_COLUMNS:
+        if col not in df.columns:
+            df[col] = DEFAULTS.get(col)
+
+    # 3. Assign UIDs (always overwrite)
+    n = len(df)
+    df['uid'] = [f"UID{uid_offset + i + 1:05d}" for i in range(n)]
+
+    # Keep only the required columns (in order)
+    df = df[REQUIRED_COLUMNS]
+
+    # Collect unique brand names
+    brands: set = set()
+    for val in df['brand_name'].dropna().unique():
+        if isinstance(val, str):
+            for b in val.split(','):
+                b = b.strip()
+                if b:
+                    brands.add(b)
+
+    return df, brands
+
+
+# --------------- Step 2: S3 batch iterator ---------------
+
+def _iterate_s3_batches_v2(
+    s3_file_key: str,
+    batch_size: int,
+    column_mapping: Dict[str, str],
+):
+    """Generator yielding ``(standardised_df, batch_info)`` tuples.
+
+    Wraps :pymethod:`S3Client.stream_excel_in_batches` with
+    :pyfunc:`_process_single_batch_v2`.  Each iteration holds at most
+    one batch in memory.
+
+    Yields:
+        ``(standardised_df, info_dict)`` where ``info_dict`` contains
+        ``batch_number``, ``start_row``, ``end_row``, ``total_rows``,
+        ``is_last_batch``, and ``brands``.
+    """
+    s3_client = S3Client()
+    uid_offset = 0
+
+    for raw_batch in s3_client.stream_excel_in_batches(s3_file_key, batch_size):
+        raw_info = raw_batch.attrs.get('batch_info', {})
+
+        standardised, brands = _process_single_batch_v2(
+            raw_batch, column_mapping, uid_offset,
+        )
+        uid_offset += len(standardised)
+
+        info = {
+            'batch_number': raw_info.get('batch_number', 0),
+            'start_row': raw_info.get('start_row', 0),
+            'end_row': raw_info.get('end_row', 0),
+            'total_rows': raw_info.get('total_rows', 0),
+            'is_last_batch': raw_info.get('is_last_batch', False),
+            'brands': brands,
+        }
+        yield standardised, info
+
+
+# --------------- Step 3: File metadata extraction ---------------
+
+def _extract_file_metadata_v2(
+    s3_file_key: str,
+    batch_size: int,
+    column_mapping: Dict[str, str],
+) -> Dict[str, Any]:
+    """Read the first batch to extract dataset-level metadata.
+
+    Returns:
+        Dict with ``brand_name``, ``country``, ``total_rows``.
+    """
+    for standardised, info in _iterate_s3_batches_v2(
+        s3_file_key, batch_size, column_mapping,
+    ):
+        brand_name = None
+        country = None
+
+        # First non-null brand_name
+        non_null_brands = standardised['brand_name'].dropna()
+        if not non_null_brands.empty:
+            brand_name = str(non_null_brands.iloc[0])
+
+        # First non-null country
+        non_null_countries = standardised['country'].dropna()
+        if not non_null_countries.empty:
+            country = str(non_null_countries.iloc[0])
+
+        total_rows = info.get('total_rows', len(standardised))
+
+        # Discard the batch; we only needed the first one.
+        del standardised
+        return {
+            'brand_name': brand_name,
+            'country': country,
+            'total_rows': total_rows,
+        }
+
+    # Empty file
+    return {'brand_name': None, 'country': None, 'total_rows': 0}
+
+
+# --------------- Step 4: Redis context helpers ---------------
+
+def _save_context_v2(task_id: str, context_dict: dict):
+    """Store lightweight JSON context in Redis (48 h TTL)."""
+    r = _get_redis_client()
+    r.set(f"batch_ctx_v2:{task_id}", json.dumps(context_dict), ex=172800)
+    logger.info(
+        f"[V2] Saved context to Redis ({len(json.dumps(context_dict))} bytes) "
+        f"for task {task_id}"
+    )
+
+
+def _load_context_v2(task_id: str) -> Optional[dict]:
+    """Load JSON context from Redis, or ``None`` if missing."""
+    try:
+        r = _get_redis_client()
+        raw = r.get(f"batch_ctx_v2:{task_id}")
+        if not raw:
+            return None
+        return json.loads(raw)
+    except Exception as e:
+        logger.warning(f"[V2] Failed to load context: {e}")
+        return None
+
+
+def _cleanup_context_v2(task_id: str):
+    """Delete context key from Redis."""
+    try:
+        r = _get_redis_client()
+        r.delete(f"batch_ctx_v2:{task_id}")
+    except Exception as e:
+        logger.warning(f"[V2] Failed to cleanup context: {e}")
+
+
+# --------------- Step 5: DB helpers ---------------
+
+def _create_db_session_v2():
+    """Create a fresh async engine + session factory.  Caller must dispose."""
+    from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
+    from sqlalchemy.orm import sessionmaker
+
+    engine = create_async_engine(config.database_url, echo=False)
+    factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    return engine, factory
+
+
+def _run_async_v2(coro):
+    """Run an async coroutine in a new event loop (Celery-safe)."""
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        return loop.run_until_complete(coro)
+    finally:
+        loop.close()
+
+
+async def _create_job_v2(
+    celery_task_id: str,
+    s3_file_key: str,
+    dataset_name: Optional[str],
+    batch_size: int,
+    save_to_database: bool,
+):
+    engine, factory = _create_db_session_v2()
+    try:
+        async with factory() as session:
+            repo = ClassificationJobRepository(ClassificationJob, session)
+            return await repo.create_job(
+                celery_task_id=celery_task_id,
+                s3_file_key=s3_file_key,
+                dataset_name=dataset_name,
+                batch_size=batch_size,
+                save_to_database=save_to_database,
+            )
+    finally:
+        await engine.dispose()
+
+
+async def _mark_started_v2(celery_task_id: str, total_rows: int = 0):
+    engine, factory = _create_db_session_v2()
+    try:
+        async with factory() as session:
+            repo = ClassificationJobRepository(ClassificationJob, session)
+            return await repo.mark_started(celery_task_id, total_rows)
+    finally:
+        await engine.dispose()
+
+
+async def _update_progress_v2(
+    celery_task_id: str,
+    current_batch: int,
+    processed_rows: int,
+    total_rows: int,
+    total_saved_comments: int = 0,
+):
+    engine, factory = _create_db_session_v2()
+    try:
+        async with factory() as session:
+            repo = ClassificationJobRepository(ClassificationJob, session)
+            return await repo.update_progress(
+                celery_task_id, current_batch, processed_rows,
+                total_rows, total_saved_comments,
+            )
+    finally:
+        await engine.dispose()
+
+
+async def _mark_completed_v2(celery_task_id: str, results: dict):
+    engine, factory = _create_db_session_v2()
+    try:
+        async with factory() as session:
+            repo = ClassificationJobRepository(ClassificationJob, session)
+            return await repo.mark_completed(celery_task_id, results)
+    finally:
+        await engine.dispose()
+
+
+async def _mark_failed_v2(celery_task_id: str, error_message: str):
+    engine, factory = _create_db_session_v2()
+    try:
+        async with factory() as session:
+            repo = ClassificationJobRepository(ClassificationJob, session)
+            return await repo.mark_failed(celery_task_id, error_message)
+    finally:
+        await engine.dispose()
+
+
+async def _update_job_batch_info_v2(celery_task_id: str, batch_job_names_json: str):
+    engine, factory = _create_db_session_v2()
+    try:
+        async with factory() as session:
+            repo = ClassificationJobRepository(ClassificationJob, session)
+            return await repo.update_status(
+                celery_task_id,
+                status="STARTED",
+                is_batch_mode=True,
+                gemini_batch_job_name=batch_job_names_json,
+            )
+    finally:
+        await engine.dispose()
+
+
+def _save_batch_to_db_v2(
+    df: pd.DataFrame,
+    dataset_id,
+    dataset_name: str,
+    start_row: int,
+):
+    """Save one batch to PostgreSQL + OpenSearch.  Self-contained."""
+    from uuid import UUID
+
+    if dataset_id and isinstance(dataset_id, str):
+        dataset_id = UUID(dataset_id)
+
+    async def _save():
+        engine, factory = _create_db_session_v2()
+        try:
+            async with factory() as session:
+                repo = CommentRepository(Comment, session)
+                saved = await repo.create_from_dataframe_batch(
+                    df,
+                    dataset_id=dataset_id,
+                    session=session,
+                    start_row_number=start_row,
+                )
+                return saved
+        finally:
+            await engine.dispose()
+
+    saved_comments = _run_async_v2(_save())
+
+    # Dual-write to OpenSearch
+    if config.OPENSEARCH_ENABLED and saved_comments:
+        try:
+            from core.services.opensearch_service import get_opensearch_service
+            os_service = get_opensearch_service()
+            tenant_slug = "cmrs"
+            os_service.create_index(tenant_slug)
+
+            os_docs = [
+                os_service.transform_comment_for_indexing(
+                    c.__dict__, dataset_name=dataset_name, tenant_slug=tenant_slug,
+                )
+                for c in saved_comments
+            ]
+            if os_docs:
+                os_result = os_service.bulk_index(tenant_slug, os_docs)
+                logger.info(
+                    f"[V2] OpenSearch indexed: {os_result['success']} docs, "
+                    f"{os_result['errors']} errors"
+                )
+        except Exception as os_err:
+            logger.warning(f"[V2] OpenSearch indexing error: {os_err}")
+
+    return saved_comments
+
+
+def _merge_batch_results_v2(
+    batch_df: pd.DataFrame,
+    all_results: Dict[str, Dict[str, dict]],
+) -> pd.DataFrame:
+    """Merge classification results into a single batch by UID lookup.
+
+    Only touches UIDs present in *batch_df*, avoiding iteration over
+    the entire results dict.
+    """
+    from core.services.gemini_batch_service import GeminiBatchService
+
+    col_map = GeminiBatchService.COLUMN_MAPPING  # e.g. {"sentiment": "sentiment_classification"}
+
+    rows = []
+    for uid in batch_df['uid']:
+        uid_str = str(uid)
+        uid_data = all_results.get(uid_str, {})
+        row = {'uid': uid_str}
+        for cls_type, col_name in col_map.items():
+            data = uid_data.get(cls_type)
+            row[col_name] = json.dumps(data) if data is not None else None
+        rows.append(row)
+
+    if not rows:
+        for col_name in col_map.values():
+            batch_df[col_name] = None
+        return batch_df
+
+    cls_df = pd.DataFrame(rows)
+    batch_df['uid'] = batch_df['uid'].astype(str)
+    cls_df['uid'] = cls_df['uid'].astype(str)
+
+    merged = pd.merge(batch_df, cls_df, on='uid', how='left')
+    return merged
+
+
+# --------------- Step 6: Main Celery task ---------------
+
+@celery_app.task(bind=True, name="classify_s3_file_v2")
+def classify_s3_file_task_v2(
+    self,
+    s3_file_key: str,
+    dataset_name: Optional[str] = None,
+    sentiment_prompt: Optional[str] = None,
+    category_prompt: Optional[str] = None,
+    product_prompt: Optional[str] = None,
+    batch_size: int = 100,
+    save_to_database: bool = True,
+    column_mapping: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Memory-safe classification task.
+
+    Peak memory: ~1 batch (``batch_size`` rows) at any time.
+    """
+    column_mapping = column_mapping or {}
+
+    try:
+        celery_task_id = current_task.request.id
+        logger.info(f"[V2] Starting classification task: {celery_task_id}")
+
+        # Create job record
+        try:
+            _run_async_v2(_create_job_v2(
+                celery_task_id, s3_file_key, dataset_name,
+                batch_size, save_to_database,
+            ))
+        except Exception as e:
+            logger.warning(f"[V2] Failed to create job record: {e}")
+
+        current_task.update_state(
+            state='PROGRESS',
+            meta={'current': 0, 'total': 0, 'status': 'Initializing...'},
+        )
+
+        # ----------------------------------------------------------
+        # 1. Extract metadata from first batch (then discard it)
+        # ----------------------------------------------------------
+        metadata = _extract_file_metadata_v2(s3_file_key, batch_size, column_mapping)
+        brand_name = metadata['brand_name']
+        country = metadata['country']
+        total_rows = metadata['total_rows']
+
+        if not brand_name:
+            brand_name = "BRAND"
+            logger.warning("[V2] brand_name not found, using default")
+        if not country:
+            country = "HK"
+            logger.warning("[V2] country not found, using default")
+
+        logger.info(f"[V2] Metadata: brand={brand_name}, country={country}, rows={total_rows}")
+
+        # Mark started
+        try:
+            _run_async_v2(_mark_started_v2(celery_task_id, total_rows))
+        except Exception as e:
+            logger.warning(f"[V2] Failed to mark started: {e}")
+
+        # ----------------------------------------------------------
+        # 2. Create dataset record
+        # ----------------------------------------------------------
+        final_dataset_name = dataset_name or f"{brand_name} {country} Classification Data"
+        dataset_description = (
+            f"Classification data for {brand_name} in {country} from {s3_file_key}"
+        )
+        dataset = None
+        try:
+            async def _create_dataset():
+                engine, factory = _create_db_session_v2()
+                try:
+                    async with factory() as session:
+                        repo = DatasetRepository(Dataset, session)
+                        return await repo.create_or_get_dataset(
+                            identifier=s3_file_key,
+                            name=final_dataset_name,
+                            description=dataset_description,
+                        )
+                finally:
+                    await engine.dispose()
+
+            dataset = _run_async_v2(_create_dataset())
+            logger.info(f"[V2] Dataset: {dataset.identifier} (ID: {dataset.id})")
+        except Exception as e:
+            logger.warning(f"[V2] Dataset creation failed: {e}")
+
+        # ----------------------------------------------------------
+        # 3. Build classification prompts
+        # ----------------------------------------------------------
+        gemini_client = GeminiClient()
+        classifications_to_run = gemini_client.get_classification_prompts(
+            brand_name, sentiment_prompt, category_prompt, product_prompt,
+        )
+
+        # ----------------------------------------------------------
+        # 4. Decide: batch mode or real-time
+        # ----------------------------------------------------------
+        use_batch_mode = (
+            total_rows > config.GEMINI_BATCH_THRESHOLD_ROWS
+            and config.GEMINI_BATCH_API_ENABLED
+        )
+
+        if use_batch_mode:
+            # ======================================================
+            # BATCH MODE — submit to Gemini Batch API per-batch
+            # ======================================================
+            logger.info(
+                f"[V2 BATCH] {total_rows} rows > threshold "
+                f"({config.GEMINI_BATCH_THRESHOLD_ROWS}). Using Batch API."
+            )
+            current_task.update_state(
+                state='PROGRESS',
+                meta={
+                    'status': 'Submitting batches to Gemini Batch API...',
+                    'total_rows': total_rows,
+                    'is_batch_mode': True,
+                },
+            )
+
+            batch_service = GeminiBatchService()
+            accumulated_job_names: Dict[str, list] = {}
+            all_brands: set = set()
+            processed_rows = 0
+
+            for standardised, info in _iterate_s3_batches_v2(
+                s3_file_key, batch_size, column_mapping,
+            ):
+                # Submit this batch's classification jobs
+                job_names = batch_service.submit_classification_batch_jobs(
+                    standardised, classifications_to_run,
+                )
+
+                # Merge into accumulated dict
+                for cls_type, names in job_names.items():
+                    accumulated_job_names.setdefault(cls_type, []).extend(names)
+
+                all_brands.update(info.get('brands', set()))
+                processed_rows += len(standardised)
+
+                # Free memory
+                del standardised
+
+                # Progress
+                pct = int((processed_rows / total_rows) * 100) if total_rows else 0
+                current_task.update_state(
+                    state='PROGRESS',
+                    meta={
+                        'status': f'Submitted batch {info["batch_number"]}',
+                        'total_rows': total_rows,
+                        'total_processed_rows': processed_rows,
+                        'progress_percentage': pct,
+                        'is_batch_mode': True,
+                    },
+                )
+                try:
+                    _run_async_v2(_update_progress_v2(
+                        celery_task_id, info['batch_number'],
+                        processed_rows, total_rows,
+                    ))
+                except Exception:
+                    pass
+
+            # Save job names to ClassificationJob
+            batch_job_names_json = json.dumps(accumulated_job_names)
+            try:
+                _run_async_v2(_update_job_batch_info_v2(
+                    celery_task_id, batch_job_names_json,
+                ))
+            except Exception as e:
+                logger.warning(f"[V2 BATCH] Failed to update batch info: {e}")
+
+            # Store lightweight context in Redis (~1 KB)
+            from datetime import datetime as _dt
+            _save_context_v2(celery_task_id, {
+                's3_file_key': s3_file_key,
+                'column_mapping': column_mapping,
+                'batch_size': batch_size,
+                'dataset_id': str(dataset.id) if dataset else None,
+                'dataset_name': final_dataset_name,
+                'brand_name': ', '.join(sorted(all_brands)) if all_brands else brand_name,
+                'country': country,
+                'total_rows': total_rows,
+                'save_to_database': save_to_database,
+                'batch_submitted_at': _dt.utcnow().isoformat(),
+                'uid_total': processed_rows,
+            })
+
+            # Schedule poll task
+            poll_batch_classification_v2.apply_async(
+                args=[celery_task_id, batch_job_names_json],
+                countdown=config.GEMINI_BATCH_POLL_INTERVAL,
+            )
+
+            current_task.update_state(
+                state='PROGRESS',
+                meta={
+                    'status': 'Batch jobs submitted to Gemini API (50% cost savings)',
+                    'is_batch_mode': True,
+                    'total_rows': total_rows,
+                    'batch_job_names': accumulated_job_names,
+                    'progress_percentage': 5,
+                },
+            )
+
+            result = {
+                'status': 'BATCH_SUBMITTED',
+                'message': (
+                    f'Submitted {sum(len(v) for v in accumulated_job_names.values())} '
+                    f'batch jobs for {total_rows} rows'
+                ),
+                'is_batch_mode': True,
+                'total_rows': total_rows,
+                'batch_job_names': accumulated_job_names,
+                'brand_name': ', '.join(sorted(all_brands)) if all_brands else brand_name,
+                'country': country,
+                's3_file_key': s3_file_key,
+            }
+            logger.info(f"[V2 BATCH] Submitted: {accumulated_job_names}")
+            return result
+
+        else:
+            # ======================================================
+            # REAL-TIME MODE — classify each batch immediately
+            # ======================================================
+            logger.info(f"[V2 RT] Real-time mode for {total_rows} rows")
+
+            all_brands: set = set()
+            total_processed = 0
+            total_saved = 0
+
+            for standardised, info in _iterate_s3_batches_v2(
+                s3_file_key, batch_size, column_mapping,
+            ):
+                batch_num = info['batch_number']
+                all_brands.update(info.get('brands', set()))
+
+                current_task.update_state(
+                    state='PROGRESS',
+                    meta={
+                        'current': batch_num,
+                        'total_rows': total_rows,
+                        'total_processed_rows': total_processed,
+                        'status': f'Processing batch {batch_num}: {len(standardised)} rows',
+                    },
+                )
+
+                # Classify
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    output_file = gemini_client.run_multi_classification_pipeline(
+                        df_to_process=standardised,
+                        classifications=classifications_to_run,
+                        output_dir=temp_dir,
+                        max_workers=min(400, len(standardised) * 4),
+                        brand_name=brand_name,
+                    )
+                    results_df = pd.read_csv(output_file)
+
+                total_processed += len(results_df)
+
+                # Save to DB
+                if save_to_database and len(results_df) > 0:
+                    try:
+                        saved = _save_batch_to_db_v2(
+                            results_df,
+                            dataset_id=dataset.id if dataset else None,
+                            dataset_name=final_dataset_name,
+                            start_row=info.get('start_row', 1),
+                        )
+                        total_saved += len(saved)
+                    except Exception as db_err:
+                        logger.error(f"[V2 RT] DB save error batch {batch_num}: {db_err}")
+                        logger.error(traceback.format_exc())
+
+                # Free memory
+                del standardised, results_df
+
+                # Progress
+                pct = int((total_processed / total_rows) * 100) if total_rows else 0
+                current_task.update_state(
+                    state='PROGRESS',
+                    meta={
+                        'current': batch_num,
+                        'total_rows': total_rows,
+                        'total_processed_rows': total_processed,
+                        'progress_percentage': pct,
+                        'total_saved_comments': total_saved,
+                        'status': f'Completed batch {batch_num}',
+                    },
+                )
+                try:
+                    _run_async_v2(_update_progress_v2(
+                        celery_task_id, batch_num,
+                        total_processed, total_rows, total_saved,
+                    ))
+                except Exception:
+                    pass
+
+            if total_processed == 0:
+                raise Exception("No data was processed from S3 file")
+
+            # Validation summary
+            validation_summary = None
+            if save_to_database and dataset:
+                try:
+                    async def _get_summary():
+                        engine, factory = _create_db_session_v2()
+                        try:
+                            async with factory() as session:
+                                repo = CommentRepository(Comment, session)
+                                return await repo.get_validation_summary(dataset.id)
+                        finally:
+                            await engine.dispose()
+
+                    validation_summary = _run_async_v2(_get_summary())
+                except Exception as e:
+                    logger.warning(f"[V2 RT] Validation summary failed: {e}")
+
+            result = {
+                'status': 'SUCCESS',
+                'message': f'Processed {total_processed} rows',
+                'total_rows': total_rows,
+                'total_rows_classified': total_processed,
+                'total_processed_rows': total_processed,
+                'total_batches_processed': batch_num if total_processed > 0 else 0,
+                'total_saved_comments': total_saved,
+                'brand_name': ', '.join(sorted(all_brands)) if all_brands else brand_name,
+                'country': country,
+                's3_file_key': s3_file_key,
+                'batch_size': batch_size,
+                'saved_to_database': save_to_database,
+                'validation_summary': validation_summary,
+            }
+
+            try:
+                _run_async_v2(_mark_completed_v2(celery_task_id, result))
+            except Exception as e:
+                logger.warning(f"[V2 RT] Failed to mark completed: {e}")
+
+            logger.info(f"[V2 RT] Completed: {result}")
+            return result
+
+    except Exception as e:
+        error_tb = traceback.format_exc()
+        logger.error(f"[V2] Task failed: {e}\n{error_tb}")
+
+        try:
+            celery_task_id = current_task.request.id
+            _run_async_v2(_mark_failed_v2(celery_task_id, str(e)))
+        except Exception:
+            pass
+
+        current_task.update_state(
+            state='FAILURE',
+            meta={'error': str(e), 'traceback': error_tb, 'status': 'Task failed'},
+        )
+        raise Exception(f"Classification task failed: {e}")
+
+
+# --------------- Step 7: Poll task ---------------
+
+@celery_app.task(bind=True, name="poll_batch_classification_v2")
+def poll_batch_classification_v2(
+    self,
+    celery_task_id: str,
+    batch_job_names_json: str,
+):
+    """Memory-safe batch poll task.
+
+    Instead of loading a full DataFrame from Redis, re-reads the S3
+    file one batch at a time and merges classification results per batch.
+    """
+    logger.info(f"[V2 POLL] Checking batch jobs for task: {celery_task_id}")
+
+    try:
+        batch_job_names = json.loads(batch_job_names_json)
+        batch_service = GeminiBatchService()
+
+        # --- Load lightweight context from Redis ---
+        ctx = _load_context_v2(celery_task_id)
+        if ctx is None:
+            error_msg = (
+                "Batch context missing from Redis (expired or evicted). "
+                "Cannot continue polling."
+            )
+            logger.error(f"[V2 POLL] {error_msg}")
+            _run_async_v2(_mark_failed_v2(celery_task_id, error_msg))
+            return {"status": "failed", "error": error_msg}
+
+        # --- Timeout guard ---
+        from datetime import datetime as _dt
+
+        submitted_at_str = ctx.get("batch_submitted_at")
+        if submitted_at_str:
+            submitted_at = _dt.fromisoformat(submitted_at_str)
+            elapsed_hours = (_dt.utcnow() - submitted_at).total_seconds() / 3600
+
+            logger.info(
+                f"[V2 POLL] Elapsed: {elapsed_hours:.1f}h "
+                f"(max {config.GEMINI_BATCH_MAX_POLL_HOURS}h)"
+            )
+
+            if elapsed_hours > config.GEMINI_BATCH_MAX_POLL_HOURS:
+                timeout_msg = (
+                    f"Batch polling timed out after {elapsed_hours:.1f} hours "
+                    f"(limit: {config.GEMINI_BATCH_MAX_POLL_HOURS}h). "
+                    f"Cancelling Gemini batch jobs."
+                )
+                logger.error(f"[V2 POLL] {timeout_msg}")
+
+                try:
+                    batch_service.cancel_all_batch_jobs(batch_job_names)
+                except Exception as cancel_err:
+                    logger.warning(f"[V2 POLL] Cancel error: {cancel_err}")
+
+                _run_async_v2(_mark_failed_v2(celery_task_id, timeout_msg))
+                _cleanup_context_v2(celery_task_id)
+                return {
+                    "status": "timeout",
+                    "elapsed_hours": round(elapsed_hours, 1),
+                    "error": timeout_msg,
+                }
+
+        # --- Check batch job statuses ---
+        status_result = batch_service.check_all_batch_statuses(batch_job_names)
+        logger.info(f"[V2 POLL] Statuses: {status_result['statuses']}")
+
+        if not status_result["all_complete"]:
+            # Count progress
+            completed_count = sum(
+                1
+                for type_statuses in status_result["statuses"].values()
+                for s in (type_statuses if isinstance(type_statuses, list) else [type_statuses])
+                if s == "JOB_STATE_SUCCEEDED"
+            )
+            total_jobs = sum(
+                len(v) if isinstance(v, list) else 1
+                for v in status_result["statuses"].values()
+            )
+
+            try:
+                _run_async_v2(_update_progress_v2(
+                    celery_task_id,
+                    current_batch=completed_count,
+                    processed_rows=0,
+                    total_rows=total_jobs,
+                ))
+            except Exception:
+                pass
+
+            # Reschedule
+            poll_batch_classification_v2.apply_async(
+                args=[celery_task_id, batch_job_names_json],
+                countdown=config.GEMINI_BATCH_POLL_INTERVAL,
+            )
+            return {"status": "polling", "statuses": status_result["statuses"]}
+
+        # --- All complete ---
+        if not status_result["all_succeeded"]:
+            failed = {}
+            for t, type_statuses in status_result["statuses"].items():
+                states = type_statuses if isinstance(type_statuses, list) else [type_statuses]
+                non_succeeded = [s for s in states if s != "JOB_STATE_SUCCEEDED"]
+                if non_succeeded:
+                    failed[t] = non_succeeded
+            error_msg = f"Batch jobs failed: {failed}"
+            logger.error(f"[V2 POLL] {error_msg}")
+            _run_async_v2(_mark_failed_v2(celery_task_id, error_msg))
+            _cleanup_context_v2(celery_task_id)
+            return {"status": "failed", "failed_types": failed}
+
+        # === ALL SUCCEEDED — collect results & save per-batch ===
+        logger.info("[V2 POLL] All batch jobs succeeded, processing results...")
+
+        # 1. Collect all classification results (this is the main memory cost)
+        all_results = batch_service.collect_all_results(batch_job_names)
+        logger.info(f"[V2 POLL] Collected results for {len(all_results)} UIDs")
+
+        # 2. Re-iterate S3 batches and merge/save one batch at a time
+        s3_file_key = ctx['s3_file_key']
+        column_mapping = ctx.get('column_mapping', {})
+        batch_size_ctx = ctx.get('batch_size', 100)
+        dataset_id = ctx.get('dataset_id')
+        dataset_name = ctx.get('dataset_name', '')
+        save_to_database = ctx.get('save_to_database', True)
+        total_rows = ctx.get('total_rows', 0)
+
+        total_saved = 0
+        batch_count = 0
+
+        if save_to_database:
+            for standardised, info in _iterate_s3_batches_v2(
+                s3_file_key, batch_size_ctx, column_mapping,
+            ):
+                batch_count += 1
+
+                # Merge classification results for this batch
+                merged = _merge_batch_results_v2(standardised, all_results)
+
+                try:
+                    saved = _save_batch_to_db_v2(
+                        merged,
+                        dataset_id=dataset_id,
+                        dataset_name=dataset_name,
+                        start_row=info.get('start_row', 1),
+                    )
+                    total_saved += len(saved)
+                except Exception as db_err:
+                    logger.error(
+                        f"[V2 POLL] DB save error batch {batch_count}: {db_err}"
+                    )
+                    logger.error(traceback.format_exc())
+
+                # Free memory
+                del standardised, merged
+
+            logger.info(f"[V2 POLL] Saved {total_saved} comments to DB")
+
+        # 3. Validation summary
+        validation_summary = None
+        if save_to_database and dataset_id:
+            try:
+                from uuid import UUID
+
+                ds_id = UUID(dataset_id) if isinstance(dataset_id, str) else dataset_id
+
+                async def _get_summary():
+                    engine, factory = _create_db_session_v2()
+                    try:
+                        async with factory() as session:
+                            repo = CommentRepository(Comment, session)
+                            return await repo.get_validation_summary(ds_id)
+                    finally:
+                        await engine.dispose()
+
+                validation_summary = _run_async_v2(_get_summary())
+            except Exception as e:
+                logger.warning(f"[V2 POLL] Validation summary failed: {e}")
+
+        # 4. Mark completed
+        result = {
+            'status': 'SUCCESS',
+            'message': f'Batch classification completed for {total_rows} rows',
+            'is_batch_mode': True,
+            'total_rows': total_rows,
+            'total_rows_classified': len(all_results),
+            'total_processed_rows': len(all_results),
+            'total_batches_processed': batch_count,
+            'total_saved_comments': total_saved,
+            'brand_name': ctx.get('brand_name', ''),
+            'country': ctx.get('country', ''),
+            's3_file_key': s3_file_key,
+            'saved_to_database': save_to_database,
+            'validation_summary': validation_summary,
+            'batch_job_names': batch_job_names,
+        }
+
+        try:
+            _run_async_v2(_mark_completed_v2(celery_task_id, result))
+            logger.info(f"[V2 POLL] Marked completed: {celery_task_id}")
+        except Exception as e:
+            logger.warning(f"[V2 POLL] Failed to mark completed: {e}")
+
+        # 5. Cleanup Redis context
+        _cleanup_context_v2(celery_task_id)
+
+        logger.info(f"[V2 POLL] Done: {result}")
+        return result
+
+    except Exception as e:
+        error_tb = traceback.format_exc()
+        logger.error(f"[V2 POLL] Error: {e}\n{error_tb}")
+
+        try:
+            _run_async_v2(_mark_failed_v2(celery_task_id, str(e)))
+        except Exception:
+            pass
+
+        _cleanup_context_v2(celery_task_id)
+        raise
