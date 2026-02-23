@@ -156,6 +156,7 @@ async def ask_question(
             answer_styles=request.answerStyles,
             charts_enabled=charts_enabled,
             enable_dynamic_thinking=request.enableDynamicThinking,
+            tenant_slug=tenant_slug,
             chat_id=chat_id,
             message_sequence=message_sequence,
             user_id=user_id,

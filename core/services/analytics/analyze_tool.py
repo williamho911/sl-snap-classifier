@@ -1,20 +1,19 @@
 """
 Deep analysis tool for the AMA agent.
 
-Fetches ALL comments matching the active filters, chunks them, runs
-parallel LLM analysis on each chunk, and returns a combined summary.
-This gives the agent the same deep qualitative analysis capability
-as the old RAG pipeline, covering thousands of comments.
+Fetches ALL comments matching the active filters from OpenSearch using
+the scroll API, chunks them, runs parallel LLM analysis on each chunk,
+and returns a combined summary.
 """
 
 import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List
 
-from sqlalchemy import create_engine, text
 from smolagents import Tool
 
-from core.services.analytics.sql_tool import _build_cte_sql, _build_sync_database_url
+from core.services.analytics.sql_tool import _build_dsl_filter
+from core.services.opensearch_service import get_opensearch_service, OpenSearchService
 
 logger = logging.getLogger(__name__)
 
@@ -69,9 +68,10 @@ def _analyze_one_chunk(
 class AnalyzeCommentsTool(Tool):
     """Deep analysis of ALL comments matching the user's active filters.
 
-    Internally fetches up to 50,000 comments, chunks them, runs parallel
-    LLM analysis on each chunk, and returns a combined summary with
-    themes, patterns, and representative quotes.
+    Internally fetches up to 50,000 comments from OpenSearch using the
+    scroll API, chunks them, runs parallel LLM analysis on each chunk,
+    and returns a combined summary with themes, patterns, and
+    representative quotes.
     """
 
     name = "analyze_comments"
@@ -96,18 +96,14 @@ class AnalyzeCommentsTool(Tool):
     }
     output_type = "string"
 
-    def __init__(self, filters: Dict[str, Any], model_alias: str = "Fast", engine=None, **kwargs):
+    def __init__(self, filters: Dict[str, Any], model_alias: str = "Fast",
+                 tenant_slug: str = "default", **kwargs):
         super().__init__(**kwargs)
         self._filters = filters
         self._model_alias = model_alias
-        self._cte_sql, self._cte_params = _build_cte_sql(filters)
-        self._owns_engine = engine is None
-        self._engine = engine or create_engine(
-            _build_sync_database_url(),
-            pool_size=1,
-            max_overflow=0,
-            pool_pre_ping=True,
-        )
+        self._os_service: OpenSearchService = get_opensearch_service()
+        self._index_name = self._os_service.get_index_name(tenant_slug)
+        self._dsl_filter = _build_dsl_filter(filters)
         self._collected_uids: List[str] = []
         self._invocation_count = 0
 
@@ -126,7 +122,7 @@ class AnalyzeCommentsTool(Tool):
         question = question.strip()
 
         try:
-            # ── Phase 1: Fetch comments ────────────────────────────────────
+            # -- Phase 1: Fetch comments -----------------------------------
             rows = self._fetch_comments()
             if not rows:
                 return "No comments found in the filtered dataset."
@@ -138,7 +134,7 @@ class AnalyzeCommentsTool(Tool):
                 if uid is not None and len(self._collected_uids) < 200:
                     self._collected_uids.append(str(uid))
 
-            # ── Phase 2: Chunk ─────────────────────────────────────────────
+            # -- Phase 2: Chunk --------------------------------------------
             chunks = []
             for i in range(0, total, _CHUNK_SIZE):
                 chunk_rows = rows[i : i + _CHUNK_SIZE]
@@ -151,7 +147,7 @@ class AnalyzeCommentsTool(Tool):
 
             num_chunks = len(chunks)
 
-            # ── Phase 3: Parallel LLM analysis ─────────────────────────────
+            # -- Phase 3: Parallel LLM analysis ----------------------------
             chunk_results: List[str] = [""] * num_chunks
             workers = min(_MAX_PARALLEL, num_chunks)
 
@@ -167,7 +163,7 @@ class AnalyzeCommentsTool(Tool):
                     except Exception as e:
                         chunk_results[idx] = f"Error in segment {idx + 1}: {str(e)[:200]}"
 
-            # ── Phase 4: Combine ───────────────────────────────────────────
+            # -- Phase 4: Combine ------------------------------------------
             combined = []
             for idx, result in enumerate(chunk_results):
                 if result and "Error in segment" not in result:
@@ -189,25 +185,71 @@ class AnalyzeCommentsTool(Tool):
             return f"Analysis Error: {error_msg}"
 
     def _fetch_comments(self) -> List[tuple]:
-        """Fetch comments from DB using the CTE filter."""
-        fetch_sql = (
-            self._cte_sql
-            + "SELECT uid, "
-            "COALESCE(sentiment_classification->0->>'main_sentiment', "
-            "  sentiment_classification->>'main_sentiment') AS sentiment, "
-            "LEFT(comment_message, 500) AS comment "
-            "FROM filtered_comments "
-            "WHERE comment_message IS NOT NULL AND comment_message != '' "
-            "ORDER BY comment_date DESC "
-            "LIMIT :max_comments"
-        )
-        params = {**self._cte_params, "max_comments": _MAX_COMMENTS}
+        """Fetch comments from OpenSearch using the scroll API."""
+        # Add an extra filter for non-empty comment_message
+        dsl_must = list(self._dsl_filter.get("bool", {}).get("must", []))
+        dsl_must.append({"exists": {"field": "comment_message"}})
+        query = {"bool": {"must": dsl_must}}
+
+        body = {
+            "query": query,
+            "size": 10000,  # batch size for scroll
+            "sort": [{"comment_date": {"order": "desc"}}],
+            "_source": ["uid", "main_sentiment", "comment_message"],
+        }
+
         try:
-            with self._engine.connect() as conn:
-                conn.execute(text("SET TRANSACTION READ ONLY"))
-                conn.execute(text("SET statement_timeout = '30s'"))
-                result = conn.execute(text(fetch_sql), params)
-                return result.fetchall()
+            results: List[tuple] = []
+
+            # Initial search with scroll
+            response = self._os_service.client.search(
+                index=self._index_name, body=body, scroll="2m"
+            )
+            scroll_id = response.get("_scroll_id")
+            hits = response.get("hits", {}).get("hits", [])
+
+            # Process initial batch
+            for hit in hits:
+                if len(results) >= _MAX_COMMENTS:
+                    break
+                src = hit["_source"]
+                comment = src.get("comment_message", "")
+                if comment:  # skip empty strings
+                    results.append((
+                        src.get("uid"),
+                        src.get("main_sentiment"),
+                        comment[:500],
+                    ))
+
+            # Continue scrolling
+            while hits and len(results) < _MAX_COMMENTS:
+                response = self._os_service.client.scroll(
+                    scroll_id=scroll_id, scroll="2m"
+                )
+                scroll_id = response.get("_scroll_id")
+                hits = response.get("hits", {}).get("hits", [])
+
+                for hit in hits:
+                    if len(results) >= _MAX_COMMENTS:
+                        break
+                    src = hit["_source"]
+                    comment = src.get("comment_message", "")
+                    if comment:
+                        results.append((
+                            src.get("uid"),
+                            src.get("main_sentiment"),
+                            comment[:500],
+                        ))
+
+            # Clear scroll context
+            try:
+                if scroll_id:
+                    self._os_service.client.clear_scroll(scroll_id=scroll_id)
+            except Exception:
+                pass
+
+            return results
+
         except Exception as e:
             logger.warning(f"Failed to fetch comments for analysis: {e}")
             return []
@@ -218,6 +260,5 @@ class AnalyzeCommentsTool(Tool):
         return list(dict.fromkeys(self._collected_uids))
 
     def cleanup(self):
-        """Dispose of the engine when done (only if we created it)."""
-        if self._engine and self._owns_engine:
-            self._engine.dispose()
+        """No-op — OpenSearch client is a shared singleton."""
+        pass

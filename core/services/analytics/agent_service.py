@@ -15,7 +15,6 @@ import logging
 import re
 from typing import Any, Callable, Dict, List, Optional
 
-from sqlalchemy import create_engine
 from smolagents import ToolCallingAgent
 from smolagents.memory import ActionStep
 
@@ -23,7 +22,6 @@ from core.services.analytics.litellm_model import RotatingKeyLiteLLMModel
 from core.services.analytics.sql_tool import (
     AnalyticsSQLTool,
     COMMENTS_SCHEMA_DESCRIPTION,
-    _build_sync_database_url,
 )
 from core.services.analytics.search_tool import SearchCommentsTool
 from core.services.analytics.analyze_tool import AnalyzeCommentsTool
@@ -173,8 +171,8 @@ def _describe_active_filters(filters: Dict[str, Any]) -> str:
         return "No filters applied — querying all available comments."
 
     return (
-        "The following filters are pre-applied via the CTE. "
-        "Your queries against `filtered_comments` already respect these — "
+        "The following filters are pre-applied via automatic filtering. "
+        "Your queries against `comments` already respect these filters — "
         "do NOT add extra WHERE clauses for them unless you need to sub-filter further.\n"
         + "\n".join(f"- {p}" for p in parts)
     )
@@ -351,6 +349,7 @@ class AnalyticsAgentService:
         history: Optional[List[Dict]] = None,
         answer_styles: Optional[List[str]] = None,
         on_step: Optional[Callable[[str], None]] = None,
+        tenant_slug: str = "default",
     ) -> Dict[str, Any]:
         """Run the analytics agent and return structured results.
 
@@ -361,11 +360,12 @@ class AnalyticsAgentService:
             history: Chat history for context
             answer_styles: User-selected answering styles
             on_step: Callback invoked with status text for each agent step
+            tenant_slug: Tenant identifier for OpenSearch index resolution
 
         Returns:
             Dict with "narrative" (str), "charts" (list), and "uids" (list) keys
         """
-        sql_tool = AnalyticsSQLTool(filters=filters)
+        sql_tool = AnalyticsSQLTool(filters=filters, tenant_slug=tenant_slug)
 
         try:
             instructions = _ANALYTICS_BASE_PROMPT.format(
@@ -527,6 +527,7 @@ class AnalyticsAgentService:
         answer_styles: Optional[List[str]] = None,
         charts_enabled: bool = False,
         on_step: Optional[Callable[[str], None]] = None,
+        tenant_slug: str = "default",
     ) -> Dict[str, Any]:
         """Run the agent with SQL, search, and analysis tools.
 
@@ -538,22 +539,15 @@ class AnalyticsAgentService:
             answer_styles: User-selected answering styles
             charts_enabled: Whether to encourage chart generation
             on_step: Callback invoked with status text for each agent step
+            tenant_slug: Tenant identifier for OpenSearch index resolution
 
         Returns:
             Dict with "narrative" (str), "charts" (list), and "uids" (list) keys
         """
-        # Create a shared engine for all tools to avoid redundant connections
-        shared_engine = create_engine(
-            _build_sync_database_url(),
-            pool_size=1,
-            max_overflow=0,
-            pool_pre_ping=True,
-        )
-
-        sql_tool = AnalyticsSQLTool(filters=filters, engine=shared_engine)
-        search_tool = SearchCommentsTool(filters=filters, engine=shared_engine)
+        sql_tool = AnalyticsSQLTool(filters=filters, tenant_slug=tenant_slug)
+        search_tool = SearchCommentsTool(filters=filters, tenant_slug=tenant_slug)
         analyze_tool = AnalyzeCommentsTool(
-            filters=filters, model_alias=model_alias, engine=shared_engine,
+            filters=filters, model_alias=model_alias, tenant_slug=tenant_slug,
         )
 
         try:
@@ -607,4 +601,3 @@ class AnalyticsAgentService:
             sql_tool.cleanup()
             search_tool.cleanup()
             analyze_tool.cleanup()
-            shared_engine.dispose()

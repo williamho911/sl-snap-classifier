@@ -96,6 +96,7 @@ def process_ama_agent(
     answer_styles: List[str] = None,
     charts_enabled: bool = False,
     enable_dynamic_thinking: bool = True,
+    tenant_slug: str = "default",
     # Chat history params
     chat_id: Optional[str] = None,
     message_sequence: Optional[int] = None,
@@ -121,7 +122,7 @@ def process_ama_agent(
 
     print(f"🤖 [AMA-AGENT-{request_id}] Starting for query {query_id}")
     print(f"🤖 [AMA-AGENT-{request_id}] Question: {question}")
-    print(f"🤖 [AMA-AGENT-{request_id}] Model: {model}, Charts: {charts_enabled}, Filters: {list(filters.keys())}")
+    print(f"🤖 [AMA-AGENT-{request_id}] Model: {model}, Charts: {charts_enabled}, Tenant: {tenant_slug}, Filters: {list(filters.keys())}")
 
     try:
         from core.services.redis_stream_manager import RedisStreamManager
@@ -262,6 +263,7 @@ def process_ama_agent(
                 answer_styles=answer_styles,
                 charts_enabled=charts_enabled,
                 on_step=on_step,
+                tenant_slug=tenant_slug,
             )
 
             agent_narrative = result.get("narrative", "")
