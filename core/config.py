@@ -12,6 +12,12 @@ class EnvironmentType(str, Enum):
     TEST = "test"
 
 
+class QueryToolBackend(str, Enum):
+    HYBRID = "hybrid"          # OpenSearch primary, PG fallback per query
+    OPENSEARCH = "opensearch"  # OpenSearch only, no PG fallback
+    POSTGRES = "postgres"      # PostgreSQL only, skip OpenSearch entirely
+
+
 class BaseConfig(BaseSettings):
     model_config = {"case_sensitive": True, "env_file": ".env", "env_file_encoding": "utf-8"}
 
@@ -270,6 +276,7 @@ class Config(BaseConfig):
     OPENSEARCH_PASSWORD: Optional[str] = None
     OPENSEARCH_INDEX_PREFIX: str = "cmrs"
     OPENSEARCH_ENABLED: bool = True
+    QUERY_TOOL: QueryToolBackend = QueryToolBackend.HYBRID
 
     @computed_field
     @property

@@ -221,8 +221,7 @@ questions, theme extraction, or any analysis that needs to cover more than 200 c
 The comment data is multilingual — it contains English AND Chinese (Cantonese/Mandarin). \
 The UI users are primarily English-speaking, so ALWAYS write your narrative in English. \
 However, when searching or counting, you MUST cover BOTH languages:
-- For `sql_query` ILIKE searches: use OR conditions for English AND Chinese terms. \
-Example: `WHERE comment_message ILIKE '%credit%' OR comment_message ILIKE '%信用%' OR comment_message ILIKE '%積分%'`
+{text_search_hint}
 - For `search_comments`: call it ONCE with English terms, then AGAIN with Chinese \
 equivalents, and combine the results in your narrative.
 - When quoting Chinese comments in your narrative, include an English translation in \
@@ -284,6 +283,15 @@ is the full markdown text with embedded ```chart fences. Do NOT return a dict �
 call `final_answer()` with a plain string.
 """
 
+_OS_TEXT_SEARCH_HINT = """\
+- For `sql_query` text searches: use LIKE with OR conditions for English AND Chinese terms. \
+Example: `WHERE LOWER(comment_message) LIKE LOWER('%credit%') OR LOWER(comment_message) LIKE LOWER('%信用%')`
+- IMPORTANT: Do NOT use ILIKE or MATCH...AGAINST — they are not supported. Use LIKE only."""
+
+_PG_TEXT_SEARCH_HINT = """\
+- For `sql_query` text searches: use ILIKE with OR conditions for English AND Chinese terms. \
+Example: `WHERE comment_message ILIKE '%credit%' OR comment_message ILIKE '%信用%'`"""
+
 _CHARTS_ENABLED_INSTRUCTION = """\
 ## Charts
 The user has charts enabled. Include chart data in your response whenever the data \
@@ -302,64 +310,56 @@ _DATA_UNAVAILABLE_MSG = (
 )
 
 
-def _create_tools(
+def _create_os_tools(
     filters: Dict[str, Any],
     model_alias: str,
     tenant_slug: str,
-    include_search: bool = True,
-    include_analyze: bool = True,
+    include_search: bool,
+    include_analyze: bool,
+    pg_engine=None,
 ) -> tuple:
-    """Create agent tools with OpenSearch-first, PostgreSQL-fallback.
+    """Create OpenSearch-backed agent tools.
 
-    Returns:
-        ``(tools_list, schema_description, backend_name, shared_engine_or_None)``
-
-        * ``tools_list`` — ordered ``[sql, search?, analyze?]``
-        * ``schema_description`` — the schema string matching the active backend
-        * ``backend_name`` — ``"opensearch"`` or ``"postgresql"``
-        * ``shared_engine_or_None`` — the caller must dispose this in a finally block
-          when it is not None (PostgreSQL backend).
+    ``pg_engine`` is optional — when provided the SQL tool will fall back
+    to PostgreSQL on OpenSearch SQL syntax errors (hybrid mode).
     """
-    if config.OPENSEARCH_ENABLED:
-        try:
-            from core.services.opensearch_service import get_opensearch_service
-            os_service = get_opensearch_service()
-            health = os_service.health_check()
-            if health.get("status") == "error":
-                raise ConnectionError(f"OpenSearch unhealthy: {health.get('error')}")
+    from core.services.opensearch_service import get_opensearch_service
+    os_service = get_opensearch_service()
+    health = os_service.health_check()
+    if health.get("status") == "error":
+        raise ConnectionError(f"OpenSearch unhealthy: {health.get('error')}")
 
-            tools = [AnalyticsSQLTool(filters=filters, tenant_slug=tenant_slug)]
-            if include_search:
-                tools.append(SearchCommentsTool(filters=filters, tenant_slug=tenant_slug))
-            if include_analyze:
-                tools.append(AnalyzeCommentsTool(
-                    filters=filters, model_alias=model_alias, tenant_slug=tenant_slug,
-                ))
+    tools = [AnalyticsSQLTool(
+        filters=filters, tenant_slug=tenant_slug, pg_engine=pg_engine,
+    )]
+    if include_search:
+        tools.append(SearchCommentsTool(filters=filters, tenant_slug=tenant_slug))
+    if include_analyze:
+        tools.append(AnalyzeCommentsTool(
+            filters=filters, model_alias=model_alias, tenant_slug=tenant_slug,
+        ))
 
-            logger.info("Using OpenSearch backend for agent tools")
-            return tools, OS_COMMENTS_SCHEMA_DESCRIPTION, "opensearch", None
+    return tools, OS_COMMENTS_SCHEMA_DESCRIPTION, "opensearch"
 
-        except Exception as e:
-            logger.warning(f"OpenSearch unavailable, falling back to PostgreSQL: {e}")
 
-    # PostgreSQL fallback
+def _create_pg_tools(
+    filters: Dict[str, Any],
+    model_alias: str,
+    include_search: bool,
+    include_analyze: bool,
+    shared_engine=None,
+) -> tuple:
+    """Create PostgreSQL-backed agent tools."""
     from sqlalchemy import text as sa_text
-    try:
+
+    if shared_engine is None:
         shared_engine = create_engine(
             _build_sync_database_url(),
-            pool_size=1,
-            max_overflow=0,
-            pool_pre_ping=True,
+            pool_size=1, max_overflow=0, pool_pre_ping=True,
         )
-        # Quick connectivity check
-        with shared_engine.connect() as conn:
-            conn.execute(sa_text("SELECT 1"))
-    except Exception as pg_err:
-        logger.error(f"PostgreSQL also unavailable: {pg_err}")
-        raise ConnectionError(
-            "Both OpenSearch and PostgreSQL are unavailable. "
-            "Cannot create agent tools."
-        ) from pg_err
+    # Quick connectivity check
+    with shared_engine.connect() as conn:
+        conn.execute(sa_text("SELECT 1"))
 
     tools = [PGAnalyticsSQLTool(filters=filters, engine=shared_engine)]
     if include_search:
@@ -369,8 +369,90 @@ def _create_tools(
             filters=filters, model_alias=model_alias, engine=shared_engine,
         ))
 
-    logger.info("Using PostgreSQL backend for agent tools (fallback)")
     return tools, PG_COMMENTS_SCHEMA_DESCRIPTION, "postgresql", shared_engine
+
+
+def _create_tools(
+    filters: Dict[str, Any],
+    model_alias: str,
+    tenant_slug: str,
+    include_search: bool = True,
+    include_analyze: bool = True,
+) -> tuple:
+    """Create agent tools based on the QUERY_TOOL config setting.
+
+    QUERY_TOOL values:
+      - ``hybrid``     — OpenSearch primary with per-query PG fallback (default)
+      - ``opensearch`` — OpenSearch only, no PG fallback
+      - ``postgres``   — PostgreSQL only, skip OpenSearch entirely
+
+    Returns:
+        ``(tools_list, schema_description, backend_name, shared_engine_or_None)``
+    """
+    from core.config import QueryToolBackend
+    mode = config.QUERY_TOOL
+
+    # --- postgres-only mode ---
+    if mode == QueryToolBackend.POSTGRES:
+        try:
+            tools, schema, backend, engine = _create_pg_tools(
+                filters, model_alias, include_search, include_analyze,
+            )
+            logger.info("Using PostgreSQL backend for agent tools (QUERY_TOOL=postgres)")
+            return tools, schema, backend, engine
+        except Exception as pg_err:
+            logger.error(f"PostgreSQL unavailable: {pg_err}")
+            raise ConnectionError(
+                "PostgreSQL is unavailable. Cannot create agent tools."
+            ) from pg_err
+
+    # --- opensearch-only mode ---
+    if mode == QueryToolBackend.OPENSEARCH:
+        try:
+            tools, schema, backend = _create_os_tools(
+                filters, model_alias, tenant_slug,
+                include_search, include_analyze,
+                pg_engine=None,  # no PG fallback
+            )
+            logger.info("Using OpenSearch backend for agent tools (QUERY_TOOL=opensearch)")
+            return tools, schema, backend, None
+        except Exception as os_err:
+            logger.error(f"OpenSearch unavailable: {os_err}")
+            raise ConnectionError(
+                "OpenSearch is unavailable. Cannot create agent tools."
+            ) from os_err
+
+    # --- hybrid mode (default) ---
+    if config.OPENSEARCH_ENABLED:
+        try:
+            # Create PG engine for query-level fallback (lazy — no connection until used)
+            pg_engine = create_engine(
+                _build_sync_database_url(),
+                pool_size=1, max_overflow=0,
+            )
+            tools, schema, backend = _create_os_tools(
+                filters, model_alias, tenant_slug,
+                include_search, include_analyze,
+                pg_engine=pg_engine,
+            )
+            logger.info("Using OpenSearch backend for agent tools (hybrid, with PG query fallback)")
+            return tools, schema, backend, pg_engine
+        except Exception as e:
+            logger.warning(f"OpenSearch unavailable, falling back to PostgreSQL: {e}")
+
+    # Hybrid fallback to PG (or OPENSEARCH_ENABLED=false)
+    try:
+        tools, schema, backend, engine = _create_pg_tools(
+            filters, model_alias, include_search, include_analyze,
+        )
+        logger.info("Using PostgreSQL backend for agent tools (fallback)")
+        return tools, schema, backend, engine
+    except Exception as pg_err:
+        logger.error(f"PostgreSQL also unavailable: {pg_err}")
+        raise ConnectionError(
+            "Both OpenSearch and PostgreSQL are unavailable. "
+            "Cannot create agent tools."
+        ) from pg_err
 
 
 class AnalyticsAgentService:
@@ -669,11 +751,16 @@ class AnalyticsAgentService:
                 else _CHARTS_DISABLED_INSTRUCTION
             )
 
+            text_search_hint = (
+                _OS_TEXT_SEARCH_HINT if backend == "opensearch"
+                else _PG_TEXT_SEARCH_HINT
+            )
             instructions = _UNIFIED_BASE_PROMPT.format(
                 schema=schema_desc,
                 active_filters=_describe_active_filters(filters, backend=backend),
                 answering_style=_build_answering_style(answer_styles),
                 charts_instruction=charts_instruction,
+                text_search_hint=text_search_hint,
             )
 
             think_tool = ThinkTool()

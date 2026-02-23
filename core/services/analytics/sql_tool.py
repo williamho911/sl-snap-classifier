@@ -36,6 +36,14 @@ _DB_ERROR_HINT = (
     "temporarily unavailable and suggest trying again shortly."
 )
 
+_SYNTAX_ERROR_HINT = (
+    " The query uses unsupported SQL syntax. "
+    "Retry with standard SQL: use LIKE (not ILIKE), no MATCH...AGAINST, "
+    "no CTEs. For case-insensitive search use LOWER(column) LIKE LOWER('%term%')."
+)
+
+_CONNECTIVITY_ERROR_HINT = _DB_ERROR_HINT
+
 # ---------------------------------------------------------------------------
 # Schema descriptions — the agent sees the one matching the active backend.
 # ---------------------------------------------------------------------------
@@ -46,8 +54,8 @@ Available columns:
   - id (keyword): primary key
   - dataset_name (keyword): name of the dataset
   - uid (keyword): unique tracking identifier
-  - original_post_title (text): title of original post — use MATCH() or LIKE for searching
-  - comment_message (text): the full comment text — use MATCH() or LIKE for searching
+  - original_post_title (text): title of original post
+  - comment_message (text): the full comment text
   - commenter_name (keyword)
   - comment_date (date): comment timestamp
   - country (keyword)
@@ -59,11 +67,14 @@ Available columns:
   - has_error (boolean): always false in filtered data
 
 Important SQL notes:
+  - Text search: use `LIKE '%term%'` — this is the ONLY supported text search syntax
+  - For case-insensitive search: `WHERE LOWER(comment_message) LIKE LOWER('%term%')`
+  - DO NOT USE: ILIKE (not supported), MATCH...AGAINST (not supported), full-text functions
   - No CTEs (WITH clauses) — not supported by OpenSearch SQL
+  - No subqueries — not supported by OpenSearch SQL
   - No JSONB operators — data is denormalized, use main_sentiment/main_category/main_product directly
-  - Full-text search: use MATCH(field, 'query'), MATCH_PHRASE(field, 'query'), or LIKE
   - Index name uses backtick quoting: `comments` (automatically rewritten)
-  - Standard SQL: SELECT, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT, COUNT, SUM, AVG, MIN, MAX, DISTINCT, CASE WHEN
+  - Supported SQL: SELECT, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT, COUNT, SUM, AVG, MIN, MAX, DISTINCT, CASE WHEN, LIKE, LOWER, AND, OR, IN, BETWEEN, IS NULL, IS NOT NULL
   - All filters (datasets, brands, sentiments, categories, products, date range) are pre-applied automatically — do NOT add extra WHERE clauses for them unless you need to sub-filter further.
 """
 
@@ -179,12 +190,19 @@ class AnalyticsSQLTool(Tool):
     }
     output_type = "string"
 
-    def __init__(self, filters: Dict[str, Any], tenant_slug: str = "default", **kwargs):
+    def __init__(self, filters: Dict[str, Any], tenant_slug: str = "default",
+                 pg_engine=None, **kwargs):
         super().__init__(**kwargs)
         self._filters = filters
         self._os_service: OpenSearchService = get_opensearch_service()
         self._index_name = self._os_service.get_index_name(tenant_slug)
         self._dsl_filter = _build_dsl_filter(filters)
+        # PG fallback for queries that fail OS SQL syntax validation
+        self._pg_engine = pg_engine
+        if pg_engine is not None:
+            self._cte_sql, self._cte_params = _build_cte_sql(filters)
+        else:
+            self._cte_sql, self._cte_params = None, None
         # Accumulate UIDs seen across all queries for related-data linking
         self._collected_uids: List[str] = []
 
@@ -272,11 +290,74 @@ class AnalyticsSQLTool(Tool):
 
         except Exception as e:
             error_msg = str(e)
+            is_syntax_error = any(
+                kw in error_msg
+                for kw in ("Invalid SQL query", "ParserException", "SqlParseException")
+            )
             # Truncate very long error messages
             if len(error_msg) > 500:
                 error_msg = error_msg[:500] + "..."
             logger.warning(f"Analytics SQL error: {error_msg}")
-            return f"SQL Error: {error_msg}" + _DB_ERROR_HINT
+
+            # Try PG fallback for syntax errors
+            if is_syntax_error and self._pg_engine is not None:
+                pg_result = self._pg_fallback(query)
+                if pg_result is not None:
+                    return pg_result
+
+            hint = _SYNTAX_ERROR_HINT if is_syntax_error else _CONNECTIVITY_ERROR_HINT
+            return f"SQL Error: {error_msg}" + hint
+
+    def _pg_fallback(self, original_query: str) -> Optional[str]:
+        """Try to execute the query against PostgreSQL when OS SQL fails."""
+        try:
+            # Rewrite table name: backtick-quoted index or `comments` → filtered_comments
+            pg_query = re.sub(
+                r"`[^`]+`",
+                "filtered_comments",
+                original_query,
+            )
+            pg_query = re.sub(
+                r"\b(FROM|JOIN)\s+comments\b",
+                r"\1 filtered_comments",
+                pg_query,
+                flags=re.IGNORECASE,
+            )
+
+            full_sql = self._cte_sql + pg_query
+            logger.info("OS SQL failed with syntax error, falling back to PG")
+
+            with self._pg_engine.connect() as conn:
+                conn.execute(text("SET TRANSACTION READ ONLY"))
+                conn.execute(text("SET statement_timeout = '30s'"))
+                result = conn.execute(text(full_sql), self._cte_params)
+                columns = list(result.keys())
+                rows = result.fetchall()
+
+                if not rows:
+                    return "Query returned 0 rows."
+
+                # Collect UIDs
+                uid_col_idx = None
+                for i, col in enumerate(columns):
+                    if col.lower() == "uid":
+                        uid_col_idx = i
+                        break
+                if uid_col_idx is not None:
+                    for row in rows:
+                        val = row[uid_col_idx]
+                        if val is not None:
+                            self._collected_uids.append(str(val))
+
+                lines = [", ".join(columns)]
+                for row in rows:
+                    lines.append(", ".join(str(v) for v in row))
+
+                return f"{len(rows)} rows returned:\n" + "\n".join(lines)
+
+        except Exception as pg_err:
+            logger.warning(f"PG fallback also failed: {pg_err}")
+            return None
 
     @property
     def collected_uids(self) -> List[str]:

@@ -195,6 +195,130 @@ class TestAnalyticsSQLTool:
         # Should not raise
         tool.cleanup()
 
+    @patch("core.services.analytics.sql_tool.get_opensearch_service")
+    def test_syntax_error_returns_syntax_hint(self, mock_get_os):
+        """SQL parse errors should return syntax hint, not connectivity hint."""
+        os_service = _make_mock_os_service()
+        mock_get_os.return_value = os_service
+        from core.services.analytics.sql_tool import AnalyticsSQLTool
+        tool = AnalyticsSQLTool(filters=SAMPLE_FILTERS, tenant_slug="default")
+
+        os_service.client.transport.perform_request.side_effect = Exception(
+            'RequestError(400, \'{"error": {"reason": "Invalid SQL query", '
+            '"type": "SqlParseException"}}\')'
+        )
+
+        result = tool.forward("SELECT COUNT(*) FROM comments WHERE comment_message ILIKE '%bank%'")
+        assert "unsupported SQL syntax" in result
+        assert "LIKE (not ILIKE)" in result
+
+    @patch("core.services.analytics.sql_tool.get_opensearch_service")
+    def test_connectivity_error_returns_connectivity_hint(self, mock_get_os):
+        """Connection errors should return connectivity hint, not syntax hint."""
+        os_service = _make_mock_os_service()
+        mock_get_os.return_value = os_service
+        from core.services.analytics.sql_tool import AnalyticsSQLTool
+        tool = AnalyticsSQLTool(filters=SAMPLE_FILTERS, tenant_slug="default")
+
+        os_service.client.transport.perform_request.side_effect = Exception(
+            "ConnectionError: connection refused"
+        )
+
+        result = tool.forward("SELECT COUNT(*) FROM comments")
+        assert "temporarily unavailable" in result
+        assert "unsupported SQL syntax" not in result
+
+    @patch("core.services.analytics.sql_tool.get_opensearch_service")
+    def test_pg_fallback_on_syntax_error(self, mock_get_os):
+        """When OS SQL fails with syntax error and pg_engine is available, falls back to PG."""
+        os_service = _make_mock_os_service()
+        mock_get_os.return_value = os_service
+        from core.services.analytics.sql_tool import AnalyticsSQLTool
+
+        pg_engine, pg_conn = _make_mock_pg_engine()
+        tool = AnalyticsSQLTool(
+            filters=SAMPLE_FILTERS, tenant_slug="default", pg_engine=pg_engine,
+        )
+
+        # OS fails with syntax error
+        os_service.client.transport.perform_request.side_effect = Exception(
+            'RequestError(400, \'{"error": {"reason": "Invalid SQL query", '
+            '"type": "ParserException"}}\')'
+        )
+
+        # PG succeeds
+        _setup_pg_query_result(pg_conn, ["cnt"], [[42]])
+
+        result = tool.forward("SELECT COUNT(*) FROM comments WHERE comment_message ILIKE '%bank%'")
+        assert "1 rows returned:" in result
+        assert "42" in result
+
+    @patch("core.services.analytics.sql_tool.get_opensearch_service")
+    def test_pg_fallback_not_triggered_on_connectivity_error(self, mock_get_os):
+        """PG fallback should NOT trigger for connectivity errors (only syntax errors)."""
+        os_service = _make_mock_os_service()
+        mock_get_os.return_value = os_service
+        from core.services.analytics.sql_tool import AnalyticsSQLTool
+
+        pg_engine, pg_conn = _make_mock_pg_engine()
+        tool = AnalyticsSQLTool(
+            filters=SAMPLE_FILTERS, tenant_slug="default", pg_engine=pg_engine,
+        )
+
+        os_service.client.transport.perform_request.side_effect = Exception(
+            "ConnectionError: connection refused"
+        )
+
+        result = tool.forward("SELECT COUNT(*) FROM comments")
+        # Should NOT have tried PG
+        pg_engine.connect.assert_not_called()
+        assert "temporarily unavailable" in result
+
+    @patch("core.services.analytics.sql_tool.get_opensearch_service")
+    def test_pg_fallback_rewrites_table_name(self, mock_get_os):
+        """PG fallback should rewrite backtick-quoted index name to filtered_comments."""
+        os_service = _make_mock_os_service()
+        mock_get_os.return_value = os_service
+        from core.services.analytics.sql_tool import AnalyticsSQLTool
+
+        pg_engine, pg_conn = _make_mock_pg_engine()
+        tool = AnalyticsSQLTool(
+            filters=SAMPLE_FILTERS, tenant_slug="default", pg_engine=pg_engine,
+        )
+
+        os_service.client.transport.perform_request.side_effect = Exception(
+            'RequestError(400, \'{"error": {"reason": "Invalid SQL query"}}\')'
+        )
+        _setup_pg_query_result(pg_conn, ["cnt"], [[10]])
+
+        tool.forward("SELECT COUNT(*) FROM comments")
+
+        # The 3rd call to conn.execute is the actual query
+        actual_sql = pg_conn.execute.call_args_list[2][0][0].text
+        assert "filtered_comments" in actual_sql
+        assert "WITH filtered_comments" in actual_sql
+
+    @patch("core.services.analytics.sql_tool.get_opensearch_service")
+    def test_pg_fallback_returns_none_when_pg_fails(self, mock_get_os):
+        """When both OS and PG fail, the syntax error hint is returned."""
+        os_service = _make_mock_os_service()
+        mock_get_os.return_value = os_service
+        from core.services.analytics.sql_tool import AnalyticsSQLTool
+
+        pg_engine, pg_conn = _make_mock_pg_engine()
+        tool = AnalyticsSQLTool(
+            filters=SAMPLE_FILTERS, tenant_slug="default", pg_engine=pg_engine,
+        )
+
+        os_service.client.transport.perform_request.side_effect = Exception(
+            'RequestError(400, \'{"error": {"reason": "Invalid SQL query"}}\')'
+        )
+        # PG also fails
+        pg_conn.execute.side_effect = Exception("PG connection refused")
+
+        result = tool.forward("SELECT COUNT(*) FROM comments")
+        assert "unsupported SQL syntax" in result
+
 
 # ============================================================================
 # 2. Search Tool Tests
@@ -834,15 +958,21 @@ class TestCreateTools:
     @patch("core.services.analytics.agent_service.AnalyzeCommentsTool")
     @patch("core.services.analytics.agent_service.SearchCommentsTool")
     @patch("core.services.analytics.agent_service.AnalyticsSQLTool")
+    @patch("core.services.analytics.agent_service.create_engine")
+    @patch("core.services.analytics.agent_service._build_sync_database_url")
     @patch("core.services.opensearch_service.get_opensearch_service")
     @patch("core.services.analytics.agent_service.config")
     def test_os_healthy_returns_os_tools(
-        self, mock_config, mock_get_os, MockSQL, MockSearch, MockAnalyze,
+        self, mock_config, mock_get_os, mock_build_url, mock_create_engine,
+        MockSQL, MockSearch, MockAnalyze,
     ):
         mock_config.OPENSEARCH_ENABLED = True
         os_service = MagicMock()
         os_service.health_check.return_value = {"status": "green"}
         mock_get_os.return_value = os_service
+        mock_build_url.return_value = "postgresql+psycopg2://u:p@localhost/db"
+        pg_engine_mock = MagicMock()
+        mock_create_engine.return_value = pg_engine_mock
 
         from core.services.analytics.agent_service import _create_tools
         tools, schema, backend, engine = _create_tools(
@@ -850,9 +980,12 @@ class TestCreateTools:
         )
 
         assert backend == "opensearch"
-        assert engine is None
+        assert engine is pg_engine_mock  # PG engine created for query-level fallback
         assert len(tools) == 3
         MockSQL.assert_called_once()
+        # Verify pg_engine was passed to the SQL tool
+        call_kwargs = MockSQL.call_args[1]
+        assert call_kwargs.get("pg_engine") is pg_engine_mock
         MockSearch.assert_called_once()
         MockAnalyze.assert_called_once()
 
@@ -933,15 +1066,19 @@ class TestCreateTools:
             _create_tools(SAMPLE_FILTERS, "Fast", "default")
 
     @patch("core.services.analytics.agent_service.AnalyticsSQLTool")
+    @patch("core.services.analytics.agent_service.create_engine")
+    @patch("core.services.analytics.agent_service._build_sync_database_url")
     @patch("core.services.opensearch_service.get_opensearch_service")
     @patch("core.services.analytics.agent_service.config")
     def test_include_flags_control_tool_count(
-        self, mock_config, mock_get_os, MockSQL,
+        self, mock_config, mock_get_os, mock_build_url, mock_create_engine, MockSQL,
     ):
         mock_config.OPENSEARCH_ENABLED = True
         os_service = MagicMock()
         os_service.health_check.return_value = {"status": "green"}
         mock_get_os.return_value = os_service
+        mock_build_url.return_value = "postgresql+psycopg2://u:p@localhost/db"
+        mock_create_engine.return_value = MagicMock()
 
         from core.services.analytics.agent_service import _create_tools
         tools, _, _, _ = _create_tools(
@@ -950,6 +1087,111 @@ class TestCreateTools:
         )
 
         assert len(tools) == 1  # Only SQL tool
+
+    @patch("core.services.analytics.agent_service.PGAnalyzeCommentsTool")
+    @patch("core.services.analytics.agent_service.PGSearchCommentsTool")
+    @patch("core.services.analytics.agent_service.PGAnalyticsSQLTool")
+    @patch("core.services.analytics.agent_service.create_engine")
+    @patch("core.services.analytics.agent_service._build_sync_database_url")
+    @patch("core.services.analytics.agent_service.config")
+    def test_query_tool_postgres_uses_pg_directly(
+        self, mock_config, mock_build_url, mock_engine,
+        MockPGSQL, MockPGSearch, MockPGAnalyze,
+    ):
+        """QUERY_TOOL=postgres skips OpenSearch entirely."""
+        from core.config import QueryToolBackend
+        mock_config.QUERY_TOOL = QueryToolBackend.POSTGRES
+        mock_config.OPENSEARCH_ENABLED = True  # should be ignored
+
+        mock_build_url.return_value = "postgresql+psycopg2://u:p@localhost/db"
+        engine_mock, _ = _make_mock_pg_engine()
+        mock_engine.return_value = engine_mock
+
+        from core.services.analytics.agent_service import _create_tools
+        tools, schema, backend, shared_engine = _create_tools(
+            SAMPLE_FILTERS, "Fast", "default",
+        )
+
+        assert backend == "postgresql"
+        assert shared_engine is engine_mock
+        MockPGSQL.assert_called_once()
+
+    @patch("core.services.analytics.agent_service.AnalyzeCommentsTool")
+    @patch("core.services.analytics.agent_service.SearchCommentsTool")
+    @patch("core.services.analytics.agent_service.AnalyticsSQLTool")
+    @patch("core.services.opensearch_service.get_opensearch_service")
+    @patch("core.services.analytics.agent_service.config")
+    def test_query_tool_opensearch_no_pg_fallback(
+        self, mock_config, mock_get_os, MockSQL, MockSearch, MockAnalyze,
+    ):
+        """QUERY_TOOL=opensearch creates OS tools without PG fallback engine."""
+        from core.config import QueryToolBackend
+        mock_config.QUERY_TOOL = QueryToolBackend.OPENSEARCH
+
+        os_service = MagicMock()
+        os_service.health_check.return_value = {"status": "green"}
+        mock_get_os.return_value = os_service
+
+        from core.services.analytics.agent_service import _create_tools
+        tools, schema, backend, engine = _create_tools(
+            SAMPLE_FILTERS, "Fast", "default",
+        )
+
+        assert backend == "opensearch"
+        assert engine is None  # No PG fallback engine
+        # SQL tool should NOT get pg_engine
+        call_kwargs = MockSQL.call_args[1]
+        assert call_kwargs.get("pg_engine") is None
+
+    @patch("core.services.analytics.agent_service.AnalyzeCommentsTool")
+    @patch("core.services.analytics.agent_service.SearchCommentsTool")
+    @patch("core.services.analytics.agent_service.AnalyticsSQLTool")
+    @patch("core.services.analytics.agent_service.create_engine")
+    @patch("core.services.analytics.agent_service._build_sync_database_url")
+    @patch("core.services.opensearch_service.get_opensearch_service")
+    @patch("core.services.analytics.agent_service.config")
+    def test_query_tool_hybrid_passes_pg_engine(
+        self, mock_config, mock_get_os, mock_build_url, mock_create_engine,
+        MockSQL, MockSearch, MockAnalyze,
+    ):
+        """QUERY_TOOL=hybrid creates OS tools WITH PG fallback engine."""
+        from core.config import QueryToolBackend
+        mock_config.QUERY_TOOL = QueryToolBackend.HYBRID
+        mock_config.OPENSEARCH_ENABLED = True
+
+        os_service = MagicMock()
+        os_service.health_check.return_value = {"status": "green"}
+        mock_get_os.return_value = os_service
+        mock_build_url.return_value = "postgresql+psycopg2://u:p@localhost/db"
+        pg_engine_mock = MagicMock()
+        mock_create_engine.return_value = pg_engine_mock
+
+        from core.services.analytics.agent_service import _create_tools
+        tools, schema, backend, engine = _create_tools(
+            SAMPLE_FILTERS, "Fast", "default",
+        )
+
+        assert backend == "opensearch"
+        assert engine is pg_engine_mock
+        call_kwargs = MockSQL.call_args[1]
+        assert call_kwargs.get("pg_engine") is pg_engine_mock
+
+    @patch("core.services.opensearch_service.get_opensearch_service")
+    @patch("core.services.analytics.agent_service.config")
+    def test_query_tool_opensearch_raises_when_os_down(
+        self, mock_config, mock_get_os,
+    ):
+        """QUERY_TOOL=opensearch raises if OpenSearch is unavailable (no PG fallback)."""
+        from core.config import QueryToolBackend
+        mock_config.QUERY_TOOL = QueryToolBackend.OPENSEARCH
+
+        os_service = MagicMock()
+        os_service.health_check.return_value = {"status": "error", "error": "down"}
+        mock_get_os.return_value = os_service
+
+        from core.services.analytics.agent_service import _create_tools
+        with pytest.raises(ConnectionError, match="OpenSearch is unavailable"):
+            _create_tools(SAMPLE_FILTERS, "Fast", "default")
 
 
 # ============================================================================
@@ -974,7 +1216,11 @@ class TestAgentServiceRunAgent:
         service = AnalyticsAgentService()
         service.run_agent(question="test", filters=SAMPLE_FILTERS)
 
-        MockSQL.assert_called_once_with(filters=SAMPLE_FILTERS, tenant_slug="default")
+        MockSQL.assert_called_once()
+        call_kwargs = MockSQL.call_args[1]
+        assert call_kwargs["filters"] == SAMPLE_FILTERS
+        assert call_kwargs["tenant_slug"] == "default"
+        assert "pg_engine" in call_kwargs  # PG fallback engine passed
         MockSearch.assert_called_once_with(filters=SAMPLE_FILTERS, tenant_slug="default")
         MockAnalyze.assert_called_once_with(filters=SAMPLE_FILTERS, model_alias="Fast", tenant_slug="default")
 
@@ -1721,6 +1967,60 @@ class TestSQLToolDescription:
         from core.services.analytics.sql_tool import AnalyticsSQLTool
         desc = AnalyticsSQLTool.description
         assert "comma-separated" in desc.lower()
+
+    def test_os_schema_warns_against_ilike(self):
+        """OpenSearch schema must explicitly say ILIKE is not supported."""
+        from core.services.analytics.sql_tool import OS_COMMENTS_SCHEMA_DESCRIPTION
+        assert "DO NOT USE" in OS_COMMENTS_SCHEMA_DESCRIPTION
+        assert "ILIKE" in OS_COMMENTS_SCHEMA_DESCRIPTION
+        assert "MATCH...AGAINST" in OS_COMMENTS_SCHEMA_DESCRIPTION
+
+    def test_os_schema_recommends_like(self):
+        """OpenSearch schema must recommend LIKE for text search."""
+        from core.services.analytics.sql_tool import OS_COMMENTS_SCHEMA_DESCRIPTION
+        assert "LIKE" in OS_COMMENTS_SCHEMA_DESCRIPTION
+        assert "LOWER(" in OS_COMMENTS_SCHEMA_DESCRIPTION
+
+
+class TestTextSearchHints:
+    """Tests for backend-aware text search hints in the prompt."""
+
+    def test_os_hint_uses_like_not_ilike(self):
+        from core.services.analytics.agent_service import _OS_TEXT_SEARCH_HINT
+        assert "LIKE" in _OS_TEXT_SEARCH_HINT
+        assert "Do NOT use ILIKE" in _OS_TEXT_SEARCH_HINT
+
+    def test_pg_hint_uses_ilike(self):
+        from core.services.analytics.agent_service import _PG_TEXT_SEARCH_HINT
+        assert "ILIKE" in _PG_TEXT_SEARCH_HINT
+
+    def test_prompt_formats_with_os_hint(self):
+        from core.services.analytics.agent_service import (
+            _UNIFIED_BASE_PROMPT, _OS_TEXT_SEARCH_HINT,
+        )
+        result = _UNIFIED_BASE_PROMPT.format(
+            schema="test",
+            active_filters="test",
+            answering_style="test",
+            charts_instruction="test",
+            text_search_hint=_OS_TEXT_SEARCH_HINT,
+        )
+        assert "Do NOT use ILIKE" in result
+        assert "LOWER(comment_message)" in result
+
+    def test_prompt_formats_with_pg_hint(self):
+        from core.services.analytics.agent_service import (
+            _UNIFIED_BASE_PROMPT, _PG_TEXT_SEARCH_HINT,
+        )
+        result = _UNIFIED_BASE_PROMPT.format(
+            schema="test",
+            active_filters="test",
+            answering_style="test",
+            charts_instruction="test",
+            text_search_hint=_PG_TEXT_SEARCH_HINT,
+        )
+        assert "ILIKE" in result
+        assert "Do NOT use ILIKE" not in result
 
 
 # ============================================================================
