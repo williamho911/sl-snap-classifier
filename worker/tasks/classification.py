@@ -460,7 +460,7 @@ def classify_s3_file_task(
     process_all_batches: bool = True,
     save_to_database: bool = True,
     column_mapping: Optional[Dict[str, str]] = None,
-    tenant_slug: str = "cmrs",
+    tenant_slug: str = "",
 ) -> Dict[str, Any]:
     """
     Celery task to process S3 file classification in background.
@@ -479,8 +479,10 @@ def classify_s3_file_task(
     Returns:
         Dict with processing results and statistics
     """
+    if not tenant_slug:
+        raise ValueError("tenant_slug is required but was not provided")
+
     try:
-        print("CMRSMSMSMSMSMSMSMMSMSS")
         # Get the Celery task ID
         celery_task_id = current_task.request.id
         logger.info(f"Starting classification task: {celery_task_id}")
@@ -1152,7 +1154,7 @@ def poll_batch_classification(self, celery_task_id: str, batch_job_names_json: s
         dataset_id_str = context.get("dataset_id")
         dataset_name = context.get("dataset_name", "")
         save_to_database = context.get("save_to_database", True)
-        tenant_slug = context.get("tenant_slug", "cmrs")
+        tenant_slug = context.get("tenant_slug", "")
 
         if save_to_database and len(final_df) > 0:
             from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
@@ -1608,7 +1610,7 @@ def _save_batch_to_db_v2(
     dataset_id,
     dataset_name: str,
     start_row: int,
-    tenant_slug: str = "cmrs",
+    tenant_slug: str = "",
 ):
     """Save one batch to PostgreSQL + OpenSearch.  Self-contained."""
     from uuid import UUID
@@ -1707,13 +1709,15 @@ def classify_s3_file_task_v2(
     batch_size: int = 100,
     save_to_database: bool = True,
     column_mapping: Optional[Dict[str, str]] = None,
-    tenant_slug: str = "cmrs",
+    tenant_slug: str = "",
 ) -> Dict[str, Any]:
     """Memory-safe classification task.
 
     Peak memory: ~1 batch (``batch_size`` rows) at any time.
     """
     column_mapping = column_mapping or {}
+    if not tenant_slug:
+        raise ValueError("tenant_slug is required but was not provided")
 
     try:
         celery_task_id = current_task.request.id
@@ -2184,7 +2188,7 @@ def poll_batch_classification_v2(
         dataset_name = ctx.get('dataset_name', '')
         save_to_database = ctx.get('save_to_database', True)
         total_rows = ctx.get('total_rows', 0)
-        tenant_slug = ctx.get('tenant_slug', 'cmrs')
+        tenant_slug = ctx.get('tenant_slug', '')
 
         total_saved = 0
         batch_count = 0
