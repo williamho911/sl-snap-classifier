@@ -352,279 +352,6 @@ async def health_check(gemini_client: GeminiClient = Depends(get_gemini_client))
 
     return health_status
 
-@classification_router.post("/sync-s3-classification")
-async def sync_s3_classification(
-    s3_file_key: str = Form(...),
-    dataset_name: str = Form(None),
-    sentiment_prompt: str = Form(None),
-    batch_size: int = Form(100),
-    process_all_batches: bool = Form(True),
-    save_to_database: bool = Form(True),
-    s3_client: S3Client = Depends(get_s3_client),
-    gemini_client: GeminiClient = Depends(get_gemini_client),
-    comment_repository: CommentRepository = Depends(Factory().get_comment_repository),
-    dataset_repository: DatasetRepository = Depends(Factory().get_dataset_repository)
-):
-    """
-    Process Excel file from S3 in batches for classification.
-    Brand name and country are extracted from the S3 file itself.
-
-    Args:
-        s3_file_key: S3 object key (file path in S3 bucket) - used as dataset identifier
-        dataset_name: Name for the dataset (provided by cmrs-backend)
-        sentiment_prompt: Optional custom sentiment prompt
-        batch_size: Number of rows to process per batch (default: 100)
-        process_all_batches: If False, process only first batch
-        save_to_database: If True, save results to comments table after each batch
-        s3_client: S3 client dependency
-        gemini_client: Gemini AI client dependency
-        comment_repository: Comment repository dependency
-        dataset_repository: Dataset repository dependency
-    """
-    try:
-        # Validate S3 file exists
-        if not s3_client.file_exists(s3_file_key):
-            raise HTTPException(status_code=404, detail=f"File not found in S3: {s3_file_key}")
-
-        # Get file metadata
-        file_metadata = s3_client.get_file_metadata(s3_file_key)
-        logger.info(f"Processing S3 file: {s3_file_key}")
-        logger.info(f"File size: {file_metadata['file_size']} bytes")
-
-        # Variables to store extracted values
-        brand_name = None
-        country = None
-        classifications_to_run = None
-        dataset = None
-
-        # Process results storage
-        all_batch_results = []
-        batch_count = 0
-        total_processed_rows = 0
-
-        # Log sentiment prompt usage
-        if sentiment_prompt:
-            print(f"🎯 Using CUSTOM sentiment prompt for S3 processing (length: {len(sentiment_prompt)} chars)")
-        else:
-            print(f"📝 Using DEFAULT sentiment prompt from notebook for S3 processing")
-
-        print(f"\n🚀 Starting S3 batch processing:")
-        print(f"📄 S3 File: {s3_file_key}")
-        print(f"📦 Batch size: {batch_size}")
-        print(f"🔄 Process all batches: {process_all_batches}")
-
-        # Process file in batches
-        for batch_df in s3_client.stream_excel_in_batches(s3_file_key, batch_size):
-            batch_count += 1
-            batch_info = batch_df.attrs.get('batch_info', {})
-
-            print(f"\n📊 Processing batch {batch_count}: {len(batch_df)} rows")
-            print(f"📍 Rows {batch_info.get('start_row', 'N/A')} to {batch_info.get('end_row', 'N/A')}")
-            print(f"📋 Original columns: {batch_df.columns.tolist()}")
-
-            # Extract brand_name and country from the first batch
-            if batch_count == 1:
-                # Look for brand_name and country columns in the data
-                extracted_brand = None
-                extracted_country = None
-
-                # Check for brand_name column variations
-                brand_columns = ['brand_name', 'Brand', 'brand', 'Brand Name', 'BRAND']
-                for col in brand_columns:
-                    if col in batch_df.columns:
-                        extracted_brand = batch_df[col].dropna().iloc[0] if not batch_df[col].dropna().empty else None
-                        if extracted_brand:
-                            brand_name = str(extracted_brand)
-                            print(f"🏢 Extracted brand_name from file: {brand_name}")
-                            break
-
-                # Check for country column variations
-                country_columns = ['country', 'Country', 'COUNTRY', 'Country Code']
-                for col in country_columns:
-                    if col in batch_df.columns:
-                        extracted_country = batch_df[col].dropna().iloc[0] if not batch_df[col].dropna().empty else None
-                        if extracted_country:
-                            country = str(extracted_country)
-                            print(f"🌍 Extracted country from file: {country}")
-                            break
-
-                # Set defaults if not found
-                if not brand_name:
-                    brand_name = "BRAND"
-                    print(f"⚠️ Brand name not found in file, using default: {brand_name}")
-
-                if not country:
-                    country = "HK"
-                    print(f"⚠️ Country not found in file, using default: {country}")
-
-                # Initialize classification prompts now that we have brand_name
-                classifications_to_run = gemini_client.get_classification_prompts(brand_name, sentiment_prompt)
-                print(f"🏢 Final Brand: {brand_name}")
-                print(f"🌍 Final Country: {country}")
-
-                # Create or get dataset using s3_file_key as identifier
-                dataset_identifier = s3_file_key
-                final_dataset_name = dataset_name or f"{brand_name} {country} Classification Data"
-                dataset_description = f"Classification data for {brand_name} in {country} from file {s3_file_key}"
-
-                try:
-                    dataset = await dataset_repository.create_or_get_dataset(
-                        identifier=dataset_identifier,
-                        name=final_dataset_name,
-                        description=dataset_description
-                    )
-                    print(f"📁 Using dataset: {dataset.identifier} (ID: {dataset.id})")
-                    print(f"🏷️ Dataset name: {dataset.name}")
-                except Exception as dataset_error:
-                    print(f"⚠️ Failed to create/get dataset: {str(dataset_error)}")
-                    logger.warning(f"Dataset creation failed: {str(dataset_error)}, proceeding without dataset association")
-                    dataset = None
-
-            # Apply data standardization logic
-            standardized_batch = standardize_excel_dataframe(
-                batch_df,
-                brand_name,
-                country
-            )
-
-            print(f"🔧 Standardized columns: {standardized_batch.columns.tolist()}")
-            print(f"✅ Standardized {len(standardized_batch)} rows for batch {batch_count}")
-
-            # Create temporary directory for this batch
-            with tempfile.TemporaryDirectory() as temp_dir:
-                print(f"🔄 Running AI classification pipeline for batch {batch_count}...")
-
-                # Process batch through AI pipeline
-                batch_output_file = gemini_client.run_multi_classification_pipeline(
-                    df_to_process=standardized_batch,
-                    classifications=classifications_to_run,
-                    output_dir=temp_dir,
-                    max_workers=min(400, len(standardized_batch) * 4),  # Optimize workers for batch size
-                    brand_name=brand_name
-                )
-
-                # Read batch results
-                batch_results = pd.read_csv(batch_output_file)
-                all_batch_results.append(batch_results)
-
-                total_processed_rows += len(batch_results)
-
-                # Log batch completion
-                print(f"✅ Completed batch {batch_count}: {len(batch_results)} rows processed")
-
-                # Save batch results to database if requested
-                if save_to_database and len(batch_results) > 0:
-                    try:
-                        print(f"💾 Saving batch {batch_count} to database...")
-                        dataset_id = dataset.id if dataset else None
-                        saved_comments = await comment_repository.create_from_dataframe_batch(
-                            batch_results,
-                            dataset_id=dataset_id
-                        )
-                        print(f"✅ Saved {len(saved_comments)} comments to database for batch {batch_count}")
-                        if dataset:
-                            print(f"📁 Comments associated with dataset: {dataset.identifier}")
-                        logger.info(f"Saved batch {batch_count} to database: {len(saved_comments)} comments")
-                    except Exception as db_error:
-                        print(f"❌ Failed to save batch {batch_count} to database: {str(db_error)}")
-                        logger.error(f"Database save error for batch {batch_count}: {str(db_error)}")
-                        # Continue processing even if database save fails
-
-                # Show sample results from this batch
-                if len(batch_results) > 0:
-                    print(f"📝 Sample results from batch {batch_count} (first 3 rows):")
-                    for idx, row in batch_results.head(3).iterrows():
-                        print(f"   Row {idx + 1}:")
-                        print(f"     💬 Text: {str(row.get('comment_message', 'N/A'))[:50]}...")
-                        print(f"     📂 Category: {row.get('category_classification', 'N/A')}")
-                        print(f"     😊 Sentiment: {row.get('sentiment_classification', 'N/A')}")
-                        print(f"     🏛️ Product: {row.get('product_classification', 'N/A')}")
-
-                # If only processing first batch, break
-                if not process_all_batches:
-                    print(f"🔄 Processing only first batch as requested")
-                    break
-
-        # Combine all batch results
-        if all_batch_results:
-            final_results = pd.concat(all_batch_results, ignore_index=True)
-        else:
-            raise HTTPException(status_code=400, detail="No data was processed from S3 file")
-
-        print(f"\n🎯 S3 CLASSIFICATION COMPLETED:")
-        print(f"📊 Total batches processed: {batch_count}")
-        print(f"📋 Total rows classified: {len(final_results)}")
-        print(f"📄 Final result columns: {final_results.columns.tolist()}")
-
-        # Get database statistics if data was saved
-        if save_to_database:
-            try:
-                db_stats = await comment_repository.get_classification_stats(brand_name)
-                print(f"\n💾 DATABASE SUMMARY:")
-                print(f"🗃️ Total comments in database for {brand_name}: {db_stats['total_comments']}")
-                if db_stats['category_distribution']:
-                    print(f"📂 Category distribution in DB: {db_stats['category_distribution']}")
-                if db_stats['sentiment_distribution']:
-                    print(f"😊 Sentiment distribution in DB: {db_stats['sentiment_distribution']}")
-            except Exception as db_error:
-                print(f"❌ Failed to get database statistics: {str(db_error)}")
-
-        # Show final summary
-        if len(final_results) > 0:
-            print(f"\n📈 CURRENT BATCH CLASSIFICATION SUMMARY:")
-            print(f"🔢 Total rows: {len(final_results)}")
-
-            # Count classifications if available
-            if 'category_classification' in final_results.columns:
-                category_counts = final_results['category_classification'].value_counts()
-                print(f"📂 Category distribution: {category_counts.to_dict()}")
-
-            if 'sentiment_classification' in final_results.columns:
-                sentiment_counts = final_results['sentiment_classification'].value_counts()
-                print(f"😊 Sentiment distribution: {sentiment_counts.to_dict()}")
-
-        # Convert to Excel for download
-        output = BytesIO()
-        with pd.ExcelWriter(output, engine='openpyxl') as writer:
-            final_results.to_excel(writer, index=False, sheet_name='S3_Classification_Results')
-
-        output.seek(0)
-
-        # Generate filename
-        original_filename = os.path.basename(s3_file_key)
-        result_filename = f"s3_classified_batch_{original_filename}"
-
-        print(f"📦 Returning Excel file: {result_filename}")
-        print(f"✅ S3 batch classification completed successfully!\n")
-
-        return StreamingResponse(
-            BytesIO(output.getvalue()),
-            media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-            headers={
-                'Content-Disposition': f'attachment; filename="{result_filename}"',
-                'X-Total-Batches': str(batch_count),
-                'X-Total-Rows': str(total_processed_rows),
-                'X-Batch-Size': str(batch_size),
-                'X-Source-File': s3_file_key,
-                'X-Processed-All-Batches': str(process_all_batches).lower(),
-                'X-Saved-To-Database': str(save_to_database).lower()
-            }
-        )
-
-    except Exception as e:
-        logger.error(f"Error processing S3 file classification: {str(e)}")
-        print(f"❌ S3 classification failed: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
-        print(f"❌ Database test failed: {str(e)}")
-        import traceback
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"Database test failed: {str(e)}")
-
-
-# ============================================================================
-# QUEUE-BASED CLASSIFICATION ENDPOINTS
-# ============================================================================
-
 @classification_router.post("/queue-s3-classification")
 async def queue_s3_classification(
     s3_file_key: str = Form(...),
@@ -656,7 +383,7 @@ async def queue_s3_classification(
         Dict with job_id and initial status
     """
     try:
-        from worker.tasks.classification import classify_s3_file_task
+        from worker.tasks.classification import classify_s3_file_task_v2
         import json
 
         # Validate S3 file exists before queuing
@@ -673,14 +400,13 @@ async def queue_s3_classification(
                 raise HTTPException(status_code=400, detail=f"Invalid column_mapping JSON: {str(e)}")
 
         # Queue the task
-        task = classify_s3_file_task.delay(
+        task = classify_s3_file_task_v2.delay(
             s3_file_key=s3_file_key,
             dataset_name=dataset_name,
             sentiment_prompt=sentiment_prompt,
             category_prompt=category_prompt,
             product_prompt=product_prompt,
             batch_size=batch_size,
-            process_all_batches=process_all_batches,
             save_to_database=save_to_database,
             column_mapping=parsed_column_mapping
         )
@@ -730,6 +456,7 @@ async def get_job_status(job_id: str):
                 response = {
                     "job_id": job_id,
                     "status": db_job.status,
+                    "is_batch_mode": db_job.is_batch_mode,
                     "source": "database",
                     "timestamp": pd.Timestamp.now().isoformat()
                 }
@@ -788,10 +515,10 @@ async def get_job_status(job_id: str):
             break
 
         # Not found in database - fall back to Redis (Celery)
-        from worker.tasks.classification import classify_s3_file_task
+        from worker.tasks.classification import classify_s3_file_task_v2
         from celery.result import AsyncResult
 
-        task_result = AsyncResult(job_id, app=classify_s3_file_task.app)
+        task_result = AsyncResult(job_id, app=classify_s3_file_task_v2.app)
 
         response = {
             "job_id": job_id,
@@ -900,6 +627,7 @@ async def get_job_results(job_id: str):
                     return {
                         "job_id": job_id,
                         "status": db_job.status,
+                        "is_batch_mode": db_job.is_batch_mode,
                         "source": "database",
                         "progress_percentage": db_job.progress_percentage,
                         "processed_rows": db_job.processed_rows,
@@ -917,6 +645,7 @@ async def get_job_results(job_id: str):
                 response = {
                     "job_id": job_id,
                     "status": db_job.status,
+                    "is_batch_mode": db_job.is_batch_mode,
                     "source": "database",
                     "completion_timestamp": db_job.completed_at.isoformat() if db_job.completed_at else None,
                     "started_at": db_job.started_at.isoformat() if db_job.started_at else None,
@@ -941,10 +670,10 @@ async def get_job_results(job_id: str):
 
         # Not found in database - fall back to Redis (Celery)
         logger.info(f"Job {job_id} not found in database, checking Redis")
-        from worker.tasks.classification import classify_s3_file_task
+        from worker.tasks.classification import classify_s3_file_task_v2
         from celery.result import AsyncResult
 
-        task_result = AsyncResult(job_id, app=classify_s3_file_task.app)
+        task_result = AsyncResult(job_id, app=classify_s3_file_task_v2.app)
 
         if task_result.status != 'SUCCESS':
             raise HTTPException(
@@ -999,11 +728,11 @@ async def cancel_job(job_id: str):
         Dict with cancellation status
     """
     try:
-        from worker.tasks.classification import classify_s3_file_task
+        from worker.tasks.classification import classify_s3_file_task_v2
         from celery.result import AsyncResult
 
         # Get task result
-        task_result = AsyncResult(job_id, app=classify_s3_file_task.app)
+        task_result = AsyncResult(job_id, app=classify_s3_file_task_v2.app)
 
         if task_result.status in ['SUCCESS', 'FAILURE']:
             return {
@@ -1055,7 +784,7 @@ async def list_active_jobs():
 
         for worker, tasks in active_tasks.items():
             for task in tasks:
-                if task['name'] == 'classify_s3_file':
+                if task['name'] in ('classify_s3_file', 'classify_s3_file_v2'):
                     jobs.append({
                         "job_id": task['id'],
                         "worker": worker,

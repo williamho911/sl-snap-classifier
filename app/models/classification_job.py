@@ -1,8 +1,9 @@
 from uuid import uuid4
-from datetime import datetime
 from enum import Enum
 
-from sqlalchemy import Column, String, DateTime, Text, JSON, Integer, BigInteger
+from core.utils.datetime import utcnow
+
+from sqlalchemy import Column, String, DateTime, Text, JSON, Integer, BigInteger, Boolean
 from sqlalchemy.dialects.postgresql import UUID
 
 from core.database import Base
@@ -65,6 +66,10 @@ class ClassificationJob(Base, TimestampMixin):
     # Validation summary
     validation_summary = Column(JSON, nullable=True)
 
+    # Batch API fields
+    is_batch_mode = Column(Boolean, default=False, nullable=False, server_default="false")
+    gemini_batch_job_name = Column(Text, nullable=True)
+
     __mapper_args__ = {"eager_defaults": True}
 
     def __repr__(self):
@@ -73,7 +78,7 @@ class ClassificationJob(Base, TimestampMixin):
     def mark_started(self):
         """Mark job as started."""
         self.status = JobStatus.STARTED.value
-        self.started_at = datetime.utcnow()
+        self.started_at = utcnow()
 
     def update_progress(self, current_batch: int, processed_rows: int, total_rows: int):
         """Update job progress."""
@@ -86,7 +91,7 @@ class ClassificationJob(Base, TimestampMixin):
     def mark_completed(self, results: dict):
         """Mark job as completed successfully."""
         self.status = JobStatus.SUCCESS.value
-        self.completed_at = datetime.utcnow()
+        self.completed_at = utcnow()
         self.results = results
 
         # Extract summary fields
@@ -111,7 +116,7 @@ class ClassificationJob(Base, TimestampMixin):
     def mark_failed(self, error_message: str):
         """Mark job as failed."""
         self.status = JobStatus.FAILURE.value
-        self.completed_at = datetime.utcnow()
+        self.completed_at = utcnow()
         self.error_message = error_message
 
         if self.started_at:
