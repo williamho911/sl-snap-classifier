@@ -8,7 +8,7 @@ Covers:
   - SSE event ordering & content
   - Regression tests for known bugs
 
-All external dependencies (DB, Redis, LLM) are mocked.
+All external dependencies (OpenSearch, Redis, LLM) are mocked.
 """
 
 import json
@@ -40,22 +40,44 @@ SAMPLE_FILTERS = {
 }
 
 
-def _make_mock_engine():
-    """Create a mock SQLAlchemy engine + connection that returns rows."""
-    engine = MagicMock()
-    conn = MagicMock()
-    conn.__enter__ = MagicMock(return_value=conn)
-    conn.__exit__ = MagicMock(return_value=False)
-    engine.connect.return_value = conn
-    return engine, conn
+def _make_mock_os_service(index_name="cmrs-default-comments"):
+    """Create a mock OpenSearch service with a mock client."""
+    os_service = MagicMock()
+    os_service.get_index_name.return_value = index_name
+    os_service.client = MagicMock()
+    return os_service
 
 
-def _make_db_result(columns, rows):
-    """Create a mock SQLAlchemy result object."""
-    result = MagicMock()
-    result.keys.return_value = columns
-    result.fetchall.return_value = rows
-    return result
+def _make_jdbc_response(columns, rows):
+    """Create a mock OpenSearch SQL JDBC response.
+
+    Args:
+        columns: list of column name strings, e.g. ["uid", "sentiment"]
+        rows: list of lists/tuples, e.g. [["uid1", "Positive"], ["uid2", "Negative"]]
+    """
+    return {
+        "schema": [{"name": col} for col in columns],
+        "datarows": [list(row) for row in rows],
+        "total": len(rows),
+        "status": 200,
+    }
+
+
+def _make_os_search_response(hits_sources, scroll_id=None):
+    """Create a mock OpenSearch search response.
+
+    Args:
+        hits_sources: list of dicts, each is a hit _source
+        scroll_id: optional scroll ID for scroll API responses
+    """
+    response = {
+        "hits": {
+            "hits": [{"_source": src} for src in hits_sources],
+        },
+    }
+    if scroll_id is not None:
+        response["_scroll_id"] = scroll_id
+    return response
 
 
 # ============================================================================
@@ -65,50 +87,56 @@ def _make_db_result(columns, rows):
 class TestAnalyticsSQLTool:
     """Tests for the sql_query tool."""
 
-    @patch("core.services.analytics.sql_tool.create_engine")
-    @patch("core.services.analytics.sql_tool._build_sync_database_url", return_value="postgresql://test")
-    def _make_tool(self, mock_url, mock_engine_factory):
-        engine, conn = _make_mock_engine()
-        mock_engine_factory.return_value = engine
+    @patch("core.services.analytics.sql_tool.get_opensearch_service")
+    def _make_tool(self, mock_get_os):
+        os_service = _make_mock_os_service()
+        mock_get_os.return_value = os_service
         from core.services.analytics.sql_tool import AnalyticsSQLTool
-        tool = AnalyticsSQLTool(filters=SAMPLE_FILTERS)
-        return tool, engine, conn
+        tool = AnalyticsSQLTool(filters=SAMPLE_FILTERS, tenant_slug="default")
+        return tool, os_service
 
     def test_rejects_non_select(self):
-        tool, _, _ = self._make_tool()
+        tool, _ = self._make_tool()
         assert "Error: Only SELECT" in tool.forward("DELETE FROM comments")
 
     def test_rejects_forbidden_statements(self):
-        tool, _, _ = self._make_tool()
-        result = tool.forward("SELECT * FROM filtered_comments; DROP TABLE comments")
+        tool, _ = self._make_tool()
+        result = tool.forward("SELECT * FROM comments; DROP TABLE comments")
         assert "forbidden" in result.lower()
 
     def test_auto_appends_limit(self):
-        tool, engine, conn = self._make_tool()
-        conn.execute.side_effect = [None, None, _make_db_result(["cnt"], [(42,)])]
+        tool, os_service = self._make_tool()
+        os_service.client.transport.perform_request.return_value = _make_jdbc_response(
+            ["cnt"], [(42,)]
+        )
 
-        tool.forward("SELECT COUNT(*) AS cnt FROM filtered_comments")
+        tool.forward("SELECT COUNT(*) AS cnt FROM comments")
 
-        # The third execute call is the actual query
-        actual_sql = conn.execute.call_args_list[2][0][0].text
-        assert "LIMIT" in actual_sql
+        call_args = os_service.client.transport.perform_request.call_args
+        sent_sql = call_args[1]["body"]["query"] if "body" in call_args[1] else call_args[0][3]["query"]
+        assert "LIMIT" in sent_sql
 
     def test_does_not_double_limit(self):
-        tool, engine, conn = self._make_tool()
-        conn.execute.side_effect = [None, None, _make_db_result(["cnt"], [(42,)])]
+        tool, os_service = self._make_tool()
+        os_service.client.transport.perform_request.return_value = _make_jdbc_response(
+            ["cnt"], [(42,)]
+        )
 
-        tool.forward("SELECT COUNT(*) AS cnt FROM filtered_comments LIMIT 10")
+        tool.forward("SELECT COUNT(*) AS cnt FROM comments LIMIT 10")
 
-        actual_sql = conn.execute.call_args_list[2][0][0].text
+        call_args = os_service.client.transport.perform_request.call_args
+        sent_body = call_args[1].get("body") or call_args[0][3]
+        sent_sql = sent_body["query"]
         # Should NOT have two LIMIT clauses
-        assert actual_sql.upper().count("LIMIT") == 1
+        assert sent_sql.upper().count("LIMIT") == 1
 
     def test_returns_csv_format(self):
-        tool, engine, conn = self._make_tool()
-        rows = [("uid1", "Positive"), ("uid2", "Negative")]
-        conn.execute.side_effect = [None, None, _make_db_result(["uid", "sentiment"], rows)]
+        tool, os_service = self._make_tool()
+        os_service.client.transport.perform_request.return_value = _make_jdbc_response(
+            ["uid", "sentiment"], [["uid1", "Positive"], ["uid2", "Negative"]]
+        )
 
-        result = tool.forward("SELECT uid, sentiment FROM filtered_comments LIMIT 10")
+        result = tool.forward("SELECT uid, sentiment FROM comments LIMIT 10")
 
         assert "2 rows returned:" in result
         assert "uid, sentiment" in result
@@ -116,44 +144,28 @@ class TestAnalyticsSQLTool:
         assert "uid2, Negative" in result
 
     def test_collects_uids(self):
-        tool, engine, conn = self._make_tool()
-        rows = [("uid1", "Positive"), ("uid2", "Negative")]
-        conn.execute.side_effect = [None, None, _make_db_result(["uid", "sentiment"], rows)]
+        tool, os_service = self._make_tool()
+        os_service.client.transport.perform_request.return_value = _make_jdbc_response(
+            ["uid", "sentiment"], [["uid1", "Positive"], ["uid2", "Negative"]]
+        )
 
-        tool.forward("SELECT uid, sentiment FROM filtered_comments LIMIT 10")
+        tool.forward("SELECT uid, sentiment FROM comments LIMIT 10")
 
         assert tool.collected_uids == ["uid1", "uid2"]
 
     def test_empty_result(self):
-        tool, engine, conn = self._make_tool()
-        conn.execute.side_effect = [None, None, _make_db_result(["cnt"], [])]
+        tool, os_service = self._make_tool()
+        os_service.client.transport.perform_request.return_value = _make_jdbc_response(
+            ["cnt"], []
+        )
 
-        result = tool.forward("SELECT COUNT(*) FROM filtered_comments LIMIT 10")
+        result = tool.forward("SELECT COUNT(*) FROM comments LIMIT 10")
         assert "0 rows" in result
 
-    def test_read_only_transaction(self):
-        tool, engine, conn = self._make_tool()
-        conn.execute.side_effect = [None, None, _make_db_result(["cnt"], [(1,)])]
-
-        tool.forward("SELECT COUNT(*) FROM filtered_comments LIMIT 10")
-
-        # First two calls should be SET TRANSACTION READ ONLY and SET statement_timeout
-        first_call_sql = conn.execute.call_args_list[0][0][0].text
-        assert "READ ONLY" in first_call_sql
-
-    def test_statement_timeout(self):
-        tool, engine, conn = self._make_tool()
-        conn.execute.side_effect = [None, None, _make_db_result(["cnt"], [(1,)])]
-
-        tool.forward("SELECT COUNT(*) FROM filtered_comments LIMIT 10")
-
-        second_call_sql = conn.execute.call_args_list[1][0][0].text
-        assert "statement_timeout" in second_call_sql
-
-    def test_cleanup_disposes_engine(self):
-        tool, engine, _ = self._make_tool()
+    def test_cleanup_is_noop(self):
+        tool, _ = self._make_tool()
+        # Should not raise
         tool.cleanup()
-        engine.dispose.assert_called_once()
 
 
 # ============================================================================
@@ -163,99 +175,77 @@ class TestAnalyticsSQLTool:
 class TestSearchCommentsTool:
     """Tests for the search_comments tool."""
 
-    @patch("core.services.analytics.search_tool.create_engine")
-    @patch("core.services.analytics.search_tool._build_sync_database_url", return_value="postgresql://test")
-    def _make_tool(self, mock_url, mock_engine_factory):
-        engine, conn = _make_mock_engine()
-        mock_engine_factory.return_value = engine
+    @patch("core.services.analytics.search_tool.get_opensearch_service")
+    @patch("core.services.analytics.sql_tool.get_opensearch_service")
+    def _make_tool(self, mock_sql_os, mock_search_os):
+        os_service = _make_mock_os_service()
+        mock_search_os.return_value = os_service
+        mock_sql_os.return_value = os_service
         from core.services.analytics.search_tool import SearchCommentsTool
-        tool = SearchCommentsTool(filters=SAMPLE_FILTERS)
-        return tool, engine, conn
+        tool = SearchCommentsTool(filters=SAMPLE_FILTERS, tenant_slug="default")
+        return tool, os_service
 
     def test_empty_query_rejected(self):
-        tool, _, _ = self._make_tool()
+        tool, _ = self._make_tool()
         assert "Error" in tool.forward("")
 
-    def test_uses_fulltext_and_ilike(self):
-        tool, engine, conn = self._make_tool()
-        rows = [("uid1", "Positive", "2025-03-01", "credit card issue")]
-        conn.execute.side_effect = [None, None, _make_db_result(
-            ["uid", "sentiment", "date", "comment"], rows
-        )]
+    def test_uses_multi_match(self):
+        tool, os_service = self._make_tool()
+        os_service.client.search.return_value = _make_os_search_response([
+            {"uid": "uid1", "main_sentiment": "Positive", "comment_date": "2025-03-01", "comment_message": "credit card issue"},
+        ])
 
         tool.forward("credit")
 
-        # The query SQL should contain both tsvector and ILIKE
-        query_sql = conn.execute.call_args_list[2][0][0].text
-        assert "to_tsvector" in query_sql
-        assert "ILIKE" in query_sql
-
-    def test_uses_simple_text_config(self):
-        """Regression: must use 'simple' config for multilingual support, not 'english'."""
-        tool, engine, conn = self._make_tool()
-        rows = [("uid1", "Positive", "2025-03-01", "test comment")]
-        conn.execute.side_effect = [None, None, _make_db_result(
-            ["uid", "sentiment", "date", "comment"], rows
-        )]
-
-        tool.forward("test")
-
-        query_sql = conn.execute.call_args_list[2][0][0].text
-        assert "'simple'" in query_sql
-        # Must NOT use 'english' config
-        assert "'english'" not in query_sql
+        # Verify client.search was called with multi_match
+        call_args = os_service.client.search.call_args
+        body = call_args[1].get("body") or call_args[0][1]
+        must_clause = body["query"]["bool"]["must"]
+        assert any("multi_match" in clause for clause in must_clause)
 
     def test_respects_max_limit(self):
-        tool, engine, conn = self._make_tool()
-        conn.execute.side_effect = [None, None, _make_db_result(
-            ["uid", "sentiment", "date", "comment"], []
-        )]
+        tool, os_service = self._make_tool()
+        os_service.client.search.return_value = _make_os_search_response([])
 
         # Request more than max
         tool.forward("test", limit=999)
 
-        # Params are passed as 2nd positional arg: conn.execute(text(sql), params_dict)
-        params = conn.execute.call_args_list[2][0][1]
-        assert params["search_limit"] <= 200
+        call_args = os_service.client.search.call_args
+        body = call_args[1].get("body") or call_args[0][1]
+        assert body["size"] <= 200
 
     def test_collects_uids(self):
-        tool, engine, conn = self._make_tool()
-        rows = [
-            ("uid1", "Positive", "2025-03-01", "comment 1"),
-            ("uid2", "Negative", "2025-03-02", "comment 2"),
-        ]
-        conn.execute.side_effect = [None, None, _make_db_result(
-            ["uid", "sentiment", "date", "comment"], rows
-        )]
+        tool, os_service = self._make_tool()
+        os_service.client.search.return_value = _make_os_search_response([
+            {"uid": "uid1", "main_sentiment": "Positive", "comment_date": "2025-03-01", "comment_message": "comment 1"},
+            {"uid": "uid2", "main_sentiment": "Negative", "comment_date": "2025-03-02", "comment_message": "comment 2"},
+        ])
 
         tool.forward("test")
         assert tool.collected_uids == ["uid1", "uid2"]
 
     def test_no_results_message(self):
-        tool, engine, conn = self._make_tool()
-        conn.execute.side_effect = [None, None, _make_db_result(
-            ["uid", "sentiment", "date", "comment"], []
-        )]
+        tool, os_service = self._make_tool()
+        os_service.client.search.return_value = _make_os_search_response([])
 
         result = tool.forward("nonexistent_term_xyz")
         assert "No comments found" in result
 
     def test_output_format(self):
-        tool, engine, conn = self._make_tool()
-        rows = [("uid42", "Negative", "2025-06-15", "terrible service")]
-        conn.execute.side_effect = [None, None, _make_db_result(
-            ["uid", "sentiment", "date", "comment"], rows
-        )]
+        tool, os_service = self._make_tool()
+        os_service.client.search.return_value = _make_os_search_response([
+            {"uid": "uid42", "main_sentiment": "Negative", "comment_date": "2025-06-15", "comment_message": "terrible service"},
+        ])
 
         result = tool.forward("terrible")
         assert "[UID: uid42]" in result
         assert "[Negative]" in result
         assert "terrible service" in result
 
-    def test_cleanup_disposes_engine(self):
-        tool, engine, _ = self._make_tool()
+    def test_cleanup_is_noop(self):
+        tool, _ = self._make_tool()
+        # Should not raise
         tool.cleanup()
-        engine.dispose.assert_called_once()
 
 
 # ============================================================================
@@ -265,54 +255,72 @@ class TestSearchCommentsTool:
 class TestAnalyzeCommentsTool:
     """Tests for the analyze_comments deep analysis tool."""
 
-    @patch("core.services.analytics.analyze_tool.create_engine")
-    @patch("core.services.analytics.analyze_tool._build_sync_database_url", return_value="postgresql://test")
-    def _make_tool(self, mock_url, mock_engine_factory):
-        engine, conn = _make_mock_engine()
-        mock_engine_factory.return_value = engine
+    @patch("core.services.analytics.analyze_tool.get_opensearch_service")
+    @patch("core.services.analytics.sql_tool.get_opensearch_service")
+    def _make_tool(self, mock_sql_os, mock_analyze_os):
+        os_service = _make_mock_os_service()
+        mock_analyze_os.return_value = os_service
+        mock_sql_os.return_value = os_service
         from core.services.analytics.analyze_tool import AnalyzeCommentsTool
-        tool = AnalyzeCommentsTool(filters=SAMPLE_FILTERS, model_alias="Fast")
-        return tool, engine, conn
+        tool = AnalyzeCommentsTool(filters=SAMPLE_FILTERS, model_alias="Fast", tenant_slug="default")
+        return tool, os_service
+
+    def _setup_scroll_mock(self, os_service, rows):
+        """Configure the OpenSearch scroll mock to return given rows.
+
+        Args:
+            os_service: the mock OpenSearch service
+            rows: list of (uid, sentiment, comment) tuples
+        """
+        # Build hit sources
+        hits = [
+            {"uid": uid, "main_sentiment": sentiment, "comment_message": comment}
+            for uid, sentiment, comment in rows
+        ]
+
+        # Initial search returns all hits (or first batch)
+        os_service.client.search.return_value = _make_os_search_response(
+            hits, scroll_id="scroll-123"
+        )
+        # Subsequent scroll calls return empty (all data in first batch)
+        os_service.client.scroll.return_value = _make_os_search_response(
+            [], scroll_id="scroll-123"
+        )
+        os_service.client.clear_scroll.return_value = None
 
     def test_empty_question_rejected(self):
-        tool, _, _ = self._make_tool()
+        tool, _ = self._make_tool()
         assert "Error" in tool.forward("")
 
     def test_no_comments_returns_message(self):
-        tool, engine, conn = self._make_tool()
-        conn.execute.side_effect = [None, None, _make_db_result(
-            ["uid", "sentiment", "comment"], []
-        )]
+        tool, os_service = self._make_tool()
+        self._setup_scroll_mock(os_service, [])
 
         result = tool.forward("Why are customers negative?")
         assert "No comments found" in result
 
     @patch("core.services.analytics.analyze_tool._analyze_one_chunk")
     def test_chunks_comments_correctly(self, mock_analyze_chunk):
-        tool, engine, conn = self._make_tool()
+        tool, os_service = self._make_tool()
 
         # Generate 1000 rows — should produce ceil(1000/400) = 3 chunks
         rows = [(f"uid{i}", "Positive", f"comment {i}") for i in range(1000)]
-        conn.execute.side_effect = [None, None, _make_db_result(
-            ["uid", "sentiment", "comment"], rows
-        )]
+        self._setup_scroll_mock(os_service, rows)
         mock_analyze_chunk.return_value = "Chunk analysis result"
 
         result = tool.forward("What are the main themes?")
 
-        # Should have called _analyze_one_chunk 3 times (1000 / 400 = 2.5 → 3)
+        # Should have called _analyze_one_chunk 3 times (1000 / 400 = 2.5 -> 3)
         assert mock_analyze_chunk.call_count == 3
         assert "1,000 comments" in result
         assert "3 segments" in result
 
     @patch("core.services.analytics.analyze_tool._analyze_one_chunk")
     def test_collects_all_uids(self, mock_analyze_chunk):
-        tool, engine, conn = self._make_tool()
+        tool, os_service = self._make_tool()
 
         rows = [(f"uid{i}", "Positive", f"comment {i}") for i in range(5)]
-        conn.execute.side_effect = [None, None, _make_db_result(
-            ["uid", "sentiment", "comment"], rows
-        )]
+        self._setup_scroll_mock(os_service, rows)
         mock_analyze_chunk.return_value = "Analysis result"
 
         tool.forward("Question?")
@@ -322,12 +330,10 @@ class TestAnalyzeCommentsTool:
 
     @patch("core.services.analytics.analyze_tool._analyze_one_chunk")
     def test_handles_chunk_failure(self, mock_analyze_chunk):
-        tool, engine, conn = self._make_tool()
+        tool, os_service = self._make_tool()
 
         rows = [(f"uid{i}", "Positive", f"comment {i}") for i in range(5)]
-        conn.execute.side_effect = [None, None, _make_db_result(
-            ["uid", "sentiment", "comment"], rows
-        )]
+        self._setup_scroll_mock(os_service, rows)
         mock_analyze_chunk.side_effect = Exception("LLM error")
 
         result = tool.forward("Question?")
@@ -337,12 +343,10 @@ class TestAnalyzeCommentsTool:
     @patch("core.services.analytics.analyze_tool._analyze_one_chunk")
     def test_rate_limit_second_call(self, mock_analyze_chunk):
         """analyze_comments should only allow one invocation per agent run."""
-        tool, engine, conn = self._make_tool()
+        tool, os_service = self._make_tool()
 
         rows = [(f"uid{i}", "Positive", f"comment {i}") for i in range(5)]
-        conn.execute.side_effect = [None, None, _make_db_result(
-            ["uid", "sentiment", "comment"], rows
-        )]
+        self._setup_scroll_mock(os_service, rows)
         mock_analyze_chunk.return_value = "Analysis result"
 
         # First call should succeed
@@ -363,75 +367,69 @@ class TestAnalyzeCommentsTool:
         from core.services.analytics.analyze_tool import _MAX_COMMENTS
         assert _MAX_COMMENTS == 50_000
 
-    def test_cleanup_disposes_engine(self):
-        tool, engine, _ = self._make_tool()
+    def test_cleanup_is_noop(self):
+        tool, _ = self._make_tool()
+        # Should not raise
         tool.cleanup()
-        engine.dispose.assert_called_once()
 
 
 # ============================================================================
-# 4. CTE Filter Builder Tests
+# 4. DSL Filter Builder Tests
 # ============================================================================
 
-class TestBuildCteSQL:
-    """Tests for the shared CTE filter builder."""
+class TestBuildDslFilter:
+    """Tests for the OpenSearch DSL filter builder."""
 
     def test_empty_filters(self):
-        from core.services.analytics.sql_tool import _build_cte_sql
-        cte_sql, params = _build_cte_sql({})
-        assert "WITH filtered_comments AS" in cte_sql
-        assert "c.has_error = false" in cte_sql
-        assert params == {}
+        from core.services.analytics.sql_tool import _build_dsl_filter
+        result = _build_dsl_filter({})
+        assert "bool" in result
+        must = result["bool"]["must"]
+        assert {"term": {"has_error": False}} in must
+        assert len(must) == 1
 
     def test_datasets_filter(self):
-        from core.services.analytics.sql_tool import _build_cte_sql
-        cte_sql, params = _build_cte_sql({"datasets": ["DS1", "DS2"]})
-        assert "d.name = ANY(:datasets)" in cte_sql
-        assert params["datasets"] == ["DS1", "DS2"]
+        from core.services.analytics.sql_tool import _build_dsl_filter
+        result = _build_dsl_filter({"datasets": ["DS1", "DS2"]})
+        must = result["bool"]["must"]
+        assert {"terms": {"dataset_name": ["DS1", "DS2"]}} in must
 
     def test_brands_filter(self):
-        from core.services.analytics.sql_tool import _build_cte_sql
-        cte_sql, params = _build_cte_sql({"brands": ["Brand A"]})
-        assert "brand_name" in cte_sql
-        assert params["brands"] == ["Brand A"]
+        from core.services.analytics.sql_tool import _build_dsl_filter
+        result = _build_dsl_filter({"brands": ["Brand A"]})
+        must = result["bool"]["must"]
+        assert {"terms": {"brand_name": ["Brand A"]}} in must
 
     def test_sentiments_capitalized(self):
-        from core.services.analytics.sql_tool import _build_cte_sql
-        _, params = _build_cte_sql({"sentiments": ["positive", "negative"]})
-        assert params["sentiments"] == ["Positive", "Negative"]
+        from core.services.analytics.sql_tool import _build_dsl_filter
+        result = _build_dsl_filter({"sentiments": ["positive", "negative"]})
+        must = result["bool"]["must"]
+        assert {"terms": {"main_sentiment": ["Positive", "Negative"]}} in must
 
     def test_categories_filter(self):
-        from core.services.analytics.sql_tool import _build_cte_sql
-        cte_sql, params = _build_cte_sql({"categories": ["Service"]})
-        assert "category_name" in cte_sql
-        assert params["categories"] == ["Service"]
+        from core.services.analytics.sql_tool import _build_dsl_filter
+        result = _build_dsl_filter({"categories": ["Service"]})
+        must = result["bool"]["must"]
+        assert {"terms": {"main_category": ["Service"]}} in must
 
     def test_products_filter(self):
-        from core.services.analytics.sql_tool import _build_cte_sql
-        cte_sql, params = _build_cte_sql({"products": ["Product X"]})
-        assert "product_name" in cte_sql
-        assert params["products"] == ["Product X"]
+        from core.services.analytics.sql_tool import _build_dsl_filter
+        result = _build_dsl_filter({"products": ["Product X"]})
+        must = result["bool"]["must"]
+        assert {"terms": {"main_product": ["Product X"]}} in must
 
     def test_date_range_filter(self):
-        from core.services.analytics.sql_tool import _build_cte_sql
-        cte_sql, params = _build_cte_sql({
+        from core.services.analytics.sql_tool import _build_dsl_filter
+        result = _build_dsl_filter({
             "start_date": "2025-01-01",
             "end_date": "2025-12-31",
         })
-        assert "comment_date >= :start_date" in cte_sql
-        assert "comment_date <= :end_date" in cte_sql
-
-    def test_end_date_set_to_end_of_day(self):
-        from core.services.analytics.sql_tool import _build_cte_sql
-        _, params = _build_cte_sql({"end_date": "2025-06-15"})
-        end = params["end_date"]
-        assert end.hour == 23
-        assert end.minute == 59
-        assert end.second == 59
+        must = result["bool"]["must"]
+        assert {"range": {"comment_date": {"gte": "2025-01-01", "lte": "2025-12-31"}}} in must
 
     def test_all_filters_combined(self):
-        from core.services.analytics.sql_tool import _build_cte_sql
-        cte_sql, params = _build_cte_sql({
+        from core.services.analytics.sql_tool import _build_dsl_filter
+        result = _build_dsl_filter({
             "datasets": ["DS1"],
             "brands": ["B1"],
             "sentiments": ["positive"],
@@ -440,13 +438,16 @@ class TestBuildCteSQL:
             "start_date": "2025-01-01",
             "end_date": "2025-12-31",
         })
-        assert "d.name = ANY(:datasets)" in cte_sql
-        assert "brand_name" in cte_sql
-        assert "main_sentiment" in cte_sql
-        assert "category_name" in cte_sql
-        assert "product_name" in cte_sql
-        assert "comment_date >=" in cte_sql
-        assert "comment_date <=" in cte_sql
+        must = result["bool"]["must"]
+        assert {"term": {"has_error": False}} in must
+        assert {"terms": {"dataset_name": ["DS1"]}} in must
+        assert {"terms": {"brand_name": ["B1"]}} in must
+        assert {"terms": {"main_sentiment": ["Positive"]}} in must
+        assert {"terms": {"main_category": ["Cat1"]}} in must
+        assert {"terms": {"main_product": ["Prod1"]}} in must
+        assert {"range": {"comment_date": {"gte": "2025-01-01", "lte": "2025-12-31"}}} in must
+        # has_error + 6 filter types = 7 total
+        assert len(must) == 7
 
 
 # ============================================================================
@@ -456,13 +457,12 @@ class TestBuildCteSQL:
 class TestAgentServiceRunAgent:
     """Tests for AnalyticsAgentService.run_agent()."""
 
-    @patch("core.services.analytics.agent_service.create_engine")
     @patch("core.services.analytics.agent_service.AnalyzeCommentsTool")
     @patch("core.services.analytics.agent_service.SearchCommentsTool")
     @patch("core.services.analytics.agent_service.AnalyticsSQLTool")
     @patch("core.services.analytics.agent_service.RotatingKeyLiteLLMModel")
     @patch("core.services.analytics.agent_service.ToolCallingAgent")
-    def test_creates_all_three_tools(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze, MockCreateEngine):
+    def test_creates_all_three_tools(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze):
         MockAgent.return_value.run.return_value = {"narrative": "test", "charts": []}
         MockSQL.return_value.fetch_sample_uids.return_value = []
         MockSearch.return_value.collected_uids = []
@@ -472,18 +472,16 @@ class TestAgentServiceRunAgent:
         service = AnalyticsAgentService()
         service.run_agent(question="test", filters=SAMPLE_FILTERS)
 
-        shared_engine = MockCreateEngine.return_value
-        MockSQL.assert_called_once_with(filters=SAMPLE_FILTERS, engine=shared_engine)
-        MockSearch.assert_called_once_with(filters=SAMPLE_FILTERS, engine=shared_engine)
-        MockAnalyze.assert_called_once_with(filters=SAMPLE_FILTERS, model_alias="Fast", engine=shared_engine)
+        MockSQL.assert_called_once_with(filters=SAMPLE_FILTERS, tenant_slug="default")
+        MockSearch.assert_called_once_with(filters=SAMPLE_FILTERS, tenant_slug="default")
+        MockAnalyze.assert_called_once_with(filters=SAMPLE_FILTERS, model_alias="Fast", tenant_slug="default")
 
-    @patch("core.services.analytics.agent_service.create_engine")
     @patch("core.services.analytics.agent_service.AnalyzeCommentsTool")
     @patch("core.services.analytics.agent_service.SearchCommentsTool")
     @patch("core.services.analytics.agent_service.AnalyticsSQLTool")
     @patch("core.services.analytics.agent_service.RotatingKeyLiteLLMModel")
     @patch("core.services.analytics.agent_service.ToolCallingAgent")
-    def test_passes_all_tools_to_agent(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze, MockCreateEngine):
+    def test_passes_all_tools_to_agent(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze):
         MockAgent.return_value.run.return_value = {"narrative": "test", "charts": []}
         sql_inst = MockSQL.return_value
         search_inst = MockSearch.return_value
@@ -507,13 +505,12 @@ class TestAgentServiceRunAgent:
         tool_names = [getattr(t, "name", None) for t in tools]
         assert "think" in tool_names
 
-    @patch("core.services.analytics.agent_service.create_engine")
     @patch("core.services.analytics.agent_service.AnalyzeCommentsTool")
     @patch("core.services.analytics.agent_service.SearchCommentsTool")
     @patch("core.services.analytics.agent_service.AnalyticsSQLTool")
     @patch("core.services.analytics.agent_service.RotatingKeyLiteLLMModel")
     @patch("core.services.analytics.agent_service.ToolCallingAgent")
-    def test_charts_enabled_prompt(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze, MockCreateEngine):
+    def test_charts_enabled_prompt(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze):
         MockAgent.return_value.run.return_value = {"narrative": "test", "charts": []}
         MockSQL.return_value.fetch_sample_uids.return_value = []
         MockSearch.return_value.collected_uids = []
@@ -528,13 +525,12 @@ class TestAgentServiceRunAgent:
         instructions = MockAgent.call_args.kwargs.get("instructions", "")
         assert "charts enabled" in instructions.lower() or "include chart data" in instructions.lower()
 
-    @patch("core.services.analytics.agent_service.create_engine")
     @patch("core.services.analytics.agent_service.AnalyzeCommentsTool")
     @patch("core.services.analytics.agent_service.SearchCommentsTool")
     @patch("core.services.analytics.agent_service.AnalyticsSQLTool")
     @patch("core.services.analytics.agent_service.RotatingKeyLiteLLMModel")
     @patch("core.services.analytics.agent_service.ToolCallingAgent")
-    def test_charts_disabled_prompt(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze, MockCreateEngine):
+    def test_charts_disabled_prompt(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze):
         MockAgent.return_value.run.return_value = {"narrative": "test", "charts": []}
         MockSQL.return_value.fetch_sample_uids.return_value = []
         MockSearch.return_value.collected_uids = []
@@ -549,13 +545,12 @@ class TestAgentServiceRunAgent:
         instructions = MockAgent.call_args.kwargs.get("instructions", "")
         assert "focus on narrative" in instructions.lower() or "only include charts if" in instructions.lower()
 
-    @patch("core.services.analytics.agent_service.create_engine")
     @patch("core.services.analytics.agent_service.AnalyzeCommentsTool")
     @patch("core.services.analytics.agent_service.SearchCommentsTool")
     @patch("core.services.analytics.agent_service.AnalyticsSQLTool")
     @patch("core.services.analytics.agent_service.RotatingKeyLiteLLMModel")
     @patch("core.services.analytics.agent_service.ToolCallingAgent")
-    def test_merges_uids_from_all_tools(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze, MockCreateEngine):
+    def test_merges_uids_from_all_tools(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze):
         MockAgent.return_value.run.return_value = {"narrative": "test", "charts": []}
         MockSQL.return_value.fetch_sample_uids.return_value = ["uid1", "uid2"]
         MockSearch.return_value.collected_uids = ["uid3", "uid2"]  # uid2 is duplicate
@@ -569,13 +564,12 @@ class TestAgentServiceRunAgent:
         # Should be deduplicated, order preserved
         assert uids == ["uid1", "uid2", "uid3", "uid4"]
 
-    @patch("core.services.analytics.agent_service.create_engine")
     @patch("core.services.analytics.agent_service.AnalyzeCommentsTool")
     @patch("core.services.analytics.agent_service.SearchCommentsTool")
     @patch("core.services.analytics.agent_service.AnalyticsSQLTool")
     @patch("core.services.analytics.agent_service.RotatingKeyLiteLLMModel")
     @patch("core.services.analytics.agent_service.ToolCallingAgent")
-    def test_cleanup_called_on_success(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze, MockCreateEngine):
+    def test_cleanup_called_on_success(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze):
         MockAgent.return_value.run.return_value = {"narrative": "test", "charts": []}
         MockSQL.return_value.fetch_sample_uids.return_value = []
         MockSearch.return_value.collected_uids = []
@@ -588,16 +582,13 @@ class TestAgentServiceRunAgent:
         MockSQL.return_value.cleanup.assert_called_once()
         MockSearch.return_value.cleanup.assert_called_once()
         MockAnalyze.return_value.cleanup.assert_called_once()
-        # Shared engine should also be disposed
-        MockCreateEngine.return_value.dispose.assert_called_once()
 
-    @patch("core.services.analytics.agent_service.create_engine")
     @patch("core.services.analytics.agent_service.AnalyzeCommentsTool")
     @patch("core.services.analytics.agent_service.SearchCommentsTool")
     @patch("core.services.analytics.agent_service.AnalyticsSQLTool")
     @patch("core.services.analytics.agent_service.RotatingKeyLiteLLMModel")
     @patch("core.services.analytics.agent_service.ToolCallingAgent")
-    def test_cleanup_called_on_error(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze, MockCreateEngine):
+    def test_cleanup_called_on_error(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze):
         MockAgent.return_value.run.side_effect = RuntimeError("Agent crashed")
         MockSQL.return_value.fetch_sample_uids.return_value = []
         MockSearch.return_value.collected_uids = []
@@ -614,13 +605,12 @@ class TestAgentServiceRunAgent:
         MockSearch.return_value.cleanup.assert_called_once()
         MockAnalyze.return_value.cleanup.assert_called_once()
 
-    @patch("core.services.analytics.agent_service.create_engine")
     @patch("core.services.analytics.agent_service.AnalyzeCommentsTool")
     @patch("core.services.analytics.agent_service.SearchCommentsTool")
     @patch("core.services.analytics.agent_service.AnalyticsSQLTool")
     @patch("core.services.analytics.agent_service.RotatingKeyLiteLLMModel")
     @patch("core.services.analytics.agent_service.ToolCallingAgent")
-    def test_parses_dict_result(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze, MockCreateEngine):
+    def test_parses_dict_result(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze):
         MockAgent.return_value.run.return_value = {
             "narrative": "## Analysis\nFound 42 mentions.",
             "charts": [{"title": "Sentiment", "type": "pie", "data": {"labels": ["Pos"], "data": [42]}}],
@@ -637,13 +627,12 @@ class TestAgentServiceRunAgent:
         assert len(result["charts"]) == 1
         assert result["charts"][0]["title"] == "Sentiment"
 
-    @patch("core.services.analytics.agent_service.create_engine")
     @patch("core.services.analytics.agent_service.AnalyzeCommentsTool")
     @patch("core.services.analytics.agent_service.SearchCommentsTool")
     @patch("core.services.analytics.agent_service.AnalyticsSQLTool")
     @patch("core.services.analytics.agent_service.RotatingKeyLiteLLMModel")
     @patch("core.services.analytics.agent_service.ToolCallingAgent")
-    def test_parses_json_string_result(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze, MockCreateEngine):
+    def test_parses_json_string_result(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze):
         MockAgent.return_value.run.return_value = json.dumps({
             "narrative": "Found 10 results.",
             "charts": [],
@@ -658,13 +647,12 @@ class TestAgentServiceRunAgent:
 
         assert "Found 10 results" in result["narrative"]
 
-    @patch("core.services.analytics.agent_service.create_engine")
     @patch("core.services.analytics.agent_service.AnalyzeCommentsTool")
     @patch("core.services.analytics.agent_service.SearchCommentsTool")
     @patch("core.services.analytics.agent_service.AnalyticsSQLTool")
     @patch("core.services.analytics.agent_service.RotatingKeyLiteLLMModel")
     @patch("core.services.analytics.agent_service.ToolCallingAgent")
-    def test_plain_text_fallback(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze, MockCreateEngine):
+    def test_plain_text_fallback(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze):
         """When agent returns plain text (not JSON), it becomes the narrative."""
         MockAgent.return_value.run.return_value = "Just a plain text answer."
         MockSQL.return_value.fetch_sample_uids.return_value = []
@@ -678,13 +666,12 @@ class TestAgentServiceRunAgent:
         assert result["narrative"] == "Just a plain text answer."
         assert result["charts"] == []
 
-    @patch("core.services.analytics.agent_service.create_engine")
     @patch("core.services.analytics.agent_service.AnalyzeCommentsTool")
     @patch("core.services.analytics.agent_service.SearchCommentsTool")
     @patch("core.services.analytics.agent_service.AnalyticsSQLTool")
     @patch("core.services.analytics.agent_service.RotatingKeyLiteLLMModel")
     @patch("core.services.analytics.agent_service.ToolCallingAgent")
-    def test_prompt_contains_multilingual_instructions(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze, MockCreateEngine):
+    def test_prompt_contains_multilingual_instructions(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze):
         """Regression: prompt must include Chinese search instructions."""
         MockAgent.return_value.run.return_value = {"narrative": "test", "charts": []}
         MockSQL.return_value.fetch_sample_uids.return_value = []
@@ -697,15 +684,14 @@ class TestAgentServiceRunAgent:
 
         instructions = MockAgent.call_args.kwargs.get("instructions", "")
         assert "Chinese" in instructions or "Cantonese" in instructions
-        assert "信用" in instructions or "multilingual" in instructions.lower()
+        assert "\u4fe1\u7528" in instructions or "multilingual" in instructions.lower()
 
-    @patch("core.services.analytics.agent_service.create_engine")
     @patch("core.services.analytics.agent_service.AnalyzeCommentsTool")
     @patch("core.services.analytics.agent_service.SearchCommentsTool")
     @patch("core.services.analytics.agent_service.AnalyticsSQLTool")
     @patch("core.services.analytics.agent_service.RotatingKeyLiteLLMModel")
     @patch("core.services.analytics.agent_service.ToolCallingAgent")
-    def test_prompt_uses_final_answer(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze, MockCreateEngine):
+    def test_prompt_uses_final_answer(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze):
         """Regression: prompt must instruct agent to use final_answer(), not print JSON."""
         MockAgent.return_value.run.return_value = {"narrative": "test", "charts": []}
         MockSQL.return_value.fetch_sample_uids.return_value = []
@@ -720,13 +706,12 @@ class TestAgentServiceRunAgent:
         assert "final_answer" in instructions
         assert "Do NOT return a dict" in instructions or "Do NOT print JSON" in instructions
 
-    @patch("core.services.analytics.agent_service.create_engine")
     @patch("core.services.analytics.agent_service.AnalyzeCommentsTool")
     @patch("core.services.analytics.agent_service.SearchCommentsTool")
     @patch("core.services.analytics.agent_service.AnalyticsSQLTool")
     @patch("core.services.analytics.agent_service.RotatingKeyLiteLLMModel")
     @patch("core.services.analytics.agent_service.ToolCallingAgent")
-    def test_prompt_describes_all_three_tools(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze, MockCreateEngine):
+    def test_prompt_describes_all_three_tools(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze):
         MockAgent.return_value.run.return_value = {"narrative": "test", "charts": []}
         MockSQL.return_value.fetch_sample_uids.return_value = []
         MockSearch.return_value.collected_uids = []
@@ -741,13 +726,12 @@ class TestAgentServiceRunAgent:
         assert "search_comments" in instructions
         assert "analyze_comments" in instructions
 
-    @patch("core.services.analytics.agent_service.create_engine")
     @patch("core.services.analytics.agent_service.AnalyzeCommentsTool")
     @patch("core.services.analytics.agent_service.SearchCommentsTool")
     @patch("core.services.analytics.agent_service.AnalyticsSQLTool")
     @patch("core.services.analytics.agent_service.RotatingKeyLiteLLMModel")
     @patch("core.services.analytics.agent_service.ToolCallingAgent")
-    def test_history_included_in_prompt(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze, MockCreateEngine):
+    def test_history_included_in_prompt(self, MockAgent, MockLLM, MockSQL, MockSearch, MockAnalyze):
         MockAgent.return_value.run.return_value = {"narrative": "test", "charts": []}
         MockSQL.return_value.fetch_sample_uids.return_value = []
         MockSearch.return_value.collected_uids = []
@@ -787,7 +771,7 @@ class TestProcessAmaAgent:
     @patch("core.services.ai_processing_service.stream_synthesis_with_gemini")
     @patch("core.services.redis_stream_manager.RedisStreamManager")
     def test_full_success_flow(self, MockRedis, mock_synth, MockService, mock_asyncio, mock_time):
-        """Test the happy path: agent → synthesis → complete."""
+        """Test the happy path: agent -> synthesis -> complete."""
         mock_time.time.side_effect = [100.0, 130.0, 130.0]
         mock_time.sleep = MagicMock()
 
@@ -822,6 +806,7 @@ class TestProcessAmaAgent:
             chat_id="chat-1",
             message_sequence=2,
             user_id="user-1",
+            tenant_slug="default",
         )
 
         assert result["status"] == "completed"
@@ -880,6 +865,7 @@ class TestProcessAmaAgent:
             question="Analyze the root causes of negative sentiment",
             filters=SAMPLE_FILTERS,
             model="Auto Routing",
+            tenant_slug="default",
         )
 
         # Router should have been called
@@ -917,7 +903,7 @@ class TestProcessAmaAgent:
         mock_loop.run_until_complete.return_value = None
         mock_loop.run_until_complete.side_effect = [None, None, None]
 
-        # Router says this is a greeting — no data needed
+        # Router says this is a greeting -- no data needed
         mock_route.return_value = (
             "gemini/gemini-2.5-flash-lite", "Basic",
             "Simple greeting", "No data needed", False
@@ -936,6 +922,7 @@ class TestProcessAmaAgent:
             filters=SAMPLE_FILTERS,
             model="Auto Routing",
             history=[],
+            tenant_slug="default",
         )
 
         assert result["status"] == "completed"
@@ -984,7 +971,7 @@ class TestProcessAmaAgent:
 
         run = self._get_task()
 
-        run(query_id="q-123", question="test", filters=SAMPLE_FILTERS)
+        run(query_id="q-123", question="test", filters=SAMPLE_FILTERS, tenant_slug="default")
 
         raw_data_call = [c for c in stream_mgr.publish_message.call_args_list
                          if c[0][1] == "raw_data_complete"]
@@ -1018,7 +1005,7 @@ class TestProcessAmaAgent:
 
         run = self._get_task()
 
-        result = run(query_id="q-123", question="test", filters=SAMPLE_FILTERS)
+        result = run(query_id="q-123", question="test", filters=SAMPLE_FILTERS, tenant_slug="default")
 
         assert result["status"] == "completed"
 
@@ -1052,7 +1039,7 @@ class TestProcessAmaAgent:
 
         run = self._get_task()
 
-        run(query_id="q-123", question="test", filters=SAMPLE_FILTERS)
+        run(query_id="q-123", question="test", filters=SAMPLE_FILTERS, tenant_slug="default")
 
         chart_calls = [c for c in stream_mgr.publish_message.call_args_list
                        if c[0][1] == "chart_data"]
@@ -1085,8 +1072,8 @@ class TestProcessAmaAgentEdgeCases:
 
         mock_loop = MagicMock()
         mock_asyncio.new_event_loop.return_value = mock_loop
-        # First call: get_query_status → None (not yet processing)
-        # Second call: set_query_status → None
+        # First call: get_query_status -> None (not yet processing)
+        # Second call: set_query_status -> None
         mock_loop.run_until_complete.side_effect = [None, None]
 
         stream_mgr = MockRedis.return_value
@@ -1104,6 +1091,7 @@ class TestProcessAmaAgentEdgeCases:
             question="Complex query that times out",
             filters=SAMPLE_FILTERS,
             model="Fast",
+            tenant_slug="default",
         )
 
         assert result["status"] == "timeout"
@@ -1158,6 +1146,7 @@ class TestProcessAmaAgentEdgeCases:
             question="Query that gets cancelled",
             filters=SAMPLE_FILTERS,
             model="Fast",
+            tenant_slug="default",
         )
 
         assert result["status"] == "cancelled"
