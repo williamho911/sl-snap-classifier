@@ -129,7 +129,7 @@ async def classify_excel_file(
                 df_to_process=df_filtered,
                 classifications=classifications_to_run,
                 output_dir=temp_dir,
-                max_workers=4000,
+                max_workers=50,
                 brand_name=brand_name
             )
 

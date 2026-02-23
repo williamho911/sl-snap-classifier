@@ -51,7 +51,7 @@ class GeminiClient:
         df_to_process: pd.DataFrame,
         classifications: dict,
         output_dir: str = "4_latest_filtred-data",
-        max_workers: int = 4000,
+        max_workers: int = 50,
         brand_name: str = "BRAND"
     ):
         """

@@ -166,7 +166,7 @@ async def classify_uploaded_file(
                 df_to_process=df_filtered,
                 classifications=classifications_to_run,
                 output_dir=temp_dir,
-                max_workers=4000,
+                max_workers=50,
                 brand_name=brand_name
             )
 
@@ -362,7 +362,8 @@ async def queue_s3_classification(
     batch_size: int = Form(100),
     process_all_batches: bool = Form(True),
     save_to_database: bool = Form(True),
-    column_mapping: str = Form(None)
+    column_mapping: str = Form(None),
+    tenant_slug: str = Form("cmrs"),
 ):
     """
     Queue S3 file for background classification processing.
@@ -408,7 +409,8 @@ async def queue_s3_classification(
             product_prompt=product_prompt,
             batch_size=batch_size,
             save_to_database=save_to_database,
-            column_mapping=parsed_column_mapping
+            column_mapping=parsed_column_mapping,
+            tenant_slug=tenant_slug,
         )
 
         logger.info(f"Queued S3 classification task: {task.id} for file: {s3_file_key}")

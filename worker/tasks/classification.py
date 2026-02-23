@@ -459,7 +459,8 @@ def classify_s3_file_task(
     batch_size: int = 100,
     process_all_batches: bool = True,
     save_to_database: bool = True,
-    column_mapping: Optional[Dict[str, str]] = None
+    column_mapping: Optional[Dict[str, str]] = None,
+    tenant_slug: str = "cmrs",
 ) -> Dict[str, Any]:
     """
     Celery task to process S3 file classification in background.
@@ -704,6 +705,7 @@ def classify_s3_file_task(
                             "s3_file_key": s3_file_key,
                             "total_rows": total_rows,
                             "save_to_database": save_to_database,
+                            "tenant_slug": tenant_slug,
                             "batch_submitted_at": _dt.utcnow().isoformat(),
                         }
                     )
@@ -798,7 +800,7 @@ def classify_s3_file_task(
                     df_to_process=standardized_batch,
                     classifications=classifications_to_run,
                     output_dir=temp_dir,
-                    max_workers=min(400, len(standardized_batch) * 4),  # Optimize workers for batch size
+                    max_workers=min(50, len(standardized_batch) * 4),  # Cap concurrency to avoid fd exhaustion
                     brand_name=brand_name
                 )
                 
@@ -850,9 +852,7 @@ def classify_s3_file_task(
                                 from core.services.opensearch_service import get_opensearch_service
                                 os_service = get_opensearch_service()
 
-                                # Use 'default' tenant or extract from dataset/config
-                                # TODO: Get tenant_slug from dataset or request context
-                                tenant_slug = "cmrs"
+                                # tenant_slug passed as task parameter
 
                                 # Ensure index exists
                                 os_service.create_index(tenant_slug)
@@ -1152,6 +1152,7 @@ def poll_batch_classification(self, celery_task_id: str, batch_job_names_json: s
         dataset_id_str = context.get("dataset_id")
         dataset_name = context.get("dataset_name", "")
         save_to_database = context.get("save_to_database", True)
+        tenant_slug = context.get("tenant_slug", "cmrs")
 
         if save_to_database and len(final_df) > 0:
             from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
@@ -1198,7 +1199,6 @@ def poll_batch_classification(self, celery_task_id: str, batch_job_names_json: s
                         try:
                             from core.services.opensearch_service import get_opensearch_service
                             os_service = get_opensearch_service()
-                            tenant_slug = "cmrs"
                             os_service.create_index(tenant_slug)
 
                             os_docs = []
@@ -1608,6 +1608,7 @@ def _save_batch_to_db_v2(
     dataset_id,
     dataset_name: str,
     start_row: int,
+    tenant_slug: str = "cmrs",
 ):
     """Save one batch to PostgreSQL + OpenSearch.  Self-contained."""
     from uuid import UUID
@@ -1637,7 +1638,6 @@ def _save_batch_to_db_v2(
         try:
             from core.services.opensearch_service import get_opensearch_service
             os_service = get_opensearch_service()
-            tenant_slug = "cmrs"
             os_service.create_index(tenant_slug)
 
             os_docs = [
@@ -1707,6 +1707,7 @@ def classify_s3_file_task_v2(
     batch_size: int = 100,
     save_to_database: bool = True,
     column_mapping: Optional[Dict[str, str]] = None,
+    tenant_slug: str = "cmrs",
 ) -> Dict[str, Any]:
     """Memory-safe classification task.
 
@@ -1881,6 +1882,7 @@ def classify_s3_file_task_v2(
                 'save_to_database': save_to_database,
                 'batch_submitted_at': _dt.utcnow().isoformat(),
                 'uid_total': processed_rows,
+                'tenant_slug': tenant_slug,
             })
 
             # Schedule poll task
@@ -1948,7 +1950,7 @@ def classify_s3_file_task_v2(
                         df_to_process=standardised,
                         classifications=classifications_to_run,
                         output_dir=temp_dir,
-                        max_workers=min(400, len(standardised) * 4),
+                        max_workers=min(50, len(standardised) * 4),
                         brand_name=brand_name,
                     )
                     results_df = pd.read_csv(output_file)
@@ -1963,6 +1965,7 @@ def classify_s3_file_task_v2(
                             dataset_id=dataset.id if dataset else None,
                             dataset_name=final_dataset_name,
                             start_row=info.get('start_row', 1),
+                            tenant_slug=tenant_slug,
                         )
                         total_saved += len(saved)
                     except Exception as db_err:
@@ -2181,6 +2184,7 @@ def poll_batch_classification_v2(
         dataset_name = ctx.get('dataset_name', '')
         save_to_database = ctx.get('save_to_database', True)
         total_rows = ctx.get('total_rows', 0)
+        tenant_slug = ctx.get('tenant_slug', 'cmrs')
 
         total_saved = 0
         batch_count = 0
@@ -2200,6 +2204,7 @@ def poll_batch_classification_v2(
                         dataset_id=dataset_id,
                         dataset_name=dataset_name,
                         start_row=info.get('start_row', 1),
+                        tenant_slug=tenant_slug,
                     )
                     total_saved += len(saved)
                 except Exception as db_err:
