@@ -129,6 +129,26 @@ async def update_chat(
         raise HTTPException(status_code=500, detail=f"Failed to update chat: {str(e)}")
 
 
+@chat_router.delete("", response_model=ChatActionResponse)
+async def archive_all_chats(
+    x_user_id: str = Header(..., alias="X-User-ID")
+):
+    """
+    Archive (soft delete) all chats for the authenticated user.
+
+    All non-archived chats will be hidden from the default list but can still
+    be accessed if include_archived=true is passed to the list endpoint.
+    """
+    try:
+        chat_service = get_chat_service()
+        count = await chat_service.archive_all_user_chats(user_id=x_user_id)
+        return ChatActionResponse(success=True, message=f"Archived {count} chats successfully")
+
+    except Exception as e:
+        print(f"[ChatRouter] Error archiving all chats: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to archive all chats: {str(e)}")
+
+
 @chat_router.delete("/{chat_id}", response_model=ChatActionResponse)
 async def archive_chat(
     chat_id: str,

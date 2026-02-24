@@ -364,6 +364,39 @@ class ChatService:
             finally:
                 await session.close()
 
+    async def archive_all_user_chats(self, user_id: str) -> int:
+        """
+        Archive (soft delete) all chats for a user.
+
+        Args:
+            user_id: UUID of the user
+
+        Returns:
+            Number of chats archived
+        """
+        async with self._get_session() as session:
+            try:
+                result = await session.execute(
+                    update(Chat)
+                    .where(Chat.user_id == UUID(user_id))
+                    .where(Chat.is_archived == False)
+                    .values(is_archived=True, updated_at=datetime.utcnow())
+                    .returning(Chat.id)
+                )
+                archived_ids = result.scalars().all()
+                await session.commit()
+
+                count = len(archived_ids)
+                print(f"[ChatService] Archived {count} chats for user {user_id}")
+                return count
+
+            except Exception as e:
+                await session.rollback()
+                print(f"[ChatService] Error archiving all chats: {e}")
+                raise
+            finally:
+                await session.close()
+
     async def update_chat_title(self, chat_id: str, user_id: str, title: str) -> bool:
         """
         Update chat title.
