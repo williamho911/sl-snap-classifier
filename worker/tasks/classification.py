@@ -1,7 +1,6 @@
 """
 Celery tasks for S3 file classification processing.
 """
-import tempfile
 import io
 import gzip
 import json
@@ -13,6 +12,7 @@ import traceback
 import logging
 import asyncio
 
+from celery.exceptions import SoftTimeLimitExceeded
 from worker import celery_app
 from core.services.s3_client import S3Client
 from core.services.gemini_client import GeminiClient
@@ -793,132 +793,127 @@ def classify_s3_file_task(
                 country
             )
             
-            # Create temporary directory for this batch
-            with tempfile.TemporaryDirectory() as temp_dir:
-                logger.info(f"Running AI classification pipeline for batch {batch_count}...")
-                
-                # Process batch through AI pipeline
-                batch_output_file = gemini_client.run_multi_classification_pipeline(
-                    df_to_process=standardized_batch,
+            logger.info(f"Running AI classification pipeline for batch {batch_count}...")
+            try:
+                batch_results = gemini_client.classify_dataframe(
+                    df=standardized_batch,
                     classifications=classifications_to_run,
-                    output_dir=temp_dir,
-                    max_workers=min(50, len(standardized_batch) * 4),  # Cap concurrency to avoid fd exhaustion
-                    brand_name=brand_name
                 )
-                
-                # Read batch results
-                batch_results = pd.read_csv(batch_output_file)
-                all_batch_results.append(batch_results)
-                
-                total_processed_rows += len(batch_results)
-                
-                # Save batch results to database if requested
-                if save_to_database and len(batch_results) > 0:
-                    try:
-                        # Create database session properly for Celery worker
-                        from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
-                        from sqlalchemy.orm import sessionmaker
-                        
-                        # Create engine and session for this worker
-                        engine = create_async_engine(config.database_url, echo=False)
-                        async_session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-                        
-                        # Calculate start row number (add 1 to convert from 0-based index)
-                        batch_start_row = batch_info.get('start_row', 0) + 1
+            except Exception as classify_err:
+                logger.error(f"Classification failed for batch {batch_count}, skipping: {classify_err}")
+                logger.error(traceback.format_exc())
+                continue
+            all_batch_results.append(batch_results)
 
-                        async def save_batch_to_db():
-                            try:
-                                async with async_session() as session:
-                                    comment_repository = CommentRepository(Comment, session)
-                                    dataset_id = dataset.id if dataset else None
-                                    saved_comments = await comment_repository.create_from_dataframe_batch(
-                                        batch_results,
-                                        dataset_id=dataset_id,
-                                        session=session,
-                                        start_row_number=batch_start_row
-                                    )
-                                    return saved_comments
-                            finally:
-                                # Always dispose engine, even on error
-                                await engine.dispose()
+            total_processed_rows += len(batch_results)
 
-                        # Run the async function
-                        import asyncio
-                        saved_comments = asyncio.run(save_batch_to_db())
-                        total_saved_comments += len(saved_comments)
-                        logger.info(f"Saved batch {batch_count} to database: {len(saved_comments)} comments")
-
-                        # Dual-write to OpenSearch if enabled
-                        if config.OPENSEARCH_ENABLED and saved_comments:
-                            try:
-                                from core.services.opensearch_service import get_opensearch_service
-                                os_service = get_opensearch_service()
-
-                                # tenant_slug passed as task parameter
-
-                                # Ensure index exists
-                                os_service.create_index(tenant_slug)
-
-                                # Transform comments for OpenSearch indexing
-                                os_docs = []
-                                for comment in saved_comments:
-                                    doc = os_service.transform_comment_for_indexing(
-                                        comment.__dict__,
-                                        dataset_name=final_dataset_name,
-                                        tenant_slug=tenant_slug
-                                    )
-                                    os_docs.append(doc)
-
-                                # Bulk index to OpenSearch
-                                if os_docs:
-                                    os_result = os_service.bulk_index(tenant_slug, os_docs)
-                                    logger.info(f"Indexed batch {batch_count} to OpenSearch: {os_result['success']} docs, {os_result['errors']} errors")
-
-                            except Exception as os_error:
-                                # OpenSearch failures should NOT block the classification
-                                # Log for retry/reconciliation later
-                                logger.warning(f"OpenSearch indexing error for batch {batch_count}: {str(os_error)}")
-                                logger.warning("Data saved to PostgreSQL successfully - OpenSearch can be synced later")
-
-                    except Exception as db_error:
-                        logger.error(f"Database save error for batch {batch_count}: {str(db_error)}")
-                        logger.error(f"Error traceback: {traceback.format_exc()}")
-                        # Continue processing even if database save fails
-                
-                # Calculate updated progress after batch completion
-                progress_percentage = int((total_processed_rows / total_rows) * 100) if total_rows > 0 else 0
-                remaining_rows = max(0, total_rows - total_processed_rows) if total_rows else 0
-                
-                # Update progress with batch completion
-                current_task.update_state(
-                    state='PROGRESS',
-                    meta={
-                        'current': batch_count,
-                        'total_batches': 'unknown',
-                        'total_rows': total_rows,
-                        'total_processed_rows': total_processed_rows,
-                        'remaining_rows': remaining_rows,
-                        'progress_percentage': progress_percentage,
-                        'status': f'Completed batch {batch_count}: {len(batch_results)} rows processed',
-                        'total_saved_comments': total_saved_comments,
-                        'batch_start_row': batch_info.get('start_row', 'N/A'),
-                        'batch_end_row': batch_info.get('end_row', 'N/A'),
-                        'current_batch_size': len(batch_results)
-                    }
-                )
-
-                # Update job progress in database
+            # Save batch results to database if requested
+            if save_to_database and len(batch_results) > 0:
                 try:
-                    _run_async(_update_job_progress(
-                        celery_task_id, batch_count, total_processed_rows, total_rows, total_saved_comments
-                    ))
-                except Exception as job_error:
-                    logger.warning(f"Failed to update job progress: {str(job_error)}")
+                    # Create database session properly for Celery worker
+                    from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
+                    from sqlalchemy.orm import sessionmaker
 
-                # If only processing first batch, break
-                if not process_all_batches:
-                    logger.info(f"Processing only first batch as requested")
-                    break
+                    # Create engine and session for this worker
+                    engine = create_async_engine(config.database_url, echo=False)
+                    async_session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+                    # Calculate start row number (add 1 to convert from 0-based index)
+                    batch_start_row = batch_info.get('start_row', 0) + 1
+
+                    async def save_batch_to_db():
+                        try:
+                            async with async_session() as session:
+                                comment_repository = CommentRepository(Comment, session)
+                                dataset_id = dataset.id if dataset else None
+                                saved_comments = await comment_repository.create_from_dataframe_batch(
+                                    batch_results,
+                                    dataset_id=dataset_id,
+                                    session=session,
+                                    start_row_number=batch_start_row
+                                )
+                                return saved_comments
+                        finally:
+                            # Always dispose engine, even on error
+                            await engine.dispose()
+
+                    # Run the async function
+                    import asyncio
+                    saved_comments = asyncio.run(save_batch_to_db())
+                    total_saved_comments += len(saved_comments)
+                    logger.info(f"Saved batch {batch_count} to database: {len(saved_comments)} comments")
+
+                    # Dual-write to OpenSearch if enabled
+                    if config.OPENSEARCH_ENABLED and saved_comments:
+                        try:
+                            from core.services.opensearch_service import get_opensearch_service
+                            os_service = get_opensearch_service()
+
+                            # tenant_slug passed as task parameter
+
+                            # Ensure index exists
+                            os_service.create_index(tenant_slug)
+
+                            # Transform comments for OpenSearch indexing
+                            os_docs = []
+                            for comment in saved_comments:
+                                doc = os_service.transform_comment_for_indexing(
+                                    comment.__dict__,
+                                    dataset_name=final_dataset_name,
+                                    tenant_slug=tenant_slug
+                                )
+                                os_docs.append(doc)
+
+                            # Bulk index to OpenSearch
+                            if os_docs:
+                                os_result = os_service.bulk_index(tenant_slug, os_docs)
+                                logger.info(f"Indexed batch {batch_count} to OpenSearch: {os_result['success']} docs, {os_result['errors']} errors")
+
+                        except Exception as os_error:
+                            # OpenSearch failures should NOT block the classification
+                            # Log for retry/reconciliation later
+                            logger.warning(f"OpenSearch indexing error for batch {batch_count}: {str(os_error)}")
+                            logger.warning("Data saved to PostgreSQL successfully - OpenSearch can be synced later")
+
+                except Exception as db_error:
+                    logger.error(f"Database save error for batch {batch_count}: {str(db_error)}")
+                    logger.error(f"Error traceback: {traceback.format_exc()}")
+                    # Continue processing even if database save fails
+
+            # Calculate updated progress after batch completion
+            progress_percentage = int((total_processed_rows / total_rows) * 100) if total_rows > 0 else 0
+            remaining_rows = max(0, total_rows - total_processed_rows) if total_rows else 0
+
+            # Update progress with batch completion
+            current_task.update_state(
+                state='PROGRESS',
+                meta={
+                    'current': batch_count,
+                    'total_batches': 'unknown',
+                    'total_rows': total_rows,
+                    'total_processed_rows': total_processed_rows,
+                    'remaining_rows': remaining_rows,
+                    'progress_percentage': progress_percentage,
+                    'status': f'Completed batch {batch_count}: {len(batch_results)} rows processed',
+                    'total_saved_comments': total_saved_comments,
+                    'batch_start_row': batch_info.get('start_row', 'N/A'),
+                    'batch_end_row': batch_info.get('end_row', 'N/A'),
+                    'current_batch_size': len(batch_results)
+                }
+            )
+
+            # Update job progress in database
+            try:
+                _run_async(_update_job_progress(
+                    celery_task_id, batch_count, total_processed_rows, total_rows, total_saved_comments
+                ))
+            except Exception as job_error:
+                logger.warning(f"Failed to update job progress: {str(job_error)}")
+
+            # If only processing first batch, break
+            if not process_all_batches:
+                logger.info(f"Processing only first batch as requested")
+                break
         
         # Combine all batch results
         if all_batch_results:
@@ -980,7 +975,26 @@ def classify_s3_file_task(
 
         logger.info(f"S3 Classification Task Completed: {result}")
         return result
-        
+
+    except SoftTimeLimitExceeded:
+        logger.error("[V1] Task hit soft time limit (110 min) — saving partial results")
+        try:
+            celery_task_id = current_task.request.id
+            _run_async(_mark_job_failed(
+                celery_task_id,
+                "Task exceeded time limit (110 min). Partial results may have been saved.",
+            ))
+        except Exception:
+            pass
+        current_task.update_state(
+            state='FAILURE',
+            meta={
+                'error': 'Task exceeded time limit',
+                'status': 'Task timed out — partial results may have been saved',
+            },
+        )
+        raise
+
     except Exception as e:
         # Log full traceback for debugging
         error_traceback = traceback.format_exc()
@@ -1362,6 +1376,13 @@ def _process_single_batch_v2(
         if col not in df.columns:
             df[col] = DEFAULTS.get(col)
 
+    # 2b. Sanitise text columns — fill NaN and coerce non-string values
+    #     so downstream CSV serialisation and DB inserts never choke on
+    #     unexpected types (float NaN, numeric cells, etc.)
+    for text_col in ['comment_message', 'original_post_title', 'commenter_name', 'original_sentiment']:
+        if text_col in df.columns:
+            df[text_col] = df[text_col].fillna(DEFAULTS.get(text_col, '')).astype(str)
+
     # 3. Assign UIDs (always overwrite)
     n = len(df)
     df['uid'] = [f"UID{uid_offset + i + 1:05d}" for i in range(n)]
@@ -1706,7 +1727,7 @@ def classify_s3_file_task_v2(
     sentiment_prompt: Optional[str] = None,
     category_prompt: Optional[str] = None,
     product_prompt: Optional[str] = None,
-    batch_size: int = 100,
+    batch_size: int = 250,
     save_to_database: bool = True,
     column_mapping: Optional[Dict[str, str]] = None,
     tenant_slug: str = "",
@@ -1923,9 +1944,14 @@ def classify_s3_file_task_v2(
             return result
 
         else:
-            # ======================================================
-            # REAL-TIME MODE — classify each batch immediately
-            # ======================================================
+            if total_rows > config.REALTIME_MAX_ROWS:
+                raise ValueError(
+                    f"Dataset has {total_rows:,} rows which exceeds the real-time processing "
+                    f"limit of {config.REALTIME_MAX_ROWS:,} rows. "
+                    f"Please enable Batch API processing for large datasets "
+                    f"(GEMINI_BATCH_API_ENABLED=true)."
+                )
+
             logger.info(f"[V2 RT] Real-time mode for {total_rows} rows")
 
             all_brands: set = set()
@@ -1949,15 +1975,15 @@ def classify_s3_file_task_v2(
                 )
 
                 # Classify
-                with tempfile.TemporaryDirectory() as temp_dir:
-                    output_file = gemini_client.run_multi_classification_pipeline(
-                        df_to_process=standardised,
+                try:
+                    results_df = gemini_client.classify_dataframe(
+                        df=standardised,
                         classifications=classifications_to_run,
-                        output_dir=temp_dir,
-                        max_workers=min(50, len(standardised) * 4),
-                        brand_name=brand_name,
                     )
-                    results_df = pd.read_csv(output_file)
+                except Exception as classify_err:
+                    logger.error(f"[V2 RT] Classification failed for batch {batch_num}, skipping: {classify_err}")
+                    logger.error(traceback.format_exc())
+                    continue
 
                 total_processed += len(results_df)
 
@@ -2043,6 +2069,25 @@ def classify_s3_file_task_v2(
 
             logger.info(f"[V2 RT] Completed: {result}")
             return result
+
+    except SoftTimeLimitExceeded:
+        logger.error("[V2] Task hit soft time limit (110 min) — saving partial results")
+        try:
+            celery_task_id = current_task.request.id
+            _run_async_v2(_mark_failed_v2(
+                celery_task_id,
+                "Task exceeded time limit (110 min). Partial results may have been saved.",
+            ))
+        except Exception:
+            pass
+        current_task.update_state(
+            state='FAILURE',
+            meta={
+                'error': 'Task exceeded time limit',
+                'status': 'Task timed out — partial results may have been saved',
+            },
+        )
+        raise
 
     except Exception as e:
         error_tb = traceback.format_exc()
@@ -2183,7 +2228,7 @@ def poll_batch_classification_v2(
         # 2. Re-iterate S3 batches and merge/save one batch at a time
         s3_file_key = ctx['s3_file_key']
         column_mapping = ctx.get('column_mapping', {})
-        batch_size_ctx = ctx.get('batch_size', 100)
+        batch_size_ctx = ctx.get('batch_size', 250)
         dataset_id = ctx.get('dataset_id')
         dataset_name = ctx.get('dataset_name', '')
         save_to_database = ctx.get('save_to_database', True)

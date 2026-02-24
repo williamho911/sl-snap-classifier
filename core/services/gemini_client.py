@@ -70,9 +70,13 @@ class GeminiClient:
         os.makedirs(output_dir, exist_ok=True)
         timestamp = datetime.today().strftime('%Y-%m-%d')
 
+        # Sanitize brand_name for use in filenames — strip non-alphanumeric chars and truncate
+        import re as _re
+        safe_brand = _re.sub(r'[^\w\-]', '_', str(brand_name))[:50]
+
         # Define final output and the temporary log file
-        output_filename = os.path.join(output_dir, f"5_{brand_name}_multi_classification_results_{timestamp}.csv")
-        log_filename = os.path.join(output_dir, f"tmp_{brand_name}_results_log_{timestamp}.csv")
+        output_filename = os.path.join(output_dir, f"5_{safe_brand}_multi_classification_results_{timestamp}.csv")
+        log_filename = os.path.join(output_dir, f"tmp_{safe_brand}_results_log_{timestamp}.csv")
 
         log_headers = ['uid', 'classification_type', 'classification_result']
         with open(log_filename, 'w', newline='', encoding='utf-8') as f:
@@ -184,7 +188,7 @@ class GeminiClient:
                 for i in range(initial_total_rows) for name, prompt in classifications.items()
             }
 
-            logger.info(f"✅ All {len(future_to_info)} tasks submitted. Waiting for completion...")
+            logger.info(f"All {len(future_to_info)} tasks submitted. Waiting for completion...")
 
             for i, future in enumerate(concurrent.futures.as_completed(future_to_info), 1):
                 original_row, classification_name = future_to_info[future]
@@ -194,7 +198,7 @@ class GeminiClient:
                         append_to_log(original_row['uid'], classification_name, data_or_error)
                         total_tasks_successfully_processed += 1
                     else:
-                        logger.error(f"❌ Error on row index {original_row.name} for '{classification_name}': {data_or_error}")
+                        logger.error(f"Error on row index {original_row.name} for '{classification_name}': {data_or_error}")
                         append_to_log(original_row['uid'], classification_name, {"error": data_or_error})
 
                     # Update the final file after every single completed task
@@ -208,11 +212,11 @@ class GeminiClient:
 
         # --- 4. Final Assembly & Cleanup ---
         logger.info("-" * 30)
-        logger.info("✅ All tasks complete. Performing final cleanup...")
+        logger.info("All tasks complete. Performing final cleanup...")
 
         try:
             os.remove(log_filename)
-            logger.info(f"✅ Temporary log file '{log_filename}' has been removed.")
+            logger.info(f"Temporary log file '{log_filename}' has been removed.")
         except Exception as e:
             logger.warning(f"Warning: Could not remove temporary log file: {e}")
 
@@ -221,6 +225,262 @@ class GeminiClient:
         logger.info(f"Final results are in: {output_filename}")
 
         return output_filename
+
+    def classify_dataframe(
+        self,
+        df: pd.DataFrame,
+        classifications: dict,
+        llm_batch_size: int = 25,
+        max_uid_retries: int = 2,
+    ) -> pd.DataFrame:
+        """Classify all rows using all classification types with maximum parallelism.
+
+        Splits the DataFrame into chunks of llm_batch_size rows and fires ALL
+        (classification_type × chunk) combinations concurrently in one thread pool.
+
+        Example — 149 rows, 4 types, llm_batch_size=25:
+            ceil(149/25) = 6 chunks × 4 types = 24 concurrent API calls
+            Total time ≈ single slowest call (~5s) instead of 4 × 60s
+
+        After collection, any UIDs missing from responses are retried in a
+        fresh parallel pass (up to max_uid_retries times) before giving up.
+
+        Args:
+            df: DataFrame to classify. Must have a 'uid' column.
+            classifications: Dict of {name: prompt} from get_classification_prompts().
+            llm_batch_size: Rows per individual API call (default: 25).
+            max_uid_retries: Extra passes to recover missing UIDs (default: 2).
+
+        Returns:
+            Original DataFrame with classification columns merged in by uid:
+            chunk, sentiment_classification, category_classification,
+            product_classification.
+        """
+        column_map = {
+            "sentiment": "sentiment_classification",
+            "category":  "category_classification",
+            "chunk":     "chunk",
+            "product":   "product_classification",
+        }
+
+        # Truncate oversized comment cells to prevent blowing past Gemini's
+        # context window.  2000 chars per cell is plenty for classification.
+        MAX_CELL_CHARS = 2000
+
+        def _call_gemini(name: str, prompt: str, rows_df: pd.DataFrame) -> list:
+            """Call Gemini for one classification type on one chunk of rows.
+            Returns a parsed list of result dicts. Raises on unrecoverable failure.
+            """
+            safe_df = rows_df.copy()
+            if 'comment_message' in safe_df.columns:
+                safe_df['comment_message'] = safe_df['comment_message'].apply(
+                    lambda x: (str(x)[:MAX_CELL_CHARS] + '…') if pd.notna(x) and len(str(x)) > MAX_CELL_CHARS else x
+                )
+            data_text = safe_df.to_csv(index=False)
+            full_prompt = f"{prompt}\n\n<data>\n{data_text}\n</data>"
+            prompt_kb = len(full_prompt.encode()) / 1024
+            for attempt in range(3):
+                try:
+                    t0 = time.time()
+                    response_text = llm_completion(
+                        model=self.MODEL_NAME,
+                        prompt=full_prompt,
+                        temperature=0.6,
+                        response_format={"type": "json_object"},
+                        enable_thinking=False,
+                        thinking_budget=0,
+                    )
+                    elapsed = time.time() - t0
+                    logger.info(
+                        f"[classify_dataframe] '{name}' {len(rows_df)} rows → "
+                        f"{elapsed:.1f}s (prompt={prompt_kb:.1f}KB)"
+                    )
+                    if not response_text or not response_text.strip():
+                        raise ValueError("Empty response from model")
+
+                    result = json.loads(response_text)
+
+                    # Unwrap dict wrapper produced by response_format=json_object
+                    if isinstance(result, dict):
+                        for v in result.values():
+                            if isinstance(v, list):
+                                result = v
+                                break
+
+                    if not isinstance(result, list):
+                        raise ValueError(f"Expected list, got {type(result).__name__}")
+
+                    return result
+
+                except Exception as e:
+                    error_str = str(e).lower()
+                    is_rate_limit = any([
+                        '429' in error_str,
+                        'quota' in error_str,
+                        'rate limit' in error_str,
+                        'resource_exhausted' in error_str,
+                    ])
+                    wait = (attempt + 1) * 10 if is_rate_limit else 3
+                    if attempt < 2:
+                        logger.warning(
+                            f"[classify_dataframe] '{name}' attempt {attempt + 1} "
+                            f"failed: {e}. Retrying in {wait}s..."
+                        )
+                        time.sleep(wait)
+                    else:
+                        logger.error(
+                            f"[classify_dataframe] '{name}' chunk failed after "
+                            f"3 attempts: {e}"
+                        )
+                        raise
+            return []
+
+        def _run_parallel(
+            rows_df: pd.DataFrame,
+            label: str = "pass",
+            types: Optional[Dict[str, str]] = None,
+        ) -> Dict[str, dict]:
+            """Submit all (type × chunk) pairs concurrently.
+
+            Args:
+                rows_df: Rows to classify.
+                label: Log label (e.g. "initial", "retry-1").
+                types: Subset of classifications to run. Defaults to all.
+
+            Returns collected[name][uid] = json_str for every result received.
+            """
+            active = types if types is not None else classifications
+            if rows_df.empty:
+                return {name: {} for name in active}
+
+            chunks = [
+                rows_df.iloc[i:i + llm_batch_size]
+                for i in range(0, len(rows_df), llm_batch_size)
+            ]
+            total_tasks = len(chunks) * len(active)
+            # Cap at 40 — enough for a 250-row batch (10 chunks × 4 types) while
+            # preventing thread exhaustion if called with unexpectedly large DataFrames.
+            max_workers = min(total_tasks, 40)
+            collected: Dict[str, dict] = {name: {} for name in active}
+
+            logger.info(
+                f"[classify_dataframe] [{label}] {len(rows_df)} rows, "
+                f"{len(chunks)} chunks × {len(active)} types "
+                f"({', '.join(active)}) = "
+                f"{total_tasks} tasks, {max_workers} threads"
+            )
+            t_parallel_start = time.time()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+                futures = {
+                    executor.submit(_call_gemini, name, prompt, chunk): (name, idx)
+                    for name, prompt in active.items()
+                    for idx, chunk in enumerate(chunks)
+                }
+                for future in concurrent.futures.as_completed(futures):
+                    name, idx = futures[future]
+                    try:
+                        for item in future.result():
+                            uid = str(item.get('uid', ''))
+                            if uid and uid not in collected[name]:
+                                collected[name][uid] = json.dumps(item)
+                    except Exception as e:
+                        logger.error(
+                            f"[classify_dataframe] '{name}' chunk {idx} failed: {e}"
+                        )
+            logger.info(
+                f"[classify_dataframe] [{label}] parallel wall-time: "
+                f"{time.time() - t_parallel_start:.1f}s"
+            )
+            return collected
+
+        if df.empty:
+            logger.warning("[classify_dataframe] Received empty DataFrame — returning as-is")
+            result_df = df.copy()
+            for col in column_map.values():
+                result_df[col] = None
+            return result_df
+
+        expected_uids = set(df['uid'].astype(str).tolist())
+        total_tasks_initial = (
+            len(classifications) * (len(df) // llm_batch_size + (1 if len(df) % llm_batch_size else 0))
+        )
+        logger.info(
+            f"[classify_dataframe] {len(df)} rows → "
+            f"{total_tasks_initial} concurrent API calls "
+            f"(chunk_size={llm_batch_size}, types={len(classifications)})"
+        )
+
+        t_total_start = time.time()
+
+        # Initial parallel pass
+        collected = _run_parallel(df, label="initial")
+
+        # Retry passes for any missing UIDs
+        for retry in range(max_uid_retries):
+            # Find types that are still missing UIDs
+            needs_retry = {
+                name: expected_uids - set(collected[name].keys())
+                for name in classifications
+                if expected_uids - set(collected[name].keys())
+            }
+            if not needs_retry:
+                break
+
+            for name, missing_uids in needs_retry.items():
+                logger.warning(
+                    f"[classify_dataframe] '{name}': {len(missing_uids)} UIDs missing, "
+                    f"retry {retry + 1}/{max_uid_retries}"
+                )
+
+            # Build a retry df containing only the UIDs missing in any type,
+            # and only call Gemini for the types that actually need it.
+            all_missing = set().union(*needs_retry.values())
+            retry_df = df[df['uid'].astype(str).isin(all_missing)].copy()
+            retry_types = {name: classifications[name] for name in needs_retry}
+            retry_collected = _run_parallel(
+                retry_df, label=f"retry-{retry + 1}", types=retry_types
+            )
+
+            # Merge retry results into main collected dict (only fill gaps)
+            for name, uid_map in retry_collected.items():
+                for uid, val in uid_map.items():
+                    if uid not in collected[name]:
+                        collected[name][uid] = val
+
+        # Log any UIDs still missing after all retries
+        for name in classifications:
+            still_missing = expected_uids - set(collected[name].keys())
+            if still_missing:
+                logger.warning(
+                    f"[classify_dataframe] '{name}': {len(still_missing)}/{len(expected_uids)} "
+                    f"UIDs still missing after all retries — those rows will have null values"
+                )
+
+        logger.info(
+            f"[classify_dataframe] total classify time: {time.time() - t_total_start:.1f}s "
+            f"for {len(df)} rows"
+        )
+
+        # Merge all results back onto the original DataFrame by uid
+        result_df = df.copy()
+        result_df['uid'] = result_df['uid'].astype(str)
+
+        for name, uid_map in collected.items():
+            col = column_map.get(name, name)
+            if not uid_map:
+                logger.warning(
+                    f"[classify_dataframe] '{name}' produced no results — column will be null"
+                )
+                result_df[col] = None
+                continue
+
+            temp_df = pd.DataFrame(
+                [{'uid': uid, col: val} for uid, val in uid_map.items()]
+            )
+            temp_df['uid'] = temp_df['uid'].astype(str)
+            result_df = result_df.merge(temp_df, on='uid', how='left')
+
+        return result_df
 
     def get_classification_prompts(
         self,
