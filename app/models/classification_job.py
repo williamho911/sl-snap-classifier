@@ -49,7 +49,7 @@ class ClassificationJob(Base, TimestampMixin):
     total_saved_comments = Column(BigInteger, default=0)
     valid_records = Column(BigInteger, default=0)
     invalid_records = Column(BigInteger, default=0)
-    brand_name = Column(String(255), nullable=True)
+    brand_name = Column(Text, nullable=True)
     country = Column(String(50), nullable=True)
 
     # Timing
