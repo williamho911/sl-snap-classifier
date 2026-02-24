@@ -14,6 +14,16 @@ datasets_router = APIRouter()
 DEFAULT_TENANT_SLUG = "cmrs"
 
 
+@datasets_router.get("/check-name")
+async def check_dataset_name(
+    name: str = Query(..., description="Dataset name to check for uniqueness"),
+    dataset_repository: DatasetRepository = Depends(Factory().get_dataset_repository),
+):
+    """Check if a dataset name already exists."""
+    existing = await dataset_repository.find_by_name(name)
+    return {"exists": existing is not None, "name": name}
+
+
 @datasets_router.get("/filters", response_model=FilterOptions)
 async def get_filter_options(
     datasets: Optional[List[str]] = Query(None, description="Filter by dataset names for scoped options"),
