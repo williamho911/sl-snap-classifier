@@ -602,6 +602,7 @@ class AnalyticsAgentService:
                 "narrative": f"I encountered an error while analyzing the data: {str(e)}",
                 "charts": [],
                 "uids": [],
+                "error": True,
             }
         finally:
             sql_tool.cleanup()

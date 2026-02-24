@@ -143,6 +143,8 @@ class GeminiClient:
                         enable_thinking=False,
                         thinking_budget=0,
                     )
+                    if not response_text or not response_text.strip():
+                        raise ValueError("Model returned empty response")
                     response_data = json.loads(response_text)
                     return True, response_data, None
                 except Exception as e:
