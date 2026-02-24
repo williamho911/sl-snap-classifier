@@ -359,7 +359,7 @@ async def queue_s3_classification(
     sentiment_prompt: str = Form(None),
     category_prompt: str = Form(None),
     product_prompt: str = Form(None),
-    batch_size: int = Form(100),
+    batch_size: int = Form(250),
     process_all_batches: bool = Form(True),
     save_to_database: bool = Form(True),
     column_mapping: str = Form(None),

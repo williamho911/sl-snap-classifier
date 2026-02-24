@@ -254,6 +254,9 @@ class Config(BaseConfig):
     # Gemini Batch API
     GEMINI_BATCH_API_ENABLED: bool = True
     GEMINI_BATCH_THRESHOLD_ROWS: int = 10000
+    # Hard limit for real-time processing — files above this must use the Batch API.
+    # Prevents Celery task timeout (2h) for datasets too large for real-time.
+    REALTIME_MAX_ROWS: int = 10000
     # GEMINI_BATCH_POLL_INTERVAL: int = 1800  # seconds (30 minutes)
     GEMINI_BATCH_POLL_INTERVAL: int = 30  # seconds
     GEMINI_BATCH_MAX_POLL_HOURS: int = 48
