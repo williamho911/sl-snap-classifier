@@ -12,7 +12,7 @@ import os
 import threading
 import time
 from datetime import datetime
-from typing import Dict, Optional
+from typing import Dict
 
 import concurrent.futures
 import pandas as pd
@@ -485,19 +485,39 @@ class GeminiClient:
     def get_classification_prompts(
         self,
         brand_name: str,
-        custom_sentiment_prompt: Optional[str] = None,
-        custom_category_prompt: Optional[str] = None,
-        custom_product_prompt: Optional[str] = None
+        sentiment_prompt: str,
+        category_prompt: str,
+        product_prompt: str,
     ) -> Dict[str, str]:
         """
-        Get the exact classification prompts from the notebook.
+        Build the classification prompt dict from user-defined templates.
+
+        All three classification prompts must be provided by the caller
+        (sourced from the classifier template chosen by the user).
 
         Args:
-            brand_name: Brand name to replace in prompts
-            custom_sentiment_prompt: Optional custom sentiment prompt from client
-            custom_category_prompt: Optional custom category prompt from client
-            custom_product_prompt: Optional custom product prompt from client
+            brand_name: Brand name — ``{brand_name}`` placeholders in the
+                        category/product prompts are replaced with this value.
+            sentiment_prompt: Sentiment classification prompt from the template.
+            category_prompt: Category classification prompt from the template.
+            product_prompt: Product classification prompt from the template.
+
+        Raises:
+            ValueError: If any required prompt is missing.
         """
+        missing = []
+        if not sentiment_prompt:
+            missing.append("sentiment_prompt")
+        if not category_prompt:
+            missing.append("category_prompt")
+        if not product_prompt:
+            missing.append("product_prompt")
+        if missing:
+            raise ValueError(
+                f"Classification prompts must be provided by the classifier template. "
+                f"Missing: {', '.join(missing)}"
+            )
+
         chunk_prompt = """
         Using the data provided (each line formatted as 'uid', 'original_post_title', 'original_sentiment', 'comment_message', 'commenter_name', 'comment_date', 'comment_id', 'country', 'brand_name'), generate a brief, clear context statement in English for each line that positions the chunk within the overall document and that always includes the date by starting with ""In ..."". Your reply should include only the succinct contextual information with no additional commentary.
 
@@ -511,111 +531,11 @@ class GeminiClient:
         ]
         """
 
-        # Use custom sentiment prompt if provided, otherwise use default
-        if custom_sentiment_prompt:
-            sentiment_prompt = custom_sentiment_prompt
-        else:
-            sentiment_prompt = """
-            Using the data provided (each line formatted as 'uid', 'original_post_title', 'original_sentiment', 'comment_message', 'commenter_name', 'comment_date', 'comment_id', 'country', 'brand_name'),
-            perform sentiment analysis and spaminess detection.
-
-            Return a JSON list with the following fields:
-            - uid: Unique identifier
-            - sentiment_scores: A dictionary with keys "Positive", "Neutral", and "Negative", each mapped to a score between 0 and 1 (1 = 100% confidence in classification)
-
-            **Reply with a valid JSON list and no "```json ```" markdown:**
-
-            Example response:
-            [
-                {
-                    "uid": "12345",
-                    "sentiment_scores": {"Positive": 0.8, "Neutral": 0.1, "Negative": 0.1},
-                    "main_sentiment": "..."
-                }
-            ]
-            """
-
-        # Use custom category prompt if provided, otherwise use default
-        if custom_category_prompt:
-            categories_prompt_template = custom_category_prompt
-        else:
-            categories_prompt_template = """
-            Using the provided data (formatted as 'uid', 'original_post_title', 'original_sentiment', 'comment_message', 'commenter_name', 'comment_date', 'comment_id', 'country', 'brand_name'), choose the most relevant category based on the specified financial topics and their criteria. Include the category ID for the classification. If the discussion does not fit any category, classify it as "Unsure"
-
-            ### **Categories:**
-
-            1. **Product Related Discussion**: Any post related to {brand_name} Bank's products or services, including Credit Card, Preferred Banking, Prestige Banking, Private Banking, Payroll Account, Deposit Products, Debit Card, Investment Services (such as Stocks (HK, US, A - share), Funds, Bonds, Gold, Structured Products, Fixed Income Products, Cryptocurrency Services), Insurance Products (Life Insurance, Medical Insurance, Critical Illness Coverage, Annuity Plans, VHIS), Loans (Personal Loans, Tax Loans, Revolving Loans), Transaction Services (Remittance, Global Money Transfer, Foreign Exchange), or Corporate Services (Commercial Banking, Corporate Banking).
-            **2. Customer Service Experience**: Any post about interactions with {brand_name} Bank's customer service, such as service quality at branches, online/mobile banking support, or staff assistance, excluding purely technical or operational issues unrelated to direct customer-facing service.
-            Important for Customer Service Experience: Do not include technical or system-only issues (e.g., server outages, app glitches) not directly involving customer-facing service interactions. These may fall under Operational Matters.
-            **3. Marketing Promotion**: Any post related to {brand_name} Bank's marketing activities, such as promotional campaigns, celebrity endorsements, fee waivers, interest-rate offers, or special promotions for products/services.
-            - Important for Marketing Promotion: Do not include general discussions about banking products (e.g., "Stocks can be risky") that do not explicitly reference a promotion, offer, or marketing campaign by {brand_name}.
-            **4. Operational Matters**: Any discussion about {brand_name} Bank's internal operations, like transaction processing times, system maintenance, online banking outages, or procedural workflows (excluding customer - experience - focused service issues).
-            - Important for Operational Matters: Do not include general app or website usability feedback (e.g., "The font is too small") that is not related to transaction processing, system workflows, or banking-specific operational processes.
-            **5. Corporate Partnerships**: Any comment on {brand_name} Bank's corporate collaborations, business-to-business/B2B partnerships, joint ventures, or cooperative projects with other entities?
-            - Important for Corporate Partnerships: If it does not mention or imply any corporate partnership, business collaboration, or specific corporate services (e.g., Commercial Banking, Corporate Banking as defined in the category). For example:
-            - "My company uses a regular bank for transactions" should not be labeled as related to Corporate Partnerships.
-            - "{brand_name}'s new partnership with XYZ Corp is beneficial" should be labeled as related to Corporate Partnerships.
-            **6. Irrelevant**: If a post mentions "{brand_name}" but the content is unrelated to its products, services, operations, or brand.
-            **7. None**: If the post is unclear or does not fit into any of the above categories.
-
-            Use this structure to accurately classify each line.
-
-            **Do not miss important keywords. Reply with a valid JSON list and no "```json ```" markdown:**
-
-            [
-                {
-                "uid": "...",
-                "category_id": "..",
-                "category_name": ".."
-                }
-            ]
-            """
-
-        # Use custom product prompt if provided, otherwise use default
-        if custom_product_prompt:
-            product_prompt_template = custom_product_prompt
-        else:
-            product_prompt_template = """
-            Using the provided data (formatted as 'uid', 'original_post_title', 'original_sentiment', 'comment_message', 'commenter_name', 'comment_date', 'comment_id', 'country', 'brand_name').
-
-            **Important:** Focus on identifying whether the content involves {brand_name} Bank and its services or products.**
-
-            ### **Products:**
-
-            1. **Credit Card:** A mention is Credit Card if the discussion involves Credit Card-specific topics, such as application processes, card features (e.g., rewards, limits), billing issues, or disputes related to credit card transactions.
-            2. **Preferred Banking:** A mention is Preferred Banking if the comment refers to services under Preferred Banking, including wealth management support, client-manager interactions, or benefits exclusive to this membership tier.
-            3. **Prestige Banking:** A mention is Prestige Banking if the content relates to this membership level, such as balance requirements, premium services, or comparisons to other tiers (e.g., Preferred Banking).
-            4. **Private Banking:** A mention is Private Banking if the discussion centers on high - net - worth client services, customized wealth solutions, or exclusive private banking offerings.
-            5. **Payroll Account:** A mention is Payroll Account if the comment is about account setup for salary disbursement, payroll-related transactions, or issues specific to payroll accounts.
-            6. **Deposit Products:** A mention is Deposit Products if the content involves savings accounts, fixed deposits, or discussions about interest rates and terms for depositing funds.
-            7. **Debit Card:** A mention is Debit Card if the discussion relates to debit card functionality, activation, lost/stolen cards, or transaction-related issues with debit cards.
-            8. **Investment Services:** A mention is Investment Services if the comment covers any investment-related products or services, such as stocks (HK, US, A share), funds, bonds, gold, structured products, fixed-income products, or cryptocurrency services.
-            9. **Insurance Products:** A mention is Insurance Products if the content refers to life insurance, medical insurance, critical illness coverage, annuity plans, or VHIS (Voluntary Health Insurance Scheme).
-            10. **Loans:** A mention is Loans if the discussion involves personal loans, tax loans, revolving loans, or issues related to loan applications, repayments, or terms.
-            11. **Transaction Services:** A mention is Transaction Services if the comment is about remittance, global money transfer, foreign exchange services, or transaction-processing issues.
-            12. **Corporate Services:** A mention is Corporate Services if the content relates to commercial banking (e.g., business-account services) or corporate banking (e.g., large-enterprise financial solutions).
-            13. **None**
-            A mention is None if the content does not involve any of the products listed above.
-
-            Use this structure to accurately classify each line.
-
-            **Do not miss important keywords. Reply with a valid JSON list and no "```json ```" markdown:**
-
-            [
-                {
-                "uid": ..,
-                "product_id": ..,
-                "product_name": ".."
-                }
-            ]
-            """
-
-        # --- Group classifications into a dictionary to pass to the pipeline ---
         classifications_to_run = {
             "chunk": chunk_prompt,
             "sentiment": sentiment_prompt,
-            "category": categories_prompt_template.replace('{brand_name}', brand_name),
-            "product": product_prompt_template.replace('{brand_name}', brand_name)
+            "category": category_prompt.replace('{brand_name}', brand_name),
+            "product": product_prompt.replace('{brand_name}', brand_name),
         }
 
         return classifications_to_run

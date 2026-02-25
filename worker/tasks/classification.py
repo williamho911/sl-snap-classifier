@@ -453,9 +453,9 @@ def classify_s3_file_task(
     self,
     s3_file_key: str,
     dataset_name: Optional[str] = None,
-    sentiment_prompt: Optional[str] = None,
-    category_prompt: Optional[str] = None,
-    product_prompt: Optional[str] = None,
+    sentiment_prompt: str = "",
+    category_prompt: str = "",
+    product_prompt: str = "",
     batch_size: int = 100,
     process_all_batches: bool = True,
     save_to_database: bool = True,
@@ -468,9 +468,9 @@ def classify_s3_file_task(
     Args:
         s3_file_key: S3 object key (file path in S3 bucket) - used as dataset identifier
         dataset_name: Name for the dataset (provided by cmrs-backend)
-        sentiment_prompt: Optional custom sentiment prompt
-        category_prompt: Optional custom category classification prompt
-        product_prompt: Optional custom product classification prompt
+        sentiment_prompt: Sentiment classification prompt from the classifier template
+        category_prompt: Category classification prompt from the classifier template
+        product_prompt: Product classification prompt from the classifier template
         batch_size: Number of rows to process per batch (default: 100)
         process_all_batches: If False, process only first batch
         save_to_database: If True, save results to comments table after each batch
@@ -481,6 +481,19 @@ def classify_s3_file_task(
     """
     if not tenant_slug:
         raise ValueError("tenant_slug is required but was not provided")
+
+    missing_prompts = [
+        name for name, val in [
+            ("sentiment_prompt", sentiment_prompt),
+            ("category_prompt", category_prompt),
+            ("product_prompt", product_prompt),
+        ] if not val
+    ]
+    if missing_prompts:
+        raise ValueError(
+            f"Classification prompts must be provided by the classifier template. "
+            f"Missing: {', '.join(missing_prompts)}"
+        )
 
     try:
         # Get the Celery task ID
@@ -1724,9 +1737,9 @@ def classify_s3_file_task_v2(
     self,
     s3_file_key: str,
     dataset_name: Optional[str] = None,
-    sentiment_prompt: Optional[str] = None,
-    category_prompt: Optional[str] = None,
-    product_prompt: Optional[str] = None,
+    sentiment_prompt: str = "",
+    category_prompt: str = "",
+    product_prompt: str = "",
     batch_size: int = 250,
     save_to_database: bool = True,
     column_mapping: Optional[Dict[str, str]] = None,
@@ -1739,6 +1752,19 @@ def classify_s3_file_task_v2(
     column_mapping = column_mapping or {}
     if not tenant_slug:
         raise ValueError("tenant_slug is required but was not provided")
+
+    missing_prompts = [
+        name for name, val in [
+            ("sentiment_prompt", sentiment_prompt),
+            ("category_prompt", category_prompt),
+            ("product_prompt", product_prompt),
+        ] if not val
+    ]
+    if missing_prompts:
+        raise ValueError(
+            f"Classification prompts must be provided by the classifier template. "
+            f"Missing: {', '.join(missing_prompts)}"
+        )
 
     try:
         celery_task_id = current_task.request.id
