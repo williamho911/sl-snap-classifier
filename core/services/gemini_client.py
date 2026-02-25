@@ -12,7 +12,7 @@ import os
 import threading
 import time
 from datetime import datetime
-from typing import Dict
+from typing import Dict, Optional
 
 import concurrent.futures
 import pandas as pd
