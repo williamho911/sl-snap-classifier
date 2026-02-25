@@ -126,13 +126,13 @@ async def classify_uploaded_file(
     file: UploadFile = File(...),
     brand_name: str = Form("BRAND"),
     country: str = Form("HK"),
-    sentiment_prompt: str = Form(None),
+    sentiment_prompt: str = Form(...),
+    category_prompt: str = Form(...),
+    product_prompt: str = Form(...),
     gemini_client: GeminiClient = Depends(get_gemini_client)
 ):
     """
-    Upload an Excel file and classify all data exactly as in the notebook.
-
-    This endpoint replicates the exact functionality from multi-data_gemini_classifier.ipynb
+    Upload an Excel file and classify using user-defined classifier templates.
     """
     try:
         if not file.filename.endswith(('.xlsx', '.xls')):
@@ -150,14 +150,10 @@ async def classify_uploaded_file(
 
         logger.info(f"Filtered Columns: {df_filtered.columns.tolist()}")
 
-        # Log sentiment prompt usage
-        if sentiment_prompt:
-            print(f"🎯 Using CUSTOM sentiment prompt (length: {len(sentiment_prompt)} chars)")
-        else:
-            print(f"📝 Using DEFAULT sentiment prompt from notebook")
-
-        # Get classification prompts exactly as in notebook
-        classifications_to_run = gemini_client.get_classification_prompts(brand_name, sentiment_prompt)
+        # Get classification prompts from user-defined templates
+        classifications_to_run = gemini_client.get_classification_prompts(
+            brand_name, sentiment_prompt, category_prompt, product_prompt
+        )
 
         # Create temporary output directory
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -356,9 +352,9 @@ async def health_check(gemini_client: GeminiClient = Depends(get_gemini_client))
 async def queue_s3_classification(
     s3_file_key: str = Form(...),
     dataset_name: str = Form(None),
-    sentiment_prompt: str = Form(None),
-    category_prompt: str = Form(None),
-    product_prompt: str = Form(None),
+    sentiment_prompt: str = Form(...),
+    category_prompt: str = Form(...),
+    product_prompt: str = Form(...),
     batch_size: int = Form(250),
     process_all_batches: bool = Form(True),
     save_to_database: bool = Form(True),
@@ -372,9 +368,9 @@ async def queue_s3_classification(
     Args:
         s3_file_key: S3 object key (file path in S3 bucket) - used as dataset identifier
         dataset_name: Name for the dataset (provided by cmrs-backend)
-        sentiment_prompt: Optional custom sentiment prompt
-        category_prompt: Optional custom category classification prompt
-        product_prompt: Optional custom product classification prompt
+        sentiment_prompt: Sentiment classification prompt from the classifier template
+        category_prompt: Category classification prompt from the classifier template
+        product_prompt: Product classification prompt from the classifier template
         batch_size: Number of rows to process per batch (default: 100)
         process_all_batches: If False, process only first batch
         save_to_database: If True, save results to comments table after each batch
