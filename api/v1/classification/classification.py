@@ -397,6 +397,18 @@ async def queue_s3_classification(
             except json.JSONDecodeError as e:
                 raise HTTPException(status_code=400, detail=f"Invalid column_mapping JSON: {str(e)}")
 
+        # Validate model_name if provided
+        ALLOWED_MODELS = {
+            "gemini/gemini-2.5-flash",
+            "gemini/gemini-2.5-flash-lite",
+            "gemini/gemini-3-flash-preview",
+        }
+        if model_name and model_name not in ALLOWED_MODELS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid model_name: {model_name}. Allowed: {', '.join(sorted(ALLOWED_MODELS))}",
+            )
+
         # Queue the task (use apply_async so all kwargs are forwarded)
         task_kwargs = dict(
             s3_file_key=s3_file_key,
