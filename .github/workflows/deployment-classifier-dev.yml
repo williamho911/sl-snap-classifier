@@ -124,10 +124,140 @@ jobs:
           no-cache: true
           tags: ${{env.ECR_REGISTRY}}/${{env.ECR_REPOSITORY}}:${{env.IMAGE_TAG}},${{env.ECR_REGISTRY}}/${{env.ECR_REPOSITORY}}:latest
 
+  run_migration:
+    name: Run database migrations
+    runs-on: ubuntu-latest
+    needs:
+      - build_classifier_dev
+    permissions:
+      id-token: write
+      contents: read
+    concurrency: run_migration_classifier_dev
+    steps:
+      - name: Concatenate ENV
+        run: |
+          echo "FULL_CLUSTER_NAME=${{ env.PREFIX }}-${{ env.ENVIRONMENT }}-app-cluster" >> $GITHUB_ENV
+          echo "FULL_SERVICE_NAME=${{ env.PREFIX }}-${{ env.ENVIRONMENT }}-classifier-service" >> $GITHUB_ENV
+
+      - name: Get the correct latest commit sha
+        env:
+          MERGE_COMMIT_SHA: ${{ github.sha }}
+          PR_LATEST_COMMIT_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          export sha=${PR_LATEST_COMMIT_SHA:-$MERGE_COMMIT_SHA}
+          echo "sha=$sha" >> $GITHUB_ENV
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v1
+        with:
+          role-to-assume: ${{ inputs.IAM_OIDC_ROLE_DEV }}
+          aws-region: ${{ inputs.REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v1
+
+      - name: Download current task definition
+        run: |
+          aws ecs describe-task-definition \
+            --region ${{ inputs.REGION }} \
+            --task-definition ${{ env.FULL_SERVICE_NAME }} \
+            --query taskDefinition > task-definition.json
+
+      - name: Create migration task definition
+        run: |
+          # Override command to run Alembic migrations and update image to the newly built one
+          jq --arg IMAGE "${{ steps.login-ecr.outputs.registry }}/${{ inputs.ECR_REPOSITORY_CLASSIFIER_DEV }}:${{ env.sha }}" \
+            '.containerDefinitions[0].command = ["/bin/bash", "-c", "source /app/.venv/bin/activate && alembic upgrade head"] | .containerDefinitions[0].image = $IMAGE' \
+            task-definition.json > migration-task-def.json
+
+          # Register the migration task definition
+          # Strip fields that are not allowed in register-task-definition
+          jq 'del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)' \
+            migration-task-def.json > migration-task-def-clean.json
+
+          MIGRATION_TASK_ARN=$(aws ecs register-task-definition \
+            --region ${{ inputs.REGION }} \
+            --cli-input-json file://migration-task-def-clean.json \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+
+          echo "MIGRATION_TASK_ARN=$MIGRATION_TASK_ARN" >> $GITHUB_ENV
+
+      - name: Run migration task
+        run: |
+          # Get network configuration from the existing service
+          NETWORK_CONFIG=$(aws ecs describe-services \
+            --region ${{ inputs.REGION }} \
+            --cluster ${{ env.FULL_CLUSTER_NAME }} \
+            --services ${{ env.FULL_SERVICE_NAME }} \
+            --query 'services[0].networkConfiguration' \
+            --output json)
+
+          # Run the migration as a one-off ECS task
+          TASK_ARN=$(aws ecs run-task \
+            --region ${{ inputs.REGION }} \
+            --cluster ${{ env.FULL_CLUSTER_NAME }} \
+            --task-definition ${{ env.MIGRATION_TASK_ARN }} \
+            --launch-type FARGATE \
+            --network-configuration "$NETWORK_CONFIG" \
+            --query 'tasks[0].taskArn' \
+            --output text)
+
+          echo "TASK_ARN=$TASK_ARN" >> $GITHUB_ENV
+          echo "Migration task started: $TASK_ARN"
+
+      - name: Wait for migration to complete
+        run: |
+          echo "Waiting for migration task to finish..."
+          aws ecs wait tasks-stopped \
+            --region ${{ inputs.REGION }} \
+            --cluster ${{ env.FULL_CLUSTER_NAME }} \
+            --tasks ${{ env.TASK_ARN }}
+
+          # Check the exit code
+          EXIT_CODE=$(aws ecs describe-tasks \
+            --region ${{ inputs.REGION }} \
+            --cluster ${{ env.FULL_CLUSTER_NAME }} \
+            --tasks ${{ env.TASK_ARN }} \
+            --query 'tasks[0].containers[0].exitCode' \
+            --output text)
+
+          echo "Migration task exit code: $EXIT_CODE"
+
+          if [ "$EXIT_CODE" != "0" ]; then
+            echo "::error::Migration failed with exit code $EXIT_CODE"
+
+            # Fetch the last 50 lines of logs for debugging
+            TASK_ID=$(echo ${{ env.TASK_ARN }} | awk -F'/' '{print $NF}')
+            echo "--- Migration logs ---"
+            aws logs get-log-events \
+              --region ${{ inputs.REGION }} \
+              --log-group-name "/ecs/${{ env.FULL_SERVICE_NAME }}" \
+              --log-stream-name "ecs/${{ env.FULL_SERVICE_NAME }}/$TASK_ID" \
+              --limit 50 \
+              --query 'events[*].message' \
+              --output text 2>/dev/null || echo "(Could not fetch logs)"
+            echo "--- End of logs ---"
+
+            exit 1
+          fi
+
+          echo "Migration completed successfully"
+
+      - name: Deregister migration task definition
+        if: always()
+        run: |
+          # Clean up the temporary migration task definition
+          aws ecs deregister-task-definition \
+            --region ${{ inputs.REGION }} \
+            --task-definition ${{ env.MIGRATION_TASK_ARN }} > /dev/null 2>&1 || true
+
   deploy_classifier_dev:
     runs-on: ubuntu-latest
     needs:
       - build_classifier_dev
+      - run_migration
     environment:
       name: dev
     permissions:
@@ -172,10 +302,11 @@ jobs:
         run: |
           aws ecs describe-task-definition --region ${{ inputs.REGION }} --task-definition ${{ env.FULL_SERVICE_NAME }} --query taskDefinition > task-definition.json
 
-      - name: Update command in task definition
+      - name: Update command and stopTimeout in task definition
         run: |
           # Update the command to run both API and Celery worker (use bash to bypass permission issues)
-          jq '.containerDefinitions[0].command = ["/bin/bash", "/app/entrypoint-combined.sh"]' task-definition.json > task-definition-updated.json
+          # Set stopTimeout to 120s so ECS waits for supervisord (stopwaitsecs=60) and Celery to gracefully shut down
+          jq '.containerDefinitions[0].command = ["/bin/bash", "/app/entrypoint-combined.sh"] | .containerDefinitions[0].stopTimeout = 120' task-definition.json > task-definition-updated.json
           mv task-definition-updated.json task-definition.json
 
       - name: Fill in the new image ID in the Amazon ECS task definition
