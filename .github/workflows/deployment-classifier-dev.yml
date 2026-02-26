@@ -229,12 +229,15 @@ jobs:
             echo "::error::Migration failed with exit code $EXIT_CODE"
 
             # Fetch the last 50 lines of logs for debugging
+            # Log stream format: {stream-prefix}/{container-name}/{task-id}
             TASK_ID=$(echo ${{ env.TASK_ARN }} | awk -F'/' '{print $NF}')
-            echo "--- Migration logs ---"
+            LOG_GROUP="${{ env.FULL_SERVICE_NAME }}-log-group"
+            LOG_STREAM="${{ env.FULL_SERVICE_NAME }}/${{ env.FULL_SERVICE_NAME }}/$TASK_ID"
+            echo "--- Migration logs (log-group: $LOG_GROUP, stream: $LOG_STREAM) ---"
             aws logs get-log-events \
               --region ${{ inputs.REGION }} \
-              --log-group-name "/ecs/${{ env.FULL_SERVICE_NAME }}" \
-              --log-stream-name "ecs/${{ env.FULL_SERVICE_NAME }}/$TASK_ID" \
+              --log-group-name "$LOG_GROUP" \
+              --log-stream-name "$LOG_STREAM" \
               --limit 50 \
               --query 'events[*].message' \
               --output text 2>/dev/null || echo "(Could not fetch logs)"
