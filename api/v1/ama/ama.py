@@ -78,13 +78,13 @@ async def ask_question(
 
         print(f"[AMA] 🏢 Tenant: {tenant_slug}, Query: {query_id}")
 
-        # Clean filters - remove unwanted categories and products
+        # Clean filters - remove unwanted categories and products (historic data may contain these)
         if 'categories' in filters and isinstance(filters['categories'], list):
             unwanted_categories = {"None", "Unsure", "Irrelevant"}
             filters['categories'] = [cat for cat in filters['categories'] if cat not in unwanted_categories]
 
         if 'products' in filters and isinstance(filters['products'], list):
-            unwanted_products = {"HASE Bank", "None"}
+            unwanted_products = {"None"}
             filters['products'] = [prod for prod in filters['products'] if prod not in unwanted_products]
 
         # Chat history support

@@ -361,6 +361,9 @@ async def queue_s3_classification(
     column_mapping: str = Form(None),
     tenant_slug: str = Form(...),
     model_name: str = Form(None),
+    sentiment_options: str = Form(None),
+    category_options: str = Form(None),
+    product_options: str = Form(None),
 ):
     """
     Queue S3 file for background classification processing.
@@ -409,6 +412,26 @@ async def queue_s3_classification(
                 detail=f"Invalid model_name: {model_name}. Allowed: {', '.join(sorted(ALLOWED_MODELS))}",
             )
 
+        # Build filter_options from template config names if provided
+        filter_options = None
+        if sentiment_options or category_options or product_options:
+            filter_options = {}
+            if sentiment_options:
+                try:
+                    filter_options['sentiments'] = json.loads(sentiment_options)
+                except json.JSONDecodeError:
+                    pass
+            if category_options:
+                try:
+                    filter_options['categories'] = json.loads(category_options)
+                except json.JSONDecodeError:
+                    pass
+            if product_options:
+                try:
+                    filter_options['products'] = json.loads(product_options)
+                except json.JSONDecodeError:
+                    pass
+
         # Queue the task (use apply_async so all kwargs are forwarded)
         task_kwargs = dict(
             s3_file_key=s3_file_key,
@@ -423,6 +446,8 @@ async def queue_s3_classification(
         )
         if model_name:
             task_kwargs['model_name'] = model_name
+        if filter_options:
+            task_kwargs['filter_options'] = filter_options
 
         task = classify_s3_file_task_v2.apply_async(kwargs=task_kwargs)
 

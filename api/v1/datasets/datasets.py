@@ -54,44 +54,59 @@ async def get_filter_options(
     tenant_slug = x_tenant_slug or DEFAULT_TENANT_SLUG
 
     try:
-        # Try OpenSearch first if enabled
+        # Get sentiments/categories/products from classifier template config stored on datasets
+        if datasets:
+            template_options = await dataset_repository.get_filter_options_for_datasets(datasets)
+        else:
+            template_options = await dataset_repository.get_all_filter_options()
+
+        # Get brands and dataset list from data (not part of template config)
+        brands = []
+        dataset_names = []
+
         if config.OPENSEARCH_ENABLED:
             try:
                 from core.services.opensearch_service import get_opensearch_service
                 os_service = get_opensearch_service()
 
-                # Check if index exists, create if not (lazy initialization for new tenants)
                 if not os_service.index_exists(tenant_slug):
                     print(f"📦 [FILTERS] Creating OpenSearch index for new tenant '{tenant_slug}'")
                     os_service.create_index(tenant_slug)
 
                 print(f"🔍 [FILTERS] Using OpenSearch for tenant '{tenant_slug}', datasets={datasets}")
                 filter_data = os_service.get_filter_options(tenant_slug, datasets=datasets)
-
-                return FilterOptions(
-                    sentiments=filter_data.get('sentiments', ['Positive', 'Neutral', 'Negative']),
-                    categories=filter_data.get('categories', []),
-                    products=filter_data.get('products', []),
-                    brands=filter_data.get('brands', []),
-                    datasets=filter_data.get('datasets', [])
-                )
+                brands = filter_data.get('brands', [])
+                dataset_names = filter_data.get('datasets', [])
             except Exception as os_error:
                 print(f"⚠️ [FILTERS] OpenSearch error: {os_error}, falling back to PostgreSQL")
 
-        # Fallback to PostgreSQL (only used when OpenSearch is disabled)
-        print(f"🔍 [FILTERS] Using PostgreSQL for filter options")
-        filter_data = await comment_repository.get_all_filter_options()
+        # Fallback to PostgreSQL for brands/datasets if OpenSearch didn't provide them
+        if not brands or not dataset_names:
+            print(f"🔍 [FILTERS] Using PostgreSQL for brands/datasets")
+            filter_data = await comment_repository.get_all_filter_options()
+            brands = brands or filter_data.get('brands', [])
+            if not dataset_names:
+                all_datasets = await dataset_repository.get_all(skip=0, limit=1000)
+                dataset_names = sorted([d.name for d in all_datasets if d.name])
 
-        # Get all available datasets (matching POC behavior)
-        all_datasets = await dataset_repository.get_all(skip=0, limit=1000)
-        dataset_names = sorted([d.name for d in all_datasets if d.name])
+        # Use template config for sentiments/categories/products, fall back to data if not available
+        sentiments = template_options.get('sentiments', [])
+        categories = template_options.get('categories', [])
+        products = template_options.get('products', [])
 
-        # Build response (sentiments hardcoded like POC)
+        # If no template options stored yet (legacy datasets), fall back to data
+        if not sentiments and not categories and not products:
+            print(f"🔍 [FILTERS] No template config found, falling back to data query")
+            data_options = await comment_repository.get_all_filter_options()
+            sentiments = data_options.get('sentiments', [])
+            categories = data_options.get('categories', [])
+            products = data_options.get('products', [])
+
         return FilterOptions(
-            sentiments=['positive', 'neutral', 'negative'],
-            categories=filter_data.get('categories', []),
-            products=filter_data.get('products', []),
-            brands=filter_data.get('brands', []),
+            sentiments=sentiments,
+            categories=categories,
+            products=products,
+            brands=brands,
             datasets=dataset_names
         )
 

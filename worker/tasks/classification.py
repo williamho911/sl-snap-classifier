@@ -1745,6 +1745,7 @@ def classify_s3_file_task_v2(
     column_mapping: Optional[Dict[str, str]] = None,
     tenant_slug: str = "",
     model_name: Optional[str] = None,
+    filter_options: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Memory-safe classification task.
 
@@ -1826,6 +1827,7 @@ def classify_s3_file_task_v2(
                             identifier=s3_file_key,
                             name=final_dataset_name,
                             description=dataset_description,
+                            filter_options=filter_options,
                         )
                 finally:
                     await engine.dispose()

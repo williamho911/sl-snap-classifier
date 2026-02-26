@@ -517,19 +517,47 @@ class CommentRepository(BaseRepository[Comment]):
         """
         Get unique filter values across all datasets.
 
-        Extracts unique categories, products, and brands from all comments
-        in the system. Matches POC implementation from cmrs-poc/fastapi-server.py
+        Extracts unique sentiments, categories, products, and brands from all
+        comments in the system.
 
         Returns:
-            Dictionary with keys: categories, products, brands (sorted lists)
+            Dictionary with keys: sentiments, categories, products, brands (sorted lists)
         """
         from sqlalchemy import text
 
         categories_set = set()
         products_set = set()
         brands_set = set()
+        sentiments_set = set()
 
         try:
+            # Extract unique sentiment values using PostgreSQL JSON functions
+            # Handle both array format [{"main_sentiment": "..."}] and object format {"main_sentiment": "..."}
+            sentiment_query = text("""
+                SELECT DISTINCT main_sentiment FROM (
+                    -- Array format
+                    SELECT elem->>'main_sentiment' as main_sentiment
+                    FROM comments,
+                         jsonb_array_elements(sentiment_classification::jsonb) as elem
+                    WHERE sentiment_classification IS NOT NULL
+                      AND jsonb_typeof(sentiment_classification::jsonb) = 'array'
+                      AND elem->>'main_sentiment' IS NOT NULL
+                      AND elem->>'main_sentiment' != ''
+                    UNION
+                    -- Object format
+                    SELECT sentiment_classification->>'main_sentiment' as main_sentiment
+                    FROM comments
+                    WHERE sentiment_classification IS NOT NULL
+                      AND jsonb_typeof(sentiment_classification::jsonb) = 'object'
+                      AND sentiment_classification->>'main_sentiment' IS NOT NULL
+                      AND sentiment_classification->>'main_sentiment' != ''
+                ) combined
+            """)
+            result = await self.session.execute(sentiment_query)
+            for row in result:
+                if row.main_sentiment:
+                    sentiments_set.add(row.main_sentiment.strip())
+
             # Extract unique category names using PostgreSQL JSON functions
             # Handle both array format [{"category_name": "..."}] and object format {"category_name": "..."}
             category_query = text("""
@@ -607,6 +635,7 @@ class CommentRepository(BaseRepository[Comment]):
             await self.session.rollback()
             # Fallback: Query only required columns with LIMIT to prevent OOM
             query = select(
+                Comment.sentiment_classification,
                 Comment.category_classification,
                 Comment.product_classification,
                 Comment.brand_name
@@ -614,6 +643,11 @@ class CommentRepository(BaseRepository[Comment]):
             result = await self.session.execute(query)
 
             for row in result:
+                if row.sentiment_classification:
+                    sentiment = self._extract_main_sentiment(row.sentiment_classification)
+                    if sentiment:
+                        sentiments_set.add(sentiment)
+
                 if row.category_classification:
                     category = self._extract_category_name(row.category_classification)
                     if category:
@@ -632,6 +666,7 @@ class CommentRepository(BaseRepository[Comment]):
                         brands_set.update(brands)
 
         return {
+            'sentiments': sorted(list(sentiments_set)),
             'categories': sorted(list(categories_set)),
             'products': sorted(list(products_set)),
             'brands': sorted(list(brands_set))
