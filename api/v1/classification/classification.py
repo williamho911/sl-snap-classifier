@@ -360,6 +360,7 @@ async def queue_s3_classification(
     save_to_database: bool = Form(True),
     column_mapping: str = Form(None),
     tenant_slug: str = Form(...),
+    model_name: str = Form(None),
 ):
     """
     Queue S3 file for background classification processing.
@@ -397,19 +398,21 @@ async def queue_s3_classification(
                 raise HTTPException(status_code=400, detail=f"Invalid column_mapping JSON: {str(e)}")
 
         # Queue the task (use apply_async so all kwargs are forwarded)
-        task = classify_s3_file_task_v2.apply_async(
-            kwargs=dict(
-                s3_file_key=s3_file_key,
-                dataset_name=dataset_name,
-                sentiment_prompt=sentiment_prompt,
-                category_prompt=category_prompt,
-                product_prompt=product_prompt,
-                batch_size=batch_size,
-                save_to_database=save_to_database,
-                column_mapping=parsed_column_mapping,
-                tenant_slug=tenant_slug,
-            ),
+        task_kwargs = dict(
+            s3_file_key=s3_file_key,
+            dataset_name=dataset_name,
+            sentiment_prompt=sentiment_prompt,
+            category_prompt=category_prompt,
+            product_prompt=product_prompt,
+            batch_size=batch_size,
+            save_to_database=save_to_database,
+            column_mapping=parsed_column_mapping,
+            tenant_slug=tenant_slug,
         )
+        if model_name:
+            task_kwargs['model_name'] = model_name
+
+        task = classify_s3_file_task_v2.apply_async(kwargs=task_kwargs)
 
         logger.info(f"Queued S3 classification task: {task.id} for file: {s3_file_key}")
 

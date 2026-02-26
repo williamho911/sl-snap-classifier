@@ -1744,6 +1744,7 @@ def classify_s3_file_task_v2(
     save_to_database: bool = True,
     column_mapping: Optional[Dict[str, str]] = None,
     tenant_slug: str = "",
+    model_name: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Memory-safe classification task.
 
@@ -1837,7 +1838,7 @@ def classify_s3_file_task_v2(
         # ----------------------------------------------------------
         # 3. Build classification prompts
         # ----------------------------------------------------------
-        gemini_client = GeminiClient()
+        gemini_client = GeminiClient(model_name=model_name) if model_name else GeminiClient()
         classifications_to_run = gemini_client.get_classification_prompts(
             brand_name, sentiment_prompt, category_prompt, product_prompt,
         )
@@ -1867,7 +1868,7 @@ def classify_s3_file_task_v2(
                 },
             )
 
-            batch_service = GeminiBatchService()
+            batch_service = GeminiBatchService(model=model_name) if model_name else GeminiBatchService()
             accumulated_job_names: Dict[str, list] = {}
             all_brands: set = set()
             processed_rows = 0
