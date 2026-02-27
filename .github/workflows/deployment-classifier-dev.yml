@@ -195,15 +195,27 @@ jobs:
             --output json)
 
           # Run the migration as a one-off ECS task
-          TASK_ARN=$(aws ecs run-task \
+          RUN_TASK_OUTPUT=$(aws ecs run-task \
             --region ${{ inputs.REGION }} \
             --cluster ${{ env.FULL_CLUSTER_NAME }} \
             --task-definition ${{ env.MIGRATION_TASK_ARN }} \
             --launch-type FARGATE \
             --network-configuration "$NETWORK_CONFIG" \
-            --query 'tasks[0].taskArn' \
-            --output text)
+            --output json)
 
+          # Extract task ARN and check for failures
+          TASK_ARN=$(echo "$RUN_TASK_OUTPUT" | jq -r '.tasks[0].taskArn // empty')
+          FAILURES=$(echo "$RUN_TASK_OUTPUT" | jq -r '.failures // [] | map(.reason + (if .detail then ": " + .detail else "" end)) | join("; ")')
+
+          if [ -z "$TASK_ARN" ]; then
+            echo "Error: ECS run-task did not return a task ARN."
+            if [ -n "$FAILURES" ]; then
+              echo "Failures: $FAILURES"
+            else
+              echo "No specific failure reasons were returned by ECS."
+            fi
+            exit 1
+          fi
           echo "TASK_ARN=$TASK_ARN" >> $GITHUB_ENV
           echo "Migration task started: $TASK_ARN"
 
