@@ -174,25 +174,26 @@ async def fetch_comments_from_opensearch(
         # Check if index exists for this tenant
         if not os_service.index_exists(tenant_slug):
             print(f"⚠️ [OPENSEARCH] Index for tenant '{tenant_slug}' does not exist, falling back to PostgreSQL")
-            return await fetch_comments_from_postgres(filters=filters)
+            return await fetch_comments_from_postgres(filters=filters, tenant_slug=tenant_slug)
 
         # Fetch from OpenSearch
         results = os_service.fetch_comments_for_ama(tenant_slug, filters, max_rows)
 
         if not results:
             print(f"⚠️ [OPENSEARCH] No results found, falling back to PostgreSQL")
-            return await fetch_comments_from_postgres(filters=filters)
+            return await fetch_comments_from_postgres(filters=filters, tenant_slug=tenant_slug)
 
         print(f"✅ [OPENSEARCH] Found {len(results)} comments")
         return results
 
     except Exception as e:
         print(f"❌ [OPENSEARCH] Error fetching comments: {e}, falling back to PostgreSQL")
-        return await fetch_comments_from_postgres(filters=filters)
+        return await fetch_comments_from_postgres(filters=filters, tenant_slug=tenant_slug)
 
 
 async def fetch_comments_from_postgres(
-    filters: Optional[Dict[str, Any]] = None
+    filters: Optional[Dict[str, Any]] = None,
+    tenant_slug: str = "default",
 ) -> List[Dict[str, Any]]:
     """
     Fetch comments from PostgreSQL database using existing CommentRepository.
@@ -211,6 +212,7 @@ async def fetch_comments_from_postgres(
             - products: List of product names
             - start_date: Start date for filtering (ISO format string or datetime)
             - end_date: End date for filtering (ISO format string or datetime)
+        tenant_slug: Tenant identifier for data isolation
 
     Returns:
         List of comment dictionaries matching the format expected by AI processing
@@ -327,7 +329,8 @@ def normalize_uids_for_lookup(uids: List[str]) -> List[str]:
 
 async def lookup_comments_by_uids(
     uids: List[str],
-    dataset_name: Optional[str] = None
+    dataset_name: Optional[str] = None,
+    tenant_slug: str = "default",
 ) -> List[Dict[str, Any]]:
     """
     Lookup comments by their UIDs from PostgreSQL database.
@@ -340,6 +343,7 @@ async def lookup_comments_by_uids(
     Args:
         uids: List of UID strings to lookup
         dataset_name: Optional dataset name to filter by (ignored if no match)
+        tenant_slug: Tenant identifier for data isolation
 
     Returns:
         List of comment dictionaries matching the UIDs
@@ -365,22 +369,26 @@ async def lookup_comments_by_uids(
 
     async with async_session_factory() as db_session:
         try:
-            # Build base query - filter by normalized UIDs and valid records only
-            query = select(Comment).filter(
-                Comment.uid.in_(normalized_uids),
-                Comment.has_error == False
+            # Build base query - always JOIN datasets for tenant isolation
+            query = (
+                select(Comment)
+                .join(Dataset, Comment.dataset_id == Dataset.id)
+                .filter(
+                    Comment.uid.in_(normalized_uids),
+                    Comment.has_error == False,
+                    Dataset.tenant_slug == tenant_slug,
+                )
             )
 
-            # Try with dataset filter first if provided
+            # Try with dataset name filter first if provided
             if dataset_name:
-                dataset_query = query.join(Dataset, Comment.dataset_id == Dataset.id)
-                dataset_query = dataset_query.filter(Dataset.name == dataset_name)
+                dataset_query = query.filter(Dataset.name == dataset_name)
                 result = await db_session.execute(dataset_query)
                 comments = result.scalars().all()
 
-                # If no results with dataset filter, try without it
+                # If no results with dataset filter, try without it (but still tenant-scoped)
                 if not comments:
-                    print(f"⚠️ [POSTGRES] No results with dataset '{dataset_name}', trying without filter")
+                    print(f"⚠️ [POSTGRES] No results with dataset '{dataset_name}', trying without dataset filter")
                     result = await db_session.execute(query)
                     comments = result.scalars().all()
             else:

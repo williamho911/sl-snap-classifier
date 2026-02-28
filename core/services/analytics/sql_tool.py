@@ -67,13 +67,17 @@ def _build_sync_database_url() -> str:
     )
 
 
-def _build_cte_sql(filters: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
+def _build_cte_sql(filters: Dict[str, Any], tenant_slug: str = "default") -> tuple[str, Dict[str, Any]]:
     """Build the CTE WHERE clause mirroring CommentRepository.filter_comments().
 
     Returns (cte_sql_fragment, bind_params).
     """
     where_conditions = ["c.has_error = false"]
     params: Dict[str, Any] = {}
+
+    # Tenant isolation — filter via the datasets table (already JOINed in CTE)
+    where_conditions.append("d.tenant_slug = :tenant_slug")
+    params["tenant_slug"] = tenant_slug
 
     datasets = filters.get("datasets")
     if datasets:
@@ -124,7 +128,7 @@ def _build_cte_sql(filters: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
             "c.category_classification->>'category_name' = ANY(:categories))"
             ")"
         )
-        params["categories"] = categories
+        params["categories"] = [c.strip() for c in categories]
 
     products = filters.get("products")
     if products:
@@ -138,7 +142,7 @@ def _build_cte_sql(filters: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
             "c.product_classification->>'product_name' = ANY(:products))"
             ")"
         )
-        params["products"] = products
+        params["products"] = [p.strip() for p in products]
 
     where_clause = " AND ".join(where_conditions)
 
@@ -183,10 +187,10 @@ class AnalyticsSQLTool(Tool):
     }
     output_type = "string"
 
-    def __init__(self, filters: Dict[str, Any], engine=None, **kwargs):
+    def __init__(self, filters: Dict[str, Any], engine=None, tenant_slug: str = "default", **kwargs):
         super().__init__(**kwargs)
         self._filters = filters
-        self._cte_sql, self._cte_params = _build_cte_sql(filters)
+        self._cte_sql, self._cte_params = _build_cte_sql(filters, tenant_slug)
         self._owns_engine = engine is None
         self._engine = engine or create_engine(
             _build_sync_database_url(),

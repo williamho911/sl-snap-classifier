@@ -381,7 +381,8 @@ class TestBuildCteSQL:
         cte_sql, params = _build_cte_sql({})
         assert "WITH filtered_comments AS" in cte_sql
         assert "c.has_error = false" in cte_sql
-        assert params == {}
+        assert "d.tenant_slug = :tenant_slug" in cte_sql
+        assert params == {"tenant_slug": "default"}
 
     def test_datasets_filter(self):
         from core.services.analytics.sql_tool import _build_cte_sql

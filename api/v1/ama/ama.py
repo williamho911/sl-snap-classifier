@@ -159,6 +159,7 @@ async def ask_question(
             chat_id=chat_id,
             message_sequence=message_sequence,
             user_id=user_id,
+            tenant_slug=tenant_slug,
         )
         print(f"[AMA] 🤖 Routed to AMA agent (charts_enabled={charts_enabled})")
 
@@ -345,7 +346,8 @@ async def lookup_uids(
         # Lookup UIDs from PostgreSQL (OpenSearch support can be added later)
         rows_data = await lookup_comments_by_uids(
             uids=request.uids,
-            dataset_name=request.dataset
+            dataset_name=request.dataset,
+            tenant_slug=tenant_slug,
         )
 
         if not rows_data:

@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import List, Optional
 from uuid import UUID
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -33,7 +33,8 @@ class DatasetRepository(BaseRepository[Dataset]):
         identifier: str,
         name: Optional[str] = None,
         description: Optional[str] = None,
-        filter_options: Optional[dict] = None
+        filter_options: Optional[dict] = None,
+        tenant_slug: str = "default",
     ) -> Dataset:
         """Create a new dataset or return existing one by identifier."""
         # Try to find existing dataset
@@ -51,7 +52,8 @@ class DatasetRepository(BaseRepository[Dataset]):
             identifier=identifier,
             name=name or identifier,
             description=description,
-            filter_options=filter_options
+            filter_options=filter_options,
+            tenant_slug=tenant_slug,
         )
 
         self.session.add(dataset)
@@ -60,12 +62,13 @@ class DatasetRepository(BaseRepository[Dataset]):
 
         return dataset
 
-    async def get_filter_options_for_datasets(self, dataset_names: list[str]) -> dict:
-        """Get merged filter_options from multiple datasets by name."""
+    async def get_filter_options_for_datasets(self, dataset_names: list[str], tenant_slug: str = "default") -> dict:
+        """Get merged filter_options from multiple datasets by name, scoped to tenant."""
         query = select(Dataset.filter_options).filter(
             func.lower(Dataset.name).in_([n.lower() for n in dataset_names]),
             Dataset.deleted_at.is_(None),
-            Dataset.filter_options.isnot(None)
+            Dataset.filter_options.isnot(None),
+            Dataset.tenant_slug == tenant_slug,
         )
         result = await self.session.execute(query)
         rows = result.scalars().all()
@@ -85,11 +88,12 @@ class DatasetRepository(BaseRepository[Dataset]):
             'products': sorted(products),
         }
 
-    async def get_all_filter_options(self) -> dict:
-        """Get merged filter_options from all active datasets."""
+    async def get_all_filter_options(self, tenant_slug: str = "default") -> dict:
+        """Get merged filter_options from all active datasets, scoped to tenant."""
         query = select(Dataset.filter_options).filter(
             Dataset.deleted_at.is_(None),
-            Dataset.filter_options.isnot(None)
+            Dataset.filter_options.isnot(None),
+            Dataset.tenant_slug == tenant_slug,
         )
         result = await self.session.execute(query)
         rows = result.scalars().all()
@@ -108,3 +112,12 @@ class DatasetRepository(BaseRepository[Dataset]):
             'categories': sorted(categories),
             'products': sorted(products),
         }
+
+    async def get_all_for_tenant(self, tenant_slug: str = "default", limit: int = 1000) -> List[Dataset]:
+        """Get all active datasets for a specific tenant."""
+        query = select(Dataset).filter(
+            Dataset.deleted_at.is_(None),
+            Dataset.tenant_slug == tenant_slug,
+        ).limit(limit)
+        result = await self.session.execute(query)
+        return list(result.scalars().all())

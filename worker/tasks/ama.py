@@ -415,7 +415,7 @@ def process_rag_with_celery(
             else:
                 print(f"⚡ [CELERY-{request_id}] Using PostgreSQL (OpenSearch disabled)")
                 data_list = loop.run_until_complete(
-                    fetch_comments_from_postgres(filters=filters)
+                    fetch_comments_from_postgres(filters=filters, tenant_slug=tenant_slug or "default")
                 )
         finally:
             loop.close()

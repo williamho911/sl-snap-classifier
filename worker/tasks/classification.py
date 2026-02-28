@@ -638,7 +638,8 @@ def classify_s3_file_task(
                                 dataset_result = await dataset_repository.create_or_get_dataset(
                                     identifier=dataset_identifier,
                                     name=final_dataset_name,
-                                    description=dataset_description
+                                    description=dataset_description,
+                                    tenant_slug=tenant_slug,
                                 )
                                 return dataset_result
                         finally:
@@ -1828,6 +1829,7 @@ def classify_s3_file_task_v2(
                             name=final_dataset_name,
                             description=dataset_description,
                             filter_options=filter_options,
+                            tenant_slug=tenant_slug,
                         )
                 finally:
                     await engine.dispose()

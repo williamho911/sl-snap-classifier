@@ -96,11 +96,11 @@ class AnalyzeCommentsTool(Tool):
     }
     output_type = "string"
 
-    def __init__(self, filters: Dict[str, Any], model_alias: str = "Fast", engine=None, **kwargs):
+    def __init__(self, filters: Dict[str, Any], model_alias: str = "Fast", engine=None, tenant_slug: str = "default", **kwargs):
         super().__init__(**kwargs)
         self._filters = filters
         self._model_alias = model_alias
-        self._cte_sql, self._cte_params = _build_cte_sql(filters)
+        self._cte_sql, self._cte_params = _build_cte_sql(filters, tenant_slug)
         self._owns_engine = engine is None
         self._engine = engine or create_engine(
             _build_sync_database_url(),

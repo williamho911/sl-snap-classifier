@@ -44,6 +44,11 @@ class CommentRepository(BaseRepository[Comment]):
             product_classification = self._parse_json_field(row.get('product_classification'))
             sentiment_classification = self._parse_json_field(row.get('sentiment_classification'))
 
+            # Trim classification name fields to prevent trailing-space mismatches
+            category_classification = self._trim_classification_names(category_classification, 'category_name')
+            product_classification = self._trim_classification_names(product_classification, 'product_name')
+            sentiment_classification = self._trim_classification_names(sentiment_classification, 'main_sentiment')
+
             # Ensure main_sentiment is always populated from sentiment_scores if missing
             sentiment_classification = self._ensure_main_sentiment(sentiment_classification)
 
@@ -273,6 +278,23 @@ class CommentRepository(BaseRepository[Comment]):
             'offset': offset,
             'has_more': (offset + limit) < total_count
         }
+
+    @staticmethod
+    def _trim_classification_names(data, key: str):
+        """Trim whitespace from classification name fields (category_name, product_name, etc.).
+
+        Handles both object ``{"category_name": "CMB "}`` and
+        array ``[{"category_name": "CMB "}]`` formats.
+        """
+        if data is None:
+            return data
+        if isinstance(data, list):
+            for item in data:
+                if isinstance(item, dict) and key in item and isinstance(item[key], str):
+                    item[key] = item[key].strip()
+        elif isinstance(data, dict) and key in data and isinstance(data[key], str):
+            data[key] = data[key].strip()
+        return data
 
     def _parse_json_field(self, value) -> Optional[dict]:
         """Parse JSON field with error handling."""

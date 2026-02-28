@@ -351,6 +351,7 @@ class AnalyticsAgentService:
         history: Optional[List[Dict]] = None,
         answer_styles: Optional[List[str]] = None,
         on_step: Optional[Callable[[str], None]] = None,
+        tenant_slug: str = "default",
     ) -> Dict[str, Any]:
         """Run the analytics agent and return structured results.
 
@@ -361,11 +362,12 @@ class AnalyticsAgentService:
             history: Chat history for context
             answer_styles: User-selected answering styles
             on_step: Callback invoked with status text for each agent step
+            tenant_slug: Tenant identifier for data isolation
 
         Returns:
             Dict with "narrative" (str), "charts" (list), and "uids" (list) keys
         """
-        sql_tool = AnalyticsSQLTool(filters=filters)
+        sql_tool = AnalyticsSQLTool(filters=filters, tenant_slug=tenant_slug)
 
         try:
             instructions = _ANALYTICS_BASE_PROMPT.format(
@@ -527,6 +529,7 @@ class AnalyticsAgentService:
         answer_styles: Optional[List[str]] = None,
         charts_enabled: bool = False,
         on_step: Optional[Callable[[str], None]] = None,
+        tenant_slug: str = "default",
     ) -> Dict[str, Any]:
         """Run the agent with SQL, search, and analysis tools.
 
@@ -538,6 +541,7 @@ class AnalyticsAgentService:
             answer_styles: User-selected answering styles
             charts_enabled: Whether to encourage chart generation
             on_step: Callback invoked with status text for each agent step
+            tenant_slug: Tenant identifier for data isolation
 
         Returns:
             Dict with "narrative" (str), "charts" (list), and "uids" (list) keys
@@ -550,10 +554,10 @@ class AnalyticsAgentService:
             pool_pre_ping=True,
         )
 
-        sql_tool = AnalyticsSQLTool(filters=filters, engine=shared_engine)
-        search_tool = SearchCommentsTool(filters=filters, engine=shared_engine)
+        sql_tool = AnalyticsSQLTool(filters=filters, engine=shared_engine, tenant_slug=tenant_slug)
+        search_tool = SearchCommentsTool(filters=filters, engine=shared_engine, tenant_slug=tenant_slug)
         analyze_tool = AnalyzeCommentsTool(
-            filters=filters, model_alias=model_alias, engine=shared_engine,
+            filters=filters, model_alias=model_alias, engine=shared_engine, tenant_slug=tenant_slug,
         )
 
         try:

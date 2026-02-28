@@ -100,6 +100,8 @@ def process_ama_agent(
     chat_id: Optional[str] = None,
     message_sequence: Optional[int] = None,
     user_id: Optional[str] = None,
+    # Tenant isolation
+    tenant_slug: str = "default",
 ):
     """
     Celery task that runs the AMA agent to answer questions using
@@ -119,7 +121,7 @@ def process_ama_agent(
     filters = filters or {}
     history = history or []
 
-    print(f"🤖 [AMA-AGENT-{request_id}] Starting for query {query_id}")
+    print(f"🤖 [AMA-AGENT-{request_id}] Starting for query {query_id} (tenant: {tenant_slug})")
     print(f"🤖 [AMA-AGENT-{request_id}] Question: {question}")
     print(f"🤖 [AMA-AGENT-{request_id}] Model: {model}, Charts: {charts_enabled}, Filters: {list(filters.keys())}")
 
@@ -262,6 +264,7 @@ def process_ama_agent(
                 answer_styles=answer_styles,
                 charts_enabled=charts_enabled,
                 on_step=on_step,
+                tenant_slug=tenant_slug,
             )
 
             agent_narrative = result.get("narrative", "")

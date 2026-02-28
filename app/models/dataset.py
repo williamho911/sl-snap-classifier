@@ -1,7 +1,7 @@
 from uuid import uuid4
 from datetime import datetime
 
-from sqlalchemy import Column, String, DateTime, Text, JSON
+from sqlalchemy import Column, Index, String, DateTime, Text, JSON
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
 
@@ -17,8 +17,9 @@ class Dataset(Base, TimestampMixin):
     name = Column(String(255), nullable=False)
     description = Column(Text, nullable=True)
     filter_options = Column(JSON, nullable=True)
+    tenant_slug = Column(String(255), nullable=False, default="default", server_default="default", index=True)
     deleted_at = Column(DateTime, nullable=True)
-    
+
     # Relationship to comments
     comments = relationship("Comment", back_populates="dataset", lazy="dynamic")
 

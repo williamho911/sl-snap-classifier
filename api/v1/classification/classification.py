@@ -413,22 +413,23 @@ async def queue_s3_classification(
             )
 
         # Build filter_options from template config names if provided
+        # Trim whitespace to prevent trailing-space mismatches in filters
         filter_options = None
         if sentiment_options or category_options or product_options:
             filter_options = {}
             if sentiment_options:
                 try:
-                    filter_options['sentiments'] = json.loads(sentiment_options)
+                    filter_options['sentiments'] = [s.strip() for s in json.loads(sentiment_options)]
                 except json.JSONDecodeError:
                     pass
             if category_options:
                 try:
-                    filter_options['categories'] = json.loads(category_options)
+                    filter_options['categories'] = [c.strip() for c in json.loads(category_options)]
                 except json.JSONDecodeError:
                     pass
             if product_options:
                 try:
-                    filter_options['products'] = json.loads(product_options)
+                    filter_options['products'] = [p.strip() for p in json.loads(product_options)]
                 except json.JSONDecodeError:
                     pass
 

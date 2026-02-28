@@ -56,9 +56,9 @@ async def get_filter_options(
     try:
         # Get sentiments/categories/products from classifier template config stored on datasets
         if datasets:
-            template_options = await dataset_repository.get_filter_options_for_datasets(datasets)
+            template_options = await dataset_repository.get_filter_options_for_datasets(datasets, tenant_slug=tenant_slug)
         else:
-            template_options = await dataset_repository.get_all_filter_options()
+            template_options = await dataset_repository.get_all_filter_options(tenant_slug=tenant_slug)
 
         # Get brands and dataset list from data (not part of template config)
         brands = []
@@ -82,11 +82,11 @@ async def get_filter_options(
 
         # Fallback to PostgreSQL for brands/datasets if OpenSearch didn't provide them
         if not brands or not dataset_names:
-            print(f"🔍 [FILTERS] Using PostgreSQL for brands/datasets")
+            print(f"🔍 [FILTERS] Using PostgreSQL for brands/datasets (tenant: {tenant_slug})")
             filter_data = await comment_repository.get_all_filter_options()
             brands = brands or filter_data.get('brands', [])
             if not dataset_names:
-                all_datasets = await dataset_repository.get_all(skip=0, limit=1000)
+                all_datasets = await dataset_repository.get_all_for_tenant(tenant_slug=tenant_slug)
                 dataset_names = sorted([d.name for d in all_datasets if d.name])
 
         # Use template config for sentiments/categories/products, fall back to data if not available
