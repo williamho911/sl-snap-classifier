@@ -251,12 +251,16 @@ class Config(BaseConfig):
                 "OPENAI_API_KEY, or ANTHROPIC_API_KEY in your .env file."
             )
 
+    # Rate Limit Handling
+    RATE_LIMIT_COOLDOWN_SECONDS: int = 120  # Cooldown when Gemini rate limit hit
+    RATE_LIMIT_MAX_RETRIES: int = 10         # Max cooldown retries per batch before skipping
+
     # Gemini Batch API
-    GEMINI_BATCH_API_ENABLED: bool = True
-    GEMINI_BATCH_THRESHOLD_ROWS: int = 10000
+    GEMINI_BATCH_API_ENABLED: bool = False
+    GEMINI_BATCH_THRESHOLD_ROWS: int = 100000
     # Hard limit for real-time processing — files above this must use the Batch API.
     # Prevents Celery task timeout (2h) for datasets too large for real-time.
-    REALTIME_MAX_ROWS: int = 10000
+    REALTIME_MAX_ROWS: int = 100000
     # GEMINI_BATCH_POLL_INTERVAL: int = 1800  # seconds (30 minutes)
     GEMINI_BATCH_POLL_INTERVAL: int = 30  # seconds
     GEMINI_BATCH_MAX_POLL_HOURS: int = 48
