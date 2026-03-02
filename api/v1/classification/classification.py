@@ -817,7 +817,7 @@ async def cancel_job(job_id: str):
                 socket_timeout=5,
                 **ssl_config,
             )
-            r.set(f"cancelled:classification:{job_id}", "true", ex=1200)
+            r.set(f"cancelled:classification:{job_id}", "true", ex=86400)  # 24h — outlives any task
             logger.info(f"Set cancellation flag for classification job: {job_id}")
         except Exception as redis_err:
             logger.warning(f"Failed to set Redis cancellation flag: {redis_err}")
