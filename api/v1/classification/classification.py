@@ -546,6 +546,21 @@ async def get_job_status(job_id: str):
                         "error": db_job.error_message,
                         "progress": -1
                     })
+                elif db_job.status == 'REVOKED':
+                    response.update({
+                        "message": "Job cancelled by user",
+                        "error": db_job.error_message,
+                        "progress": -1,
+                        "progress_details": {
+                            "total_rows": db_job.total_rows,
+                            "processed_rows": db_job.processed_rows,
+                            "progress_percentage": db_job.progress_percentage,
+                        },
+                        "statistics": {
+                            "total_saved_comments": db_job.total_saved_comments,
+                            "total_batches_processed": db_job.current_batch,
+                        }
+                    })
                 else:
                     response.update({
                         "message": f"Job status: {db_job.status}"
@@ -761,6 +776,9 @@ async def cancel_job(job_id: str):
     """
     Cancel a running or pending classification job.
 
+    Sets a Redis cancellation flag so the task can exit gracefully
+    between batches, then updates the DB status to REVOKED.
+
     Args:
         job_id: Celery task ID
 
@@ -774,15 +792,54 @@ async def cancel_job(job_id: str):
         # Get task result
         task_result = AsyncResult(job_id, app=classify_s3_file_task_v2.app)
 
-        if task_result.status in ['SUCCESS', 'FAILURE']:
+        if task_result.status in ['SUCCESS', 'FAILURE', 'REVOKED']:
             return {
                 "job_id": job_id,
                 "message": f"Job already completed with status: {task_result.status}",
                 "cancelled": False
             }
 
-        # Revoke/cancel the task
-        task_result.revoke(terminate=True)
+        # 1. Set Redis cancellation flag (task checks this between batches)
+        try:
+            import redis as redis_lib
+            from core.config import config
+
+            ssl_config = {}
+            if config.redis_tls_enabled:
+                ssl_config = {
+                    'ssl_cert_reqs': None,
+                    'ssl_check_hostname': False,
+                    'ssl_ca_certs': None,
+                }
+            r = redis_lib.from_url(
+                config.redis_url,
+                socket_connect_timeout=5,
+                socket_timeout=5,
+                **ssl_config,
+            )
+            r.set(f"cancelled:classification:{job_id}", "true", ex=1200)
+            logger.info(f"Set cancellation flag for classification job: {job_id}")
+        except Exception as redis_err:
+            logger.warning(f"Failed to set Redis cancellation flag: {redis_err}")
+
+        # 2. Update DB status to REVOKED
+        try:
+            from app.repositories.classification_job import ClassificationJobRepository
+            from app.models.classification_job import ClassificationJob
+
+            async for session in get_session():
+                job_repo = ClassificationJobRepository(ClassificationJob, session)
+                await job_repo.update_status(
+                    job_id,
+                    status="REVOKED",
+                    error_message="Cancellation requested by user",
+                )
+                break
+        except Exception as db_err:
+            logger.warning(f"Failed to update job DB status on cancel: {db_err}")
+
+        # Note: we do NOT call task_result.revoke() — the Redis flag is
+        # sufficient and avoids corrupting the Celery result backend state.
 
         return {
             "job_id": job_id,

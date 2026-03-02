@@ -12,7 +12,7 @@ import os
 import threading
 import time
 from datetime import datetime
-from typing import Dict, Optional
+from typing import Callable, Dict, Optional
 
 import concurrent.futures
 import pandas as pd
@@ -21,6 +21,11 @@ from core.config import config
 from core.services.litellm_client import llm_completion
 
 logger = logging.getLogger(__name__)
+
+
+class ClassificationCancelledError(Exception):
+    """Raised when a classification is cancelled mid-flight."""
+    pass
 
 
 class GeminiClient:
@@ -232,6 +237,7 @@ class GeminiClient:
         classifications: dict,
         llm_batch_size: int = 25,
         max_uid_retries: int = 2,
+        is_cancelled: Optional[Callable[[], bool]] = None,
     ) -> pd.DataFrame:
         """Classify all rows using all classification types with maximum parallelism.
 
@@ -280,6 +286,8 @@ class GeminiClient:
             full_prompt = f"{prompt}\n\n<data>\n{data_text}\n</data>"
             prompt_kb = len(full_prompt.encode()) / 1024
             for attempt in range(3):
+                if is_cancelled and is_cancelled():
+                    raise ClassificationCancelledError("Classification cancelled")
                 try:
                     t0 = time.time()
                     response_text = llm_completion(
@@ -370,23 +378,42 @@ class GeminiClient:
                 f"{total_tasks} tasks, {max_workers} threads"
             )
             t_parallel_start = time.time()
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+            cancelled_mid_flight = False
+            try:
                 futures = {
                     executor.submit(_call_gemini, name, prompt, chunk): (name, idx)
                     for name, prompt in active.items()
                     for idx, chunk in enumerate(chunks)
                 }
                 for future in concurrent.futures.as_completed(futures):
+                    # Check cancellation as each future completes
+                    if is_cancelled and is_cancelled():
+                        cancelled_mid_flight = True
+                        break
+
                     name, idx = futures[future]
                     try:
                         for item in future.result():
                             uid = str(item.get('uid', ''))
                             if uid and uid not in collected[name]:
                                 collected[name][uid] = json.dumps(item)
+                    except ClassificationCancelledError:
+                        cancelled_mid_flight = True
+                        break
                     except Exception as e:
                         logger.error(
                             f"[classify_dataframe] '{name}' chunk {idx} failed: {e}"
                         )
+            finally:
+                # wait=False so we don't block on in-flight API calls;
+                # cancel_futures=True to drop any queued-but-not-started work.
+                executor.shutdown(wait=False, cancel_futures=True)
+
+            if cancelled_mid_flight:
+                logger.info("[classify_dataframe] Cancelled — abandoning in-flight threads")
+                raise ClassificationCancelledError("Classification cancelled")
+
             logger.info(
                 f"[classify_dataframe] [{label}] parallel wall-time: "
                 f"{time.time() - t_parallel_start:.1f}s"
@@ -417,6 +444,8 @@ class GeminiClient:
 
         # Retry passes for any missing UIDs
         for retry in range(max_uid_retries):
+            if is_cancelled and is_cancelled():
+                raise ClassificationCancelledError("Classification cancelled")
             # Find types that are still missing UIDs
             needs_retry = {
                 name: expected_uids - set(collected[name].keys())
