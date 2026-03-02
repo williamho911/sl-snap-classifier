@@ -8,6 +8,7 @@ import pandas as pd
 import redis as redis_lib
 from typing import Optional, Dict, Any
 from celery import current_task
+import time
 import traceback
 import logging
 import asyncio
@@ -15,8 +16,9 @@ import asyncio
 from celery.exceptions import SoftTimeLimitExceeded
 from worker import celery_app
 from core.services.s3_client import S3Client
-from core.services.gemini_client import GeminiClient
+from core.services.gemini_client import GeminiClient, ClassificationCancelledError
 from core.services.gemini_batch_service import GeminiBatchService
+from core.services.llm_utils import is_rate_limit_error
 from core.config import config
 from app.repositories.comment import CommentRepository
 from app.repositories.dataset import DatasetRepository
@@ -1624,6 +1626,31 @@ async def _mark_failed_v2(celery_task_id: str, error_message: str):
         await engine.dispose()
 
 
+def _is_classification_cancelled(celery_task_id: str) -> bool:
+    """Check if a classification task has been cancelled via Redis flag."""
+    try:
+        r = _get_redis_client()
+        return r.get(f"cancelled:classification:{celery_task_id}") == b"true"
+    except Exception as e:
+        logger.warning(f"[V2] Redis cancellation check failed: {e}")
+        return False
+
+
+async def _mark_job_cancelled_v2(celery_task_id: str, summary: str):
+    """Mark a classification job as REVOKED with a cancellation summary."""
+    engine, factory = _create_db_session_v2()
+    try:
+        async with factory() as session:
+            repo = ClassificationJobRepository(ClassificationJob, session)
+            return await repo.update_status(
+                celery_task_id,
+                status="REVOKED",
+                error_message=summary,
+            )
+    finally:
+        await engine.dispose()
+
+
 async def _update_job_batch_info_v2(celery_task_id: str, batch_job_names_json: str):
     engine, factory = _create_db_session_v2()
     try:
@@ -1692,6 +1719,35 @@ def _save_batch_to_db_v2(
             logger.warning(f"[V2] OpenSearch indexing error: {os_err}")
 
     return saved_comments
+
+
+def _batch_already_saved(dataset_id, start_row: int, end_row: int, tenant_slug: str = "") -> bool:
+    """Check if a batch of rows is already saved in the database (dedup on restart)."""
+    from uuid import UUID
+    from sqlalchemy import select, func
+
+    if dataset_id and isinstance(dataset_id, str):
+        dataset_id = UUID(dataset_id)
+
+    expected_count = end_row - start_row
+
+    async def _check():
+        engine, factory = _create_db_session_v2()
+        try:
+            async with factory() as session:
+                result = await session.execute(
+                    select(func.count()).select_from(Comment).where(
+                        Comment.dataset_id == dataset_id,
+                        Comment.row_number >= start_row,
+                        Comment.row_number < end_row,
+                    )
+                )
+                count = result.scalar()
+                return count >= expected_count
+        finally:
+            await engine.dispose()
+
+    return _run_async_v2(_check())
 
 
 def _merge_batch_results_v2(
@@ -1878,6 +1934,25 @@ def classify_s3_file_task_v2(
             for standardised, info in _iterate_s3_batches_v2(
                 s3_file_key, batch_size, column_mapping,
             ):
+                # --- Cancellation check ---
+                if _is_classification_cancelled(celery_task_id):
+                    cancel_msg = (
+                        f"Cancelled by user during batch submission at batch {info['batch_number']}. "
+                        f"Submitted {processed_rows}/{total_rows} rows."
+                    )
+                    logger.info(f"[V2 BATCH] {cancel_msg}")
+                    try:
+                        _run_async_v2(_mark_job_cancelled_v2(celery_task_id, cancel_msg))
+                    except Exception:
+                        pass
+                    return {
+                        'status': 'CANCELLED',
+                        'message': cancel_msg,
+                        'total_rows': total_rows,
+                        'total_processed_rows': processed_rows,
+                        'is_batch_mode': True,
+                    }
+
                 # Submit this batch's classification jobs
                 job_names = batch_service.submit_classification_batch_jobs(
                     standardised, classifications_to_run,
@@ -1993,6 +2068,26 @@ def classify_s3_file_task_v2(
                 batch_num = info['batch_number']
                 all_brands.update(info.get('brands', set()))
 
+                # --- Cancellation check ---
+                if _is_classification_cancelled(celery_task_id):
+                    cancel_msg = (
+                        f"Cancelled by user at batch {batch_num}. "
+                        f"Processed {total_processed}/{total_rows} rows, "
+                        f"saved {total_saved} comments."
+                    )
+                    logger.info(f"[V2 RT] {cancel_msg}")
+                    try:
+                        _run_async_v2(_mark_job_cancelled_v2(celery_task_id, cancel_msg))
+                    except Exception:
+                        pass
+                    return {
+                        'status': 'CANCELLED',
+                        'message': cancel_msg,
+                        'total_rows': total_rows,
+                        'total_processed_rows': total_processed,
+                        'total_saved_comments': total_saved,
+                    }
+
                 current_task.update_state(
                     state='PROGRESS',
                     meta={
@@ -2003,15 +2098,75 @@ def classify_s3_file_task_v2(
                     },
                 )
 
-                # Classify
-                try:
-                    results_df = gemini_client.classify_dataframe(
-                        df=standardised,
-                        classifications=classifications_to_run,
-                    )
-                except Exception as classify_err:
-                    logger.error(f"[V2 RT] Classification failed for batch {batch_num}, skipping: {classify_err}")
-                    logger.error(traceback.format_exc())
+                # Dedup: skip batches already persisted (e.g. task restarted mid-way)
+                if save_to_database and dataset:
+                    start_row = info.get('start_row', 1)
+                    end_row = start_row + len(standardised)
+                    try:
+                        if _batch_already_saved(dataset.id, start_row, end_row, tenant_slug):
+                            logger.info(f"[V2 RT] Batch {batch_num} (rows {start_row}-{end_row}) already saved, skipping")
+                            total_processed += len(standardised)
+                            total_saved += len(standardised)
+                            del standardised
+                            continue
+                    except Exception as dedup_err:
+                        logger.warning(f"[V2 RT] Dedup check failed for batch {batch_num}, proceeding: {dedup_err}")
+
+                # Classify with rate-limit cooldown retry
+                results_df = None
+                cancel_check = lambda: _is_classification_cancelled(celery_task_id)
+                for rate_limit_retry in range(config.RATE_LIMIT_MAX_RETRIES):
+                    try:
+                        results_df = gemini_client.classify_dataframe(
+                            df=standardised,
+                            classifications=classifications_to_run,
+                            is_cancelled=cancel_check,
+                        )
+                        break
+                    except ClassificationCancelledError:
+                        cancel_msg = (
+                            f"Cancelled by user during batch {batch_num} processing. "
+                            f"Processed {total_processed}/{total_rows} rows, "
+                            f"saved {total_saved} comments."
+                        )
+                        logger.info(f"[V2 RT] {cancel_msg}")
+                        try:
+                            _run_async_v2(_mark_job_cancelled_v2(celery_task_id, cancel_msg))
+                        except Exception:
+                            pass
+                        return {
+                            'status': 'CANCELLED',
+                            'message': cancel_msg,
+                            'total_rows': total_rows,
+                            'total_processed_rows': total_processed,
+                            'total_saved_comments': total_saved,
+                        }
+                    except Exception as classify_err:
+                        if is_rate_limit_error(classify_err) and rate_limit_retry < config.RATE_LIMIT_MAX_RETRIES - 1:
+                            cooldown = config.RATE_LIMIT_COOLDOWN_SECONDS
+                            logger.warning(
+                                f"[V2 RT] Rate limit on batch {batch_num} "
+                                f"(attempt {rate_limit_retry + 1}/{config.RATE_LIMIT_MAX_RETRIES}), "
+                                f"cooldown {cooldown}s..."
+                            )
+                            current_task.update_state(
+                                state='PROGRESS',
+                                meta={
+                                    'current': batch_num,
+                                    'total_rows': total_rows,
+                                    'total_processed_rows': total_processed,
+                                    'status': f'Rate limited — cooling down {cooldown}s (attempt {rate_limit_retry + 1})...',
+                                },
+                            )
+                            time.sleep(cooldown)
+                            continue
+                        else:
+                            logger.error(f"[V2 RT] Classification failed for batch {batch_num}, skipping: {classify_err}")
+                            logger.error(traceback.format_exc())
+                            break
+
+                if results_df is None:
+                    del standardised
                     continue
 
                 total_processed += len(results_df)
