@@ -103,7 +103,7 @@ class GeminiBatchService:
                 "contents": [{"parts": [{"text": full_prompt}], "role": "user"}],
                 "config": {
                     "response_mime_type": "application/json",
-                    "temperature": 0.6,
+                    "temperature": 0.1,
                 },
             })
         return requests
