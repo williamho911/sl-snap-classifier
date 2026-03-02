@@ -1750,6 +1750,60 @@ def _batch_already_saved(dataset_id, start_row: int, end_row: int, tenant_slug: 
     return _run_async_v2(_check())
 
 
+def _ensure_batch_opensearch_indexed(
+    dataset_id, start_row: int, end_row: int, dataset_name: str, tenant_slug: str,
+):
+    """Re-index a previously saved batch to OpenSearch (dedup recovery).
+
+    Queries comments from Postgres for the given row range and indexes
+    them to OpenSearch. No-op if OpenSearch is disabled.
+    """
+    if not config.OPENSEARCH_ENABLED:
+        return
+
+    from uuid import UUID
+    from sqlalchemy import select
+
+    if dataset_id and isinstance(dataset_id, str):
+        dataset_id = UUID(dataset_id)
+
+    async def _fetch():
+        engine, factory = _create_db_session_v2()
+        try:
+            async with factory() as session:
+                result = await session.execute(
+                    select(Comment).where(
+                        Comment.dataset_id == dataset_id,
+                        Comment.row_number >= start_row,
+                        Comment.row_number < end_row,
+                    )
+                )
+                return result.scalars().all()
+        finally:
+            await engine.dispose()
+
+    comments = _run_async_v2(_fetch())
+    if not comments:
+        return
+
+    from core.services.opensearch_service import get_opensearch_service
+    os_service = get_opensearch_service()
+    os_service.create_index(tenant_slug)
+
+    os_docs = [
+        os_service.transform_comment_for_indexing(
+            c.__dict__, dataset_name=dataset_name, tenant_slug=tenant_slug,
+        )
+        for c in comments
+    ]
+    if os_docs:
+        os_result = os_service.bulk_index(tenant_slug, os_docs)
+        logger.info(
+            f"[V2] OpenSearch reindex (dedup): {os_result['success']} docs, "
+            f"{os_result['errors']} errors"
+        )
+
+
 def _merge_batch_results_v2(
     batch_df: pd.DataFrame,
     all_results: Dict[str, Dict[str, dict]],
@@ -2104,9 +2158,16 @@ def classify_s3_file_task_v2(
                     end_row = start_row + len(standardised)
                     try:
                         if _batch_already_saved(dataset.id, start_row, end_row, tenant_slug):
-                            logger.info(f"[V2 RT] Batch {batch_num} (rows {start_row}-{end_row}) already saved, skipping")
+                            logger.info(f"[V2 RT] Batch {batch_num} (rows {start_row}-{end_row}) already saved, skipping DB insert")
                             total_processed += len(standardised)
                             total_saved += len(standardised)
+                            try:
+                                _ensure_batch_opensearch_indexed(
+                                    dataset.id, start_row, end_row,
+                                    final_dataset_name, tenant_slug,
+                                )
+                            except Exception as os_err:
+                                logger.warning(f"[V2 RT] OpenSearch reindex for dedup batch {batch_num}: {os_err}")
                             del standardised
                             continue
                     except Exception as dedup_err:
@@ -2308,6 +2369,23 @@ def poll_batch_classification_v2(
     try:
         batch_job_names = json.loads(batch_job_names_json)
         batch_service = GeminiBatchService()
+
+        # --- Cancellation check ---
+        if _is_classification_cancelled(celery_task_id):
+            logger.info(f"[V2 POLL] Cancelled by user, stopping polling")
+            try:
+                batch_service.cancel_all_batch_jobs(batch_job_names)
+            except Exception as cancel_err:
+                logger.warning(f"[V2 POLL] Cancel batch jobs error: {cancel_err}")
+            try:
+                _run_async_v2(_mark_job_cancelled_v2(
+                    celery_task_id,
+                    "Cancelled by user during batch polling.",
+                ))
+            except Exception:
+                pass
+            _cleanup_context_v2(celery_task_id)
+            return {"status": "CANCELLED", "message": "Cancelled by user during batch polling"}
 
         # --- Load lightweight context from Redis ---
         ctx = _load_context_v2(celery_task_id)
