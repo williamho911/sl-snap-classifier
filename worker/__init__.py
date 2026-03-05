@@ -1,4 +1,11 @@
 import os
+import faulthandler
+import sys
+
+# Enable faulthandler to print Python traceback on SIGSEGV/SIGBUS/SIGFPE.
+# This writes to stderr which supervisord captures.
+faulthandler.enable(file=sys.stderr, all_threads=True)
+
 from celery import Celery
 
 from core.config import config
