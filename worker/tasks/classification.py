@@ -556,7 +556,23 @@ def classify_s3_file_task(
             state='PROGRESS',
             meta={'current': 0, 'total': 0, 'status': 'Starting batch processing...'}
         )
-        
+
+        # Create DB engine ONCE before the batch loop and reuse a single event
+        # loop.  Previously, each batch called asyncio.run() which creates and
+        # destroys an event loop + asyncpg engine.  After ~10 iterations the
+        # asyncpg C extension's cleanup corrupted memory → SIGSEGV.
+        import asyncio
+        from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
+        from sqlalchemy.orm import sessionmaker as sa_sessionmaker
+
+        _db_engine = create_async_engine(
+            config.database_url, echo=False, pool_size=5, pool_recycle=3600
+        ) if save_to_database else None
+        _db_session_factory = sa_sessionmaker(
+            _db_engine, class_=AsyncSession, expire_on_commit=False
+        ) if _db_engine else None
+        _loop = asyncio.new_event_loop()
+
         # Process file in batches
         batch_generator = s3_client.stream_excel_in_batches(s3_file_key, batch_size)
         for batch_df in batch_generator:
@@ -829,38 +845,25 @@ def classify_s3_file_task(
             total_processed_rows += len(batch_results)
 
             # Save batch results to database if requested
-            if save_to_database and len(batch_results) > 0:
+            if save_to_database and len(batch_results) > 0 and _db_session_factory:
                 try:
-                    # Create database session properly for Celery worker
-                    from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
-                    from sqlalchemy.orm import sessionmaker
-
-                    # Create engine and session for this worker
-                    engine = create_async_engine(config.database_url, echo=False)
-                    async_session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-
                     # Calculate start row number (add 1 to convert from 0-based index)
                     batch_start_row = batch_info.get('start_row', 0) + 1
 
                     async def save_batch_to_db():
-                        try:
-                            async with async_session() as session:
-                                comment_repository = CommentRepository(Comment, session)
-                                dataset_id = dataset.id if dataset else None
-                                saved_comments = await comment_repository.create_from_dataframe_batch(
-                                    batch_results,
-                                    dataset_id=dataset_id,
-                                    session=session,
-                                    start_row_number=batch_start_row
-                                )
-                                return saved_comments
-                        finally:
-                            # Always dispose engine, even on error
-                            await engine.dispose()
+                        async with _db_session_factory() as session:
+                            comment_repository = CommentRepository(Comment, session)
+                            dataset_id = dataset.id if dataset else None
+                            saved_comments = await comment_repository.create_from_dataframe_batch(
+                                batch_results,
+                                dataset_id=dataset_id,
+                                session=session,
+                                start_row_number=batch_start_row
+                            )
+                            return saved_comments
 
-                    # Run the async function
-                    import asyncio
-                    saved_comments = asyncio.run(save_batch_to_db())
+                    # Reuse the same event loop — no create/destroy cycle
+                    saved_comments = _loop.run_until_complete(save_batch_to_db())
                     total_saved_comments += len(saved_comments)
                     _mem_mb = _resource.getrusage(_resource.RUSAGE_SELF).ru_maxrss / 1024
                     logger.info(
@@ -948,28 +951,29 @@ def classify_s3_file_task(
 
         # Get validation summary if we saved to database and have a dataset
         validation_summary = None
-        if save_to_database and dataset:
+        if save_to_database and dataset and _db_session_factory:
             try:
-                from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
-                from sqlalchemy.orm import sessionmaker
-
-                engine = create_async_engine(config.database_url, echo=False)
-                async_session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-
                 async def get_validation_summary():
-                    try:
-                        async with async_session() as session:
-                            comment_repository = CommentRepository(Comment, session)
-                            summary = await comment_repository.get_validation_summary(dataset.id)
-                            return summary
-                    finally:
-                        await engine.dispose()
+                    async with _db_session_factory() as session:
+                        comment_repository = CommentRepository(Comment, session)
+                        summary = await comment_repository.get_validation_summary(dataset.id)
+                        return summary
 
-                import asyncio
-                validation_summary = asyncio.run(get_validation_summary())
+                validation_summary = _loop.run_until_complete(get_validation_summary())
                 logger.info(f"Validation summary: {validation_summary}")
             except Exception as validation_error:
                 logger.warning(f"Failed to get validation summary: {str(validation_error)}")
+
+        # Clean up the shared DB engine and event loop
+        if _db_engine:
+            try:
+                _loop.run_until_complete(_db_engine.dispose())
+            except Exception:
+                pass
+        try:
+            _loop.close()
+        except Exception:
+            pass
 
         # Final success state
         result = {
