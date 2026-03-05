@@ -808,7 +808,13 @@ def classify_s3_file_task(
                 country
             )
             
-            logger.info(f"Running AI classification pipeline for batch {batch_count}...")
+            import threading as _threading
+            import resource as _resource
+            _mem_mb = _resource.getrusage(_resource.RUSAGE_SELF).ru_maxrss / 1024  # RSS in MB (Linux)
+            logger.info(
+                f"Running AI classification pipeline for batch {batch_count}... "
+                f"(threads={_threading.active_count()}, rss={_mem_mb:.0f}MB)"
+            )
             try:
                 batch_results = gemini_client.classify_dataframe(
                     df=standardized_batch,
@@ -856,7 +862,11 @@ def classify_s3_file_task(
                     import asyncio
                     saved_comments = asyncio.run(save_batch_to_db())
                     total_saved_comments += len(saved_comments)
-                    logger.info(f"Saved batch {batch_count} to database: {len(saved_comments)} comments")
+                    _mem_mb = _resource.getrusage(_resource.RUSAGE_SELF).ru_maxrss / 1024
+                    logger.info(
+                        f"Saved batch {batch_count} to database: {len(saved_comments)} comments "
+                        f"(threads={_threading.active_count()}, rss={_mem_mb:.0f}MB)"
+                    )
 
                     # Dual-write to OpenSearch if enabled
                     if config.OPENSEARCH_ENABLED and saved_comments:
