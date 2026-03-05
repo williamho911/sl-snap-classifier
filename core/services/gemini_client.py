@@ -560,11 +560,53 @@ class GeminiClient:
         ]
         """
 
+        analysis_rules = (
+            "\n\nPlease follow these rules strictly:\n"
+            "- Analyze the `comment_message` column first, and use `original_post_title` as supporting context.\n"
+            "- If `comment_message` is blank, analyze the `original_post_title` column only.\n"
+            f"- Assume all mentions refer to {brand_name}.\n"
+            "- For each field, verify the value against the names or values provided in the definitions above.\n"
+            "- Strictly adhere to any CRITICAL EXCLUSIONS listed in each definition. If a definition says "
+            "to exclude certain topics, you must not assign that label to posts matching the exclusion criteria.\n"
+            "- When a post could fit multiple categories, check the exclusion criteria of each candidate. "
+            "If an exclusion explicitly redirects to another category (e.g., \"belongs to X\"), assign that "
+            "redirected category instead.\n"
+            "- Consider potential sarcasm, irony, and nuanced expressions in social media content. "
+            "Classify based on the underlying intent, not surface-level keywords."
+        )
+
+        gans_method = (
+            "\n\nUse the following method to ensure accurate classifications:\n"
+            "1. Categorizer: Analyze the content and assign initial labels based on the definitions provided. "
+            "Before assigning a label, check the CRITICAL EXCLUSIONS for that category — if the post matches "
+            "any exclusion criteria, do not assign that label.\n"
+            "2. Checker: Review the initial decisions. Challenge assigned labels by cross-referencing against "
+            "the exclusion criteria of each assigned category. Identify potential misclassifications where "
+            "exclusion rules were overlooked or where a post better fits a different category.\n"
+            "3. Refinement: Consider the Checker's challenges. Reinforce or adjust the labels if necessary, "
+            "providing reasoning for any changes. Double-check compliance with all exclusion guidelines.\n"
+            "4. Final Decision: Present the final labels, incorporating insights from both the Categorizer "
+            "and Checker processes."
+        )
+
+        sentiment_rules = (
+            "\n\nPlease follow these rules strictly:\n"
+            "- Analyze the `comment_message` column first, and use `original_post_title` as supporting context.\n"
+            "- If `comment_message` is blank, analyze the `original_post_title` column only.\n"
+            f"- Assume all mentions refer to {brand_name}.\n"
+            "- Pay close attention to sarcasm, irony, and mocking language — these should be classified "
+            "based on the underlying sentiment, not the surface-level wording.\n"
+            "- When a post contains mixed sentiments, classify based on the dominant overall tone "
+            "toward the brand.\n"
+            "- Verify your initial sentiment assessment before finalizing — consider whether the tone "
+            "is genuinely positive/negative or if it could be misread due to cultural context or nuanced expressions."
+        )
+
         classifications_to_run = {
             "chunk": chunk_prompt,
-            "sentiment": sentiment_prompt,
-            "category": category_prompt.replace('{brand_name}', brand_name),
-            "product": product_prompt.replace('{brand_name}', brand_name),
+            "sentiment": sentiment_prompt + sentiment_rules,
+            "category": category_prompt.replace('{brand_name}', brand_name) + analysis_rules,
+            "product": product_prompt.replace('{brand_name}', brand_name) + analysis_rules + gans_method,
         }
 
         return classifications_to_run
