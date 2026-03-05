@@ -120,39 +120,40 @@ class S3Client:
                 sheet_name = excel_file.sheet_names[0]  # Use first sheet
                 logger.info(f"No sheet specified, using first sheet: {sheet_name}")
             
-            # Read Excel file metadata to get total rows
-            total_rows = self._get_excel_row_count(temp_file_path, sheet_name)
+            # Read the entire Excel file ONCE into memory then slice batches.
+            # Previously, pd.read_excel() was called per batch inside the loop.
+            # pandas' _infer_types C extension (numpy) is not thread-safe and
+            # caused SIGSEGV when other ThreadPoolExecutor threads existed in
+            # the process.  Reading once avoids repeated C-level type inference.
+            full_df = pd.read_excel(
+                temp_file_path,
+                engine='openpyxl',
+                sheet_name=sheet_name,
+            )
+
+            # Handle case where sheet_name=None returns a dict of DataFrames
+            if isinstance(full_df, dict):
+                first_sheet_name = list(full_df.keys())[0]
+                full_df = full_df[first_sheet_name]
+                logger.info(f"Multiple sheets detected, using first sheet: {first_sheet_name}")
+
+            total_rows = len(full_df)
             logger.info(f"Excel file has {total_rows} total rows, processing in batches of {batch_size}")
-            
-            # Process file in batches
+
+            # Slice in-memory DataFrame into batches
             batch_number = 0
             for start_row in range(0, total_rows, batch_size):
                 end_row = min(start_row + batch_size, total_rows)
-                rows_to_read = end_row - start_row
-                
-                # Read specific range of rows
-                batch_df = pd.read_excel(
-                    temp_file_path,
-                    engine='openpyxl',
-                    sheet_name=sheet_name,
-                    skiprows=range(1, start_row + 1) if start_row > 0 else None,
-                    nrows=rows_to_read
-                )
-                
-                # Handle case where sheet_name=None returns a dict of DataFrames
-                if isinstance(batch_df, dict):
-                    # Get the first sheet's DataFrame
-                    first_sheet_name = list(batch_df.keys())[0]
-                    batch_df = batch_df[first_sheet_name]
-                    logger.info(f"Multiple sheets detected, using first sheet: {first_sheet_name}")
-                
+
+                batch_df = full_df.iloc[start_row:end_row].copy()
+
                 if batch_df.empty:
                     logger.warning(f"Batch {batch_number} is empty, stopping iteration")
                     break
-                
+
                 batch_number += 1
                 logger.info(f"Yielding batch {batch_number}: rows {start_row + 1} to {end_row}")
-                
+
                 # Add batch metadata using attrs (safer than direct attribute assignment)
                 batch_df.attrs['batch_info'] = {
                     'batch_number': batch_number,
@@ -161,7 +162,7 @@ class S3Client:
                     'total_rows': total_rows,
                     'is_last_batch': end_row >= total_rows
                 }
-                
+
                 yield batch_df
                 
         except Exception as e:
