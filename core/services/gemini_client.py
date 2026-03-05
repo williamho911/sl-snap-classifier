@@ -378,6 +378,8 @@ class GeminiClient:
                 f"{total_tasks} tasks, {max_workers} threads"
             )
             t_parallel_start = time.time()
+            import threading as _threading
+            active_threads_before = _threading.active_count()
             executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
             cancelled_mid_flight = False
             try:
@@ -406,9 +408,24 @@ class GeminiClient:
                             f"[classify_dataframe] '{name}' chunk {idx} failed: {e}"
                         )
             finally:
-                # wait=False so we don't block on in-flight API calls;
-                # cancel_futures=True to drop any queued-but-not-started work.
-                executor.shutdown(wait=False, cancel_futures=True)
+                if cancelled_mid_flight:
+                    # Don't block on in-flight API calls when cancelling
+                    executor.shutdown(wait=False, cancel_futures=True)
+                else:
+                    # Wait for all threads to fully exit so SSL connections are
+                    # cleanly released before the next batch starts new threads.
+                    executor.shutdown(wait=True)
+                # Force GC to clean up SSL objects between batches while no
+                # threads are actively using them (prevents SIGSEGV from
+                # concurrent SSL finalisation).
+                import gc
+                gc.collect()
+                active_threads_after = _threading.active_count()
+                logger.info(
+                    f"[classify_dataframe] [{label}] threads: "
+                    f"{active_threads_before} before → {active_threads_after} after, "
+                    f"gc collected"
+                )
 
             if cancelled_mid_flight:
                 logger.info("[classify_dataframe] Cancelled — abandoning in-flight threads")
