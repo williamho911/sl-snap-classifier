@@ -19,6 +19,7 @@ Architecture:
 
 import os
 import json
+import threading
 from typing import Any, Dict, List, Optional
 from datetime import datetime
 from pathlib import Path
@@ -46,6 +47,14 @@ class OpenSearchService:
             if config.OPENSEARCH_USERNAME and config.OPENSEARCH_PASSWORD:
                 auth = (config.OPENSEARCH_USERNAME, config.OPENSEARCH_PASSWORD)
 
+            # Connection pool sized for single-thread use (thread-local instances)
+            pool_kwargs = dict(
+                timeout=30,
+                max_retries=3,
+                retry_on_timeout=True,
+                pool_maxsize=3,
+            )
+
             # Use OPENSEARCH_NODE (full URL) if provided, otherwise use HOST:PORT
             if config.OPENSEARCH_NODE:
                 # Parse URL to determine if SSL is needed
@@ -56,9 +65,7 @@ class OpenSearchService:
                     use_ssl=use_ssl,
                     verify_certs=config.OPENSEARCH_VERIFY_CERTS,
                     ssl_show_warn=False,
-                    timeout=30,
-                    max_retries=3,
-                    retry_on_timeout=True
+                    **pool_kwargs,
                 )
             else:
                 self._client = OpenSearch(
@@ -70,9 +77,7 @@ class OpenSearchService:
                     use_ssl=config.OPENSEARCH_USE_SSL,
                     verify_certs=config.OPENSEARCH_VERIFY_CERTS,
                     ssl_show_warn=False,
-                    timeout=30,
-                    max_retries=3,
-                    retry_on_timeout=True
+                    **pool_kwargs,
                 )
         return self._client
 
@@ -822,13 +827,14 @@ class OpenSearchService:
             return False
 
 
-# Singleton instance
-_opensearch_service: Optional[OpenSearchService] = None
+# Thread-local storage — each Celery worker thread gets its own OpenSearch
+# client with isolated SSL connections, preventing SIGSEGV from concurrent
+# OpenSSL operations on shared connection state.
+_thread_local = threading.local()
 
 
 def get_opensearch_service() -> OpenSearchService:
-    """Get or create OpenSearch service singleton."""
-    global _opensearch_service
-    if _opensearch_service is None:
-        _opensearch_service = OpenSearchService()
-    return _opensearch_service
+    """Get or create a thread-local OpenSearch service instance."""
+    if not hasattr(_thread_local, 'opensearch_service') or _thread_local.opensearch_service is None:
+        _thread_local.opensearch_service = OpenSearchService()
+    return _thread_local.opensearch_service
