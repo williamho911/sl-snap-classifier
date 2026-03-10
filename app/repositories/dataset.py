@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.repository import BaseRepository
 from app.models.dataset import Dataset
+from app.models.comment import Comment
 
 
 class DatasetRepository(BaseRepository[Dataset]):
@@ -27,8 +28,8 @@ class DatasetRepository(BaseRepository[Dataset]):
         if not dataset:
             return None, 0
 
-        # Count comments before deletion (dynamic relationship)
-        comment_count_query = select(func.count()).select_from(dataset.comments.statement.subquery())
+        # Count comments before deletion
+        comment_count_query = select(func.count()).where(Comment.dataset_id == dataset.id)
         result = await self.session.execute(comment_count_query)
         comment_count = result.scalar() or 0
 
