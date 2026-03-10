@@ -12,12 +12,18 @@ class DatasetRepository(BaseRepository[Dataset]):
 
     async def hard_delete_by_identifier(self, identifier: str) -> Tuple[Optional[Dataset], int]:
         """
-        Hard-delete a dataset by identifier. CASCADE deletes comments.
+        Hard-delete a dataset by identifier or name. CASCADE deletes comments.
+
+        Tries identifier first, then falls back to name lookup since the
+        backend stores the user-facing name as datasetIdentifier while
+        the classifier uses the S3 key as the actual identifier.
 
         Returns:
             Tuple of (dataset, comment_count) or (None, 0) if not found.
         """
         dataset = await self.find_by_identifier(identifier)
+        if not dataset:
+            dataset = await self.find_by_name(identifier)
         if not dataset:
             return None, 0
 
