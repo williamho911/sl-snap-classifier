@@ -14,6 +14,40 @@ datasets_router = APIRouter()
 DEFAULT_TENANT_SLUG = "cmrs"
 
 
+@datasets_router.delete("/{dataset_identifier}")
+async def delete_dataset(
+    dataset_identifier: str,
+    x_tenant_slug: Optional[str] = Header(None, alias="X-Tenant-Slug"),
+    dataset_repository: DatasetRepository = Depends(Factory().get_dataset_repository),
+):
+    """
+    Hard-delete a dataset and its comments. Also removes documents from OpenSearch.
+    """
+    tenant_slug = x_tenant_slug or DEFAULT_TENANT_SLUG
+
+    dataset, comments_deleted = await dataset_repository.hard_delete_by_identifier(dataset_identifier)
+    if not dataset:
+        raise HTTPException(status_code=404, detail=f"Dataset '{dataset_identifier}' not found")
+
+    # Always attempt OpenSearch cleanup, silently ignore connection errors
+    os_deleted = 0
+    try:
+        from core.services.opensearch_service import get_opensearch_service
+        os_service = get_opensearch_service()
+        result = os_service.delete_by_dataset_id(tenant_slug, str(dataset.id))
+        os_deleted = result.get("deleted", 0)
+        print(f"🗑️ [DELETE] Removed {os_deleted} docs from OpenSearch for dataset '{dataset_identifier}'")
+    except Exception as e:
+        print(f"⚠️ [DELETE] OpenSearch cleanup failed (non-blocking): {e}")
+
+    return {
+        "deleted": True,
+        "dataset_name": dataset.name,
+        "comments_deleted": comments_deleted,
+        "opensearch_deleted": os_deleted,
+    }
+
+
 @datasets_router.get("/check-name")
 async def check_dataset_name(
     name: str = Query(..., description="Dataset name to check for uniqueness"),

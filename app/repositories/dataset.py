@@ -1,6 +1,6 @@
-from typing import Optional
+from typing import Optional, Tuple
 from uuid import UUID
-from sqlalchemy import select, func
+from sqlalchemy import select, func, delete as sa_delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.repository import BaseRepository
@@ -9,6 +9,28 @@ from app.models.dataset import Dataset
 
 class DatasetRepository(BaseRepository[Dataset]):
     """Repository for Dataset model."""
+
+    async def hard_delete_by_identifier(self, identifier: str) -> Tuple[Optional[Dataset], int]:
+        """
+        Hard-delete a dataset by identifier. CASCADE deletes comments.
+
+        Returns:
+            Tuple of (dataset, comment_count) or (None, 0) if not found.
+        """
+        dataset = await self.find_by_identifier(identifier)
+        if not dataset:
+            return None, 0
+
+        # Count comments before deletion (dynamic relationship)
+        comment_count_query = select(func.count()).select_from(dataset.comments.statement.subquery())
+        result = await self.session.execute(comment_count_query)
+        comment_count = result.scalar() or 0
+
+        # Hard delete — CASCADE takes care of comments at DB level
+        await self.session.delete(dataset)
+        await self.session.commit()
+
+        return dataset, comment_count
 
     async def find_by_identifier(self, identifier: str) -> Optional[Dataset]:
         """Find dataset by identifier."""

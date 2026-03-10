@@ -809,6 +809,39 @@ class OpenSearchService:
             print(f"Error fetching comments from OpenSearch: {e}")
             raise
 
+    def delete_by_dataset_id(self, tenant_slug: str, dataset_id: str) -> Dict[str, Any]:
+        """
+        Delete all documents for a dataset from OpenSearch.
+
+        Args:
+            tenant_slug: Tenant slug (e.g., 'acme-corp')
+            dataset_id: The dataset UUID to delete documents for
+
+        Returns:
+            Dict with deleted count and any failures
+        """
+        index_name = self.get_index_name(tenant_slug)
+
+        query_body = {"query": {"term": {"dataset_id": dataset_id}}}
+
+        # Count first
+        count_resp = self.client.count(index=index_name, body=query_body)
+        total = count_resp.get("count", 0)
+
+        if total == 0:
+            return {"deleted": 0, "failures": []}
+
+        result = self.client.delete_by_query(
+            index=index_name,
+            body=query_body,
+            refresh=True,
+        )
+
+        return {
+            "deleted": result.get("deleted", 0),
+            "failures": result.get("failures", []),
+        }
+
     def index_exists(self, tenant_slug: str) -> bool:
         """
         Check if an index exists for a tenant.
