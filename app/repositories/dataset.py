@@ -11,7 +11,7 @@ from app.models.comment import Comment
 class DatasetRepository(BaseRepository[Dataset]):
     """Repository for Dataset model."""
 
-    async def hard_delete_by_identifier(self, identifier: str) -> Tuple[Optional[Dataset], int]:
+    async def hard_delete_by_identifier(self, identifier: str) -> Tuple[Optional[dict], int]:
         """
         Hard-delete a dataset by identifier or name. CASCADE deletes comments.
 
@@ -20,13 +20,16 @@ class DatasetRepository(BaseRepository[Dataset]):
         the classifier uses the S3 key as the actual identifier.
 
         Returns:
-            Tuple of (dataset, comment_count) or (None, 0) if not found.
+            Tuple of (dataset_info dict, comment_count) or (None, 0) if not found.
         """
         dataset = await self.find_by_identifier(identifier)
         if not dataset:
             dataset = await self.find_by_name(identifier)
         if not dataset:
             return None, 0
+
+        # Capture values before deletion (commit expires ORM attributes)
+        dataset_info = {"id": str(dataset.id), "name": dataset.name}
 
         # Count comments before deletion
         comment_count_query = select(func.count()).where(Comment.dataset_id == dataset.id)
@@ -37,7 +40,7 @@ class DatasetRepository(BaseRepository[Dataset]):
         await self.session.delete(dataset)
         await self.session.commit()
 
-        return dataset, comment_count
+        return dataset_info, comment_count
 
     async def find_by_identifier(self, identifier: str) -> Optional[Dataset]:
         """Find dataset by identifier."""

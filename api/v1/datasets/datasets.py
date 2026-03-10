@@ -25,8 +25,8 @@ async def delete_dataset(
     """
     tenant_slug = x_tenant_slug or DEFAULT_TENANT_SLUG
 
-    dataset, comments_deleted = await dataset_repository.hard_delete_by_identifier(dataset_identifier)
-    if not dataset:
+    dataset_info, comments_deleted = await dataset_repository.hard_delete_by_identifier(dataset_identifier)
+    if not dataset_info:
         raise HTTPException(status_code=404, detail=f"Dataset '{dataset_identifier}' not found")
 
     # Always attempt OpenSearch cleanup, silently ignore connection errors
@@ -34,7 +34,7 @@ async def delete_dataset(
     try:
         from core.services.opensearch_service import get_opensearch_service
         os_service = get_opensearch_service()
-        result = os_service.delete_by_dataset_id(tenant_slug, str(dataset.id))
+        result = os_service.delete_by_dataset_id(tenant_slug, dataset_info["id"])
         os_deleted = result.get("deleted", 0)
         print(f"🗑️ [DELETE] Removed {os_deleted} docs from OpenSearch for dataset '{dataset_identifier}'")
     except Exception as e:
@@ -42,7 +42,7 @@ async def delete_dataset(
 
     return {
         "deleted": True,
-        "dataset_name": dataset.name,
+        "dataset_name": dataset_info["name"],
         "comments_deleted": comments_deleted,
         "opensearch_deleted": os_deleted,
     }
