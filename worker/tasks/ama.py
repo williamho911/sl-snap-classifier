@@ -726,7 +726,7 @@ def combine_chunk_results(self, chunk_results: List[Dict[str, Any]], query_id: s
                 }
                 all_raw_data_items.append(raw_data_item)
 
-                print(f"📊 [CHORD-{request_id}] Chunk {chunk_index}: {len(chunk_uids)} total UIDs → {len(mentioned_uids)} mentioned UIDs")
+                print(f"📊 [CHORD-{request_id}] Chunk {chunk_index}: {len(chunk_uids)} total UIDs → {len(mentioned_uids)} mentioned UIDs (answer: {len(chunk_result)} chars)")
 
                 print(f"✅ [CHORD-{request_id}] Processing chunk {chunk_index} from {worker_id} ({processing_time:.2f}s) [Sequential: {sequential_index}/{total_chunks}]")
 

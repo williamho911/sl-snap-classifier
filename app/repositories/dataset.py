@@ -24,8 +24,6 @@ class DatasetRepository(BaseRepository[Dataset]):
         """
         dataset = await self.find_by_identifier(identifier)
         if not dataset:
-            dataset = await self.find_by_name(identifier)
-        if not dataset:
             return None, 0
 
         # Capture values before deletion (commit expires ORM attributes)
@@ -36,8 +34,9 @@ class DatasetRepository(BaseRepository[Dataset]):
         result = await self.session.execute(comment_count_query)
         comment_count = result.scalar() or 0
 
-        # Hard delete — CASCADE takes care of comments at DB level
-        await self.session.delete(dataset)
+        # Raw SQL DELETE so PostgreSQL CASCADE handles comments.
+        # (ORM delete tries to SET NULL on comments.dataset_id which violates NOT NULL)
+        await self.session.execute(sa_delete(Dataset).where(Dataset.id == dataset.id))
         await self.session.commit()
 
         return dataset_info, comment_count

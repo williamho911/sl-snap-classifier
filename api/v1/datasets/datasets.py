@@ -14,7 +14,7 @@ datasets_router = APIRouter()
 DEFAULT_TENANT_SLUG = "cmrs"
 
 
-@datasets_router.delete("/{dataset_identifier}")
+@datasets_router.delete("/{dataset_identifier:path}")
 async def delete_dataset(
     dataset_identifier: str,
     x_tenant_slug: Optional[str] = Header(None, alias="X-Tenant-Slug"),

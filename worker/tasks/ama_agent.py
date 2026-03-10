@@ -323,7 +323,7 @@ def process_ama_agent(
             raw_data_items = []
             if uids:
                 item = {
-                    "answer": agent_narrative[:500] if agent_narrative else "Analysis result",
+                    "answer": agent_narrative if agent_narrative else "Analysis result",
                     "UIDs": uids,
                 }
                 # Include dataset names so frontend can look up UIDs correctly

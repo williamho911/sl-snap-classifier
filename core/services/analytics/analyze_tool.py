@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 _CHUNK_SIZE = 200          # comments per chunk (smaller = faster LLM calls)
 _MAX_PARALLEL = 20         # concurrent LLM calls
 _COMMENT_MAX_CHARS = 200   # truncate each comment to keep LLM prompts small
-_SAMPLE_SIZE = 3_000       # max comments to analyze (stratified sample)
+_SAMPLE_SIZE = 5_000       # max comments to analyze (stratified sample)
 _MAX_COMMENTS = 50_000     # hard cap for the DB fetch
 
 _CHUNK_PROMPT = """\
@@ -226,6 +226,9 @@ class AnalyzeCommentsTool(Tool):
 
 
             logger.warning(f"[analyze] all chunks done in {time.monotonic() - t1:.1f}s total")
+
+            if self._on_progress:
+                self._on_progress("Generating insights from analysis...")
 
             # ── Phase 4: Combine ───────────────────────────────────────────
             combined = []

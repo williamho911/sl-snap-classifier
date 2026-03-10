@@ -119,7 +119,7 @@ def process_analytics_with_celery(
         raw_data_items = []
         if uids:
             raw_data_items.append({
-                "answer": agent_narrative[:500] if agent_narrative else "Analytics result",
+                "answer": agent_narrative if agent_narrative else "Analytics result",
                 "UIDs": uids,
             })
         stream_manager.publish_message(
