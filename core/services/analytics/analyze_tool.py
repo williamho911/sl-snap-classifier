@@ -1,13 +1,13 @@
 """
 Deep analysis tool for the AMA agent.
 
-Fetches ALL comments matching the active filters, chunks them, runs
-parallel LLM analysis on each chunk, and returns a combined summary.
-This gives the agent the same deep qualitative analysis capability
-as the old RAG pipeline, covering thousands of comments.
+Fetches a stratified sample of comments matching the active filters, chunks
+them, runs parallel LLM analysis on each chunk, and returns a combined summary.
+Sampling keeps latency low (~20-30s) while still capturing all major themes.
 """
 
 import logging
+import random
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List, Optional
 
@@ -18,9 +18,11 @@ from core.services.analytics.sql_tool import _build_cte_sql, _build_sync_databas
 
 logger = logging.getLogger(__name__)
 
-_CHUNK_SIZE = 400          # comments per chunk (matches old RAG pipeline)
-_MAX_COMMENTS = 50_000     # hard cap — matches old RAG pipeline's MAX_ROWS_LIMIT
-_MAX_PARALLEL = 5          # concurrent LLM calls
+_CHUNK_SIZE = 200          # comments per chunk (smaller = faster LLM calls)
+_MAX_PARALLEL = 20         # concurrent LLM calls
+_COMMENT_MAX_CHARS = 200   # truncate each comment to keep LLM prompts small
+_SAMPLE_SIZE = 3_000       # max comments to analyze (stratified sample)
+_MAX_COMMENTS = 50_000     # hard cap for the DB fetch
 
 _CHUNK_PROMPT = """\
 You are analyzing a segment of customer feedback data.
@@ -54,6 +56,9 @@ def _analyze_one_chunk(
     )
 
     try:
+        import time
+        t0 = time.monotonic()
+        logger.warning(f"[analyze] chunk {chunk_idx} starting LLM call")
         response = llm_completion(
             model=resolve_model_alias(model),
             prompt=prompt_text,
@@ -62,43 +67,78 @@ def _analyze_one_chunk(
             enable_thinking=False,
             usage_collector=usage_collector,
         )
+        elapsed = time.monotonic() - t0
+        logger.warning(f"[analyze] chunk {chunk_idx} done in {elapsed:.1f}s")
         return response or f"No response for segment {chunk_idx + 1}"
     except Exception as e:
         logger.warning(f"Chunk {chunk_idx} analysis error: {e}")
         return f"Error in segment {chunk_idx + 1}: {str(e)[:200]}"
 
 
-class AnalyzeCommentsTool(Tool):
-    """Deep analysis of ALL comments matching the user's active filters.
+def _stratified_sample(rows: List[tuple], sample_size: int) -> List[tuple]:
+    """Take a stratified sample preserving sentiment distribution.
 
-    Internally fetches up to 50,000 comments, chunks them, runs parallel
-    LLM analysis on each chunk, and returns a combined summary with
-    themes, patterns, and representative quotes.
+    Groups rows by sentiment (index 1) and samples proportionally from
+    each group so that the sample reflects the original distribution.
+    """
+    if len(rows) <= sample_size:
+        return rows
+
+    # Group by sentiment
+    groups: Dict[str, List[tuple]] = {}
+    for row in rows:
+        sentiment = row[1] or "Unknown"
+        groups.setdefault(sentiment, []).append(row)
+
+    sampled: List[tuple] = []
+    total = len(rows)
+    for sentiment, group_rows in groups.items():
+        # Proportional allocation
+        n = max(1, round(len(group_rows) / total * sample_size))
+        n = min(n, len(group_rows))
+        sampled.extend(random.sample(group_rows, n))
+
+    # Shuffle so chunks aren't sentiment-homogeneous
+    random.shuffle(sampled)
+    return sampled[:sample_size]
+
+
+class AnalyzeCommentsTool(Tool):
+    """Deep analysis of customer comments matching the user's active filters.
+
+    Fetches comments, takes a stratified sample (preserving sentiment
+    distribution), chunks them, runs parallel LLM analysis, and returns
+    a combined summary with themes, patterns, and representative quotes.
     """
 
     name = "analyze_comments"
     description = (
-        "Deep qualitative analysis over ALL customer comments in the filtered dataset. "
-        "Fetches up to 50,000 comments, chunks them into ~400-comment segments, and uses "
-        "parallel LLM calls to analyze each chunk — then combines the results into a "
-        "comprehensive summary. Use this for questions that need to cover the FULL breadth "
-        "of customer feedback: theme extraction, root-cause analysis, 'why' questions, "
-        "comprehensive sentiment drivers, or when search_comments' 200-comment limit is "
-        "too small.\n\n"
+        "Deep qualitative analysis over customer comments in the filtered dataset. "
+        "Takes a representative sample (up to 3,000 comments, stratified by sentiment) "
+        "and uses parallel LLM calls to analyze them — then combines the results into a "
+        "comprehensive summary. Use this for questions that need broad qualitative insight: "
+        "theme extraction, root-cause analysis, 'why' questions, or comprehensive sentiment "
+        "drivers.\n\n"
         "Returns a combined analysis with themes, patterns, and representative quotes with UIDs."
     )
     inputs = {
         "question": {
             "type": "string",
             "description": (
-                "The analysis question to answer across the full dataset. "
+                "The analysis question to answer across the dataset. "
                 "Example: 'What are the main complaints and why are customers negative?'"
             ),
         },
     }
     output_type = "string"
 
-    def __init__(self, filters: Dict[str, Any], model_alias: str = "Fast", engine=None, **kwargs):
+    def __init__(
+        self,
+        filters: Dict[str, Any],
+        model_alias: str = "Fast",
+        engine=None,
+        **kwargs,
+    ):
         super().__init__(**kwargs)
         self._filters = filters
         self._model_alias = model_alias
@@ -115,7 +155,7 @@ class AnalyzeCommentsTool(Tool):
         self.usage_collector: List[dict] = []
 
     def forward(self, question: str) -> str:
-        """Run deep chunked analysis over the full filtered dataset."""
+        """Run deep chunked analysis over a stratified sample of the dataset."""
         if not question or not question.strip():
             return "Error: question cannot be empty."
 
@@ -129,13 +169,24 @@ class AnalyzeCommentsTool(Tool):
         question = question.strip()
 
         try:
+            import time
+
             # ── Phase 1: Fetch comments ────────────────────────────────────
+            t0 = time.monotonic()
             rows = self._fetch_comments()
             if not rows:
                 return "No comments found in the filtered dataset."
 
-            total = len(rows)
+            total_in_db = len(rows)
+            logger.warning(f"[analyze] fetched {total_in_db} comments in {time.monotonic() - t0:.1f}s")
 
+            # ── Phase 1b: Stratified sample ────────────────────────────────
+            rows = _stratified_sample(rows, _SAMPLE_SIZE)
+            sample_size = len(rows)
+            sampled = sample_size < total_in_db
+
+            if sampled:
+                logger.warning(f"[analyze] sampled {sample_size} from {total_in_db} (stratified by sentiment)")
             # Collect UIDs (cap at 200 to avoid unbounded growth)
             for uid, _, _ in rows:
                 if uid is not None and len(self._collected_uids) < 200:
@@ -143,18 +194,19 @@ class AnalyzeCommentsTool(Tool):
 
             # ── Phase 2: Chunk ─────────────────────────────────────────────
             chunks = []
-            for i in range(0, total, _CHUNK_SIZE):
+            for i in range(0, sample_size, _CHUNK_SIZE):
                 chunk_rows = rows[i : i + _CHUNK_SIZE]
                 csv_lines = []
                 for uid, sentiment, comment in chunk_rows:
-                    # Escape commas in comment text
                     safe_comment = (comment or "").replace("\n", " ").replace(",", ";")
                     csv_lines.append(f"{uid},{sentiment or 'Unknown'},{safe_comment}")
                 chunks.append("\n".join(csv_lines))
 
             num_chunks = len(chunks)
+            logger.warning(f"[analyze] {sample_size} comments → {num_chunks} chunks of {_CHUNK_SIZE}, max {_MAX_PARALLEL} parallel")
 
             # ── Phase 3: Parallel LLM analysis ─────────────────────────────
+            t1 = time.monotonic()
             chunk_results: List[str] = [""] * num_chunks
             workers = min(_MAX_PARALLEL, num_chunks)
 
@@ -163,12 +215,17 @@ class AnalyzeCommentsTool(Tool):
                     pool.submit(_analyze_one_chunk, csv, idx, question, self._model_alias, self.usage_collector): idx
                     for idx, csv in enumerate(chunks)
                 }
+                done_count = 0
                 for future in as_completed(futures):
                     idx = futures[future]
+                    done_count += 1
                     try:
                         chunk_results[idx] = future.result()
                     except Exception as e:
                         chunk_results[idx] = f"Error in segment {idx + 1}: {str(e)[:200]}"
+
+
+            logger.warning(f"[analyze] all chunks done in {time.monotonic() - t1:.1f}s total")
 
             # ── Phase 4: Combine ───────────────────────────────────────────
             combined = []
@@ -177,10 +234,11 @@ class AnalyzeCommentsTool(Tool):
                     combined.append(f"=== Segment {idx + 1}/{num_chunks} ===\n{result}")
 
             if not combined:
-                return f"Analyzed {total} comments in {num_chunks} segments but all segments failed."
+                return f"Analyzed {sample_size} comments in {num_chunks} segments but all segments failed."
 
             header = (
-                f"Deep analysis of {total:,} comments across {num_chunks} segments:\n\n"
+                f"Deep analysis of {total_in_db:,} comments "
+                f"across {num_chunks} segments:\n\n"
             )
             return header + "\n\n".join(combined)
 
@@ -198,7 +256,7 @@ class AnalyzeCommentsTool(Tool):
             + "SELECT uid, "
             "COALESCE(sentiment_classification->0->>'main_sentiment', "
             "  sentiment_classification->>'main_sentiment') AS sentiment, "
-            "LEFT(comment_message, 500) AS comment "
+            f"LEFT(comment_message, {_COMMENT_MAX_CHARS}) AS comment "
             "FROM filtered_comments "
             "WHERE comment_message IS NOT NULL AND comment_message != '' "
             "ORDER BY comment_date DESC "

@@ -233,6 +233,18 @@ ifndef TENANT
 endif
 	poetry run python scripts/create_tenant_index.py --tenant $(TENANT) --check
 
+.PHONY: opensearch-delete-dataset
+opensearch-delete-dataset: ## Delete OpenSearch docs by dataset_id (requires TENANT=<slug> DATASET_ID=<id>)
+	$(eval include .env)
+	$(eval export $(sh sed 's/=.*//' .env))
+ifndef TENANT
+	$(error TENANT is required. Usage: make opensearch-delete-dataset TENANT=acme-corp DATASET_ID=123)
+endif
+ifndef DATASET_ID
+	$(error DATASET_ID is required. Usage: make opensearch-delete-dataset TENANT=acme-corp DATASET_ID=123)
+endif
+	poetry run python scripts/delete_os_by_dataset.py $(TENANT) $(DATASET_ID)
+
 .PHONY: opensearch-health
 opensearch-health: ## Check OpenSearch cluster health
 	curl -s http://localhost:9200/_cluster/health?pretty

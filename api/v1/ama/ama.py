@@ -215,7 +215,7 @@ async def stream_celery_results(query_id: str):
             # Simple streaming loop with minimal Redis operations
             last_id = "0"
             idle_count = 0
-            max_idle_time = 1500  # 5 minutes total (300s / 0.2s = 1500 iterations)
+            max_idle_time = 3000  # 10 minutes total (600s / 0.2s = 3000 iterations)
             
             while idle_count < max_idle_time:
                 try:

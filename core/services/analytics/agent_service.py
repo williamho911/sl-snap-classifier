@@ -562,6 +562,7 @@ class AnalyticsAgentService:
         search_tool = SearchCommentsTool(filters=filters, engine=shared_engine)
         analyze_tool = AnalyzeCommentsTool(
             filters=filters, model_alias=model_alias, engine=shared_engine,
+            on_progress=on_step,
         )
 
         try:
