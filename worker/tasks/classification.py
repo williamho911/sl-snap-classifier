@@ -964,17 +964,6 @@ def classify_s3_file_task(
             except Exception as validation_error:
                 logger.warning(f"Failed to get validation summary: {str(validation_error)}")
 
-        # Clean up the shared DB engine and event loop
-        if _db_engine:
-            try:
-                _loop.run_until_complete(_db_engine.dispose())
-            except Exception:
-                pass
-        try:
-            _loop.close()
-        except Exception:
-            pass
-
         # Final success state
         result = {
             'status': 'SUCCESS',
@@ -1048,6 +1037,19 @@ def classify_s3_file_task(
         )
 
         raise Exception(f"Classification task failed: {str(e)}")
+
+    finally:
+        # Always clean up the shared DB engine and event loop, even on error
+        if '_db_engine' in dir() and _db_engine:
+            try:
+                _loop.run_until_complete(_db_engine.dispose())
+            except Exception:
+                pass
+        if '_loop' in dir() and _loop and not _loop.is_closed():
+            try:
+                _loop.close()
+            except Exception:
+                pass
 
 
 @celery_app.task(bind=True, name="poll_batch_classification")
