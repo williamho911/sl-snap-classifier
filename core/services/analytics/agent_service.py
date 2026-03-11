@@ -341,7 +341,15 @@ class AnalyticsAgentService:
             on_step("Starting analysis...")
 
         result = agent.run(prompt)
-        return self._parse_result(result)
+        parsed = self._parse_result(result)
+        # Extract agent reasoning token usage from AgentRunResult
+        if hasattr(result, 'token_usage') and result.token_usage:
+            parsed["agent_token_usage"] = {
+                "prompt_tokens": result.token_usage.input_tokens,
+                "completion_tokens": result.token_usage.output_tokens,
+                "total_tokens": result.token_usage.total_tokens,
+            }
+        return parsed
 
     def run_analytics(
         self,
@@ -593,6 +601,10 @@ class AnalyticsAgentService:
                     all_uids.append(uid)
                     seen.add(uid)
             parsed["uids"] = all_uids[:100]
+
+            # Collect analyze_tool's internal LLM usage (chunk analysis calls)
+            if analyze_tool.usage_collector:
+                parsed["tool_token_usage"] = list(analyze_tool.usage_collector)
 
             return parsed
 

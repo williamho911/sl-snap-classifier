@@ -9,7 +9,7 @@ as the old RAG pipeline, covering thousands of comments.
 
 import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from sqlalchemy import create_engine, text
 from smolagents import Tool
@@ -42,6 +42,7 @@ def _analyze_one_chunk(
     chunk_idx: int,
     question: str,
     model: str,
+    usage_collector: Optional[list] = None,
 ) -> str:
     """Analyze a single chunk of comments with an LLM call."""
     from core.services.litellm_client import llm_completion, resolve_model_alias
@@ -59,6 +60,7 @@ def _analyze_one_chunk(
             system_prompt="You are a customer feedback analyst. Analyze the data and answer the question concisely.",
             temperature=0.7,
             enable_thinking=False,
+            usage_collector=usage_collector,
         )
         return response or f"No response for segment {chunk_idx + 1}"
     except Exception as e:
@@ -110,6 +112,7 @@ class AnalyzeCommentsTool(Tool):
         )
         self._collected_uids: List[str] = []
         self._invocation_count = 0
+        self.usage_collector: List[dict] = []
 
     def forward(self, question: str) -> str:
         """Run deep chunked analysis over the full filtered dataset."""
@@ -157,7 +160,7 @@ class AnalyzeCommentsTool(Tool):
 
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 futures = {
-                    pool.submit(_analyze_one_chunk, csv, idx, question, self._model_alias): idx
+                    pool.submit(_analyze_one_chunk, csv, idx, question, self._model_alias, self.usage_collector): idx
                     for idx, csv in enumerate(chunks)
                 }
                 for future in as_completed(futures):

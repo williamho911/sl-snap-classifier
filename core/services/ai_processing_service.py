@@ -170,12 +170,13 @@ def determine_model_complexity_and_route(user_query: str, chat_history: List[Dic
 
 async def process_chunk_with_ai(chunk_data: List[Dict[str, Any]], chunk_idx: int,
                                question: str, model_name: str = "gemini/gemini-2.5-flash",
-                               enable_dynamic_thinking: bool = True) -> str:
+                               enable_dynamic_thinking: bool = True,
+                               usage_collector: Optional[list] = None) -> str:
     """Process a single chunk with AI model with timeout protection via LiteLLM."""
     try:
         # Set conservative timeout: 30 seconds (includes retry delays)
         return await asyncio.wait_for(
-            _process_chunk_with_ai_internal(chunk_data, chunk_idx, question, model_name, enable_dynamic_thinking),
+            _process_chunk_with_ai_internal(chunk_data, chunk_idx, question, model_name, enable_dynamic_thinking, usage_collector),
             timeout=30
         )
     except asyncio.TimeoutError:
@@ -188,7 +189,8 @@ async def process_chunk_with_ai(chunk_data: List[Dict[str, Any]], chunk_idx: int
 
 async def _process_chunk_with_ai_internal(chunk_data: List[Dict[str, Any]], chunk_idx: int,
                                          question: str, model_name: str,
-                                         enable_dynamic_thinking: bool = True) -> str:
+                                         enable_dynamic_thinking: bool = True,
+                                         usage_collector: Optional[list] = None) -> str:
     """Internal chunk processing function using LiteLLM.
 
     Note: Retry logic and thinking budget handling are now managed by litellm_client.
@@ -226,6 +228,7 @@ async def _process_chunk_with_ai_internal(chunk_data: List[Dict[str, Any]], chun
             enable_thinking=enable_thinking,
             cache_system_prompt=config.GEMINI_CONTEXT_CACHING_ENABLED,
             cache_ttl=config.GEMINI_CACHE_TTL,
+            usage_collector=usage_collector,
         )
 
         return response if response else f"No response for chunk {chunk_idx + 1}"
@@ -277,7 +280,8 @@ async def synthesize_results_with_gemini(question: str, chunk_results: List[str]
 def stream_synthesis_with_gemini(question: str, chunk_results: List[str], query_id: str,
                                 stream_manager, model_name: str = "gemini/gemini-2.5-flash",
                                 answer_styles: List[str] = None,
-                                enable_dynamic_thinking: bool = True) -> str:
+                                enable_dynamic_thinking: bool = True,
+                                usage_collector: Optional[list] = None) -> str:
     """
     Stream synthesis results in real-time chunks with CMRS Guidelines support.
 
@@ -358,6 +362,7 @@ def stream_synthesis_with_gemini(question: str, chunk_results: List[str], query_
                         contents=synthesis_prompt,
                         temperature=0.5,
                         enable_thinking=enable_thinking,
+                        usage_collector=usage_collector,
                     ):
                         accumulated_answer += text_chunk
                         stream_manager.publish_message(
@@ -381,6 +386,7 @@ def stream_synthesis_with_gemini(question: str, chunk_results: List[str], query_
                             contents=synthesis_prompt,
                             temperature=0.5,
                             enable_thinking=enable_thinking,
+                            usage_collector=usage_collector,
                         )
                         if response:
                             accumulated_answer = response
@@ -423,6 +429,7 @@ def stream_synthesis_with_gemini(question: str, chunk_results: List[str], query_
                 enable_thinking=enable_thinking,
                 cache_system_prompt=enable_cache,
                 cache_ttl=config.GEMINI_CACHE_TTL,
+                usage_collector=usage_collector,
             ):
                 accumulated_answer += text_chunk
                 stream_manager.publish_message(
@@ -448,6 +455,7 @@ def stream_synthesis_with_gemini(question: str, chunk_results: List[str], query_
                 enable_thinking=enable_thinking,
                 cache_system_prompt=enable_cache,
                 cache_ttl=config.GEMINI_CACHE_TTL,
+                usage_collector=usage_collector,
             )
             if response:
                 accumulated_answer = response

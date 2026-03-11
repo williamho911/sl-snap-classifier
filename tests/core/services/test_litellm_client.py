@@ -298,13 +298,14 @@ class TestLLMCompletion:
         assert result == "Test response"
         mock_completion.assert_called_once()
 
+    @patch('core.services.litellm_client.resolve_model_alias', return_value="auto")
     @patch('core.services.litellm_client.completion')
-    def test_llm_completion_auto_routing_raises(self, mock_completion):
-        """Test that auto routing model raises ValueError."""
+    def test_llm_completion_auto_routing_raises(self, mock_completion, mock_resolve):
+        """Test that llm_completion raises when resolve_model_alias returns 'auto'."""
         from core.services.litellm_client import llm_completion
 
         with pytest.raises(ValueError, match="Auto routing model must be handled"):
-            llm_completion(model="Auto Routing", prompt="Hello")
+            llm_completion(model="auto", prompt="Hello")
 
 
 class TestLLMAsyncCompletion:
@@ -566,6 +567,317 @@ class TestLazyInitialization:
 
         # Should only be called once
         assert mock_setup.call_count == 1
+
+
+class TestAggregateUsage:
+    """Test cases for aggregate_usage helper."""
+
+    def test_sums_prompt_and_completion_tokens(self):
+        """Test that aggregate_usage sums token counts across entries."""
+        from core.services.litellm_client import aggregate_usage
+
+        result = aggregate_usage([
+            {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+            {"prompt_tokens": 200, "completion_tokens": 80, "total_tokens": 280},
+        ])
+        assert result["prompt_tokens"] == 300
+        assert result["completion_tokens"] == 130
+        assert result["total_tokens"] == 430
+
+    def test_total_tokens_equals_sum_of_parts(self):
+        """Test that total_tokens is always prompt + completion, not a pass-through."""
+        from core.services.litellm_client import aggregate_usage
+
+        result = aggregate_usage([
+            {"prompt_tokens": 123, "completion_tokens": 77, "total_tokens": 999},
+        ])
+        assert result["total_tokens"] == 200  # 123 + 77, ignores stored total
+
+    def test_skips_none_entries(self):
+        """Test that None entries in collector are safely skipped."""
+        from core.services.litellm_client import aggregate_usage
+
+        result = aggregate_usage([
+            {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+            None,
+            {"prompt_tokens": 200, "completion_tokens": 80, "total_tokens": 280},
+        ])
+        assert result["prompt_tokens"] == 300
+        assert result["completion_tokens"] == 130
+
+    def test_empty_collector_returns_zeros(self):
+        """Test that an empty collector returns zero counts."""
+        from core.services.litellm_client import aggregate_usage
+
+        result = aggregate_usage([])
+        assert result == {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+
+    def test_single_entry(self):
+        """Test aggregation with a single entry passes through correctly."""
+        from core.services.litellm_client import aggregate_usage
+
+        result = aggregate_usage([
+            {"prompt_tokens": 500, "completion_tokens": 200, "total_tokens": 700},
+        ])
+        assert result["prompt_tokens"] == 500
+        assert result["completion_tokens"] == 200
+        assert result["total_tokens"] == 700
+
+
+class TestExtractUsage:
+    """Test cases for _extract_usage helper."""
+
+    def test_extracts_token_counts_from_response(self):
+        """Test that _extract_usage correctly reads token counts."""
+        from core.services.litellm_client import _extract_usage
+
+        usage = MagicMock()
+        usage.prompt_tokens = 100
+        usage.completion_tokens = 50
+        usage.total_tokens = 150
+        response = MagicMock()
+        response.usage = usage
+
+        result = _extract_usage(response, "gemini/gemini-2.5-flash")
+        assert result == {
+            "model": "gemini/gemini-2.5-flash",
+            "prompt_tokens": 100,
+            "completion_tokens": 50,
+            "total_tokens": 150,
+        }
+
+    def test_returns_none_when_usage_missing(self):
+        """Test that _extract_usage returns None when response has no usage."""
+        from core.services.litellm_client import _extract_usage
+
+        response = MagicMock()
+        response.usage = None
+
+        result = _extract_usage(response, "gemini/gemini-2.5-flash")
+        assert result is None
+
+    def test_coerces_none_token_values_to_zero(self):
+        """Test that None token values are coerced to 0."""
+        from core.services.litellm_client import _extract_usage
+
+        usage = MagicMock()
+        usage.prompt_tokens = None
+        usage.completion_tokens = None
+        usage.total_tokens = None
+        response = MagicMock()
+        response.usage = usage
+
+        result = _extract_usage(response, "test-model")
+        assert result["prompt_tokens"] == 0
+        assert result["completion_tokens"] == 0
+        assert result["total_tokens"] == 0
+
+
+class TestLLMCompletionUsageCollector:
+    """Test that llm_completion / llm_acompletion append usage to collector."""
+
+    def _make_response(self, content="reply", prompt=100, completion=50, total=150):
+        """Build a mock LiteLLM response with usage."""
+        usage = MagicMock()
+        usage.prompt_tokens = prompt
+        usage.completion_tokens = completion
+        usage.total_tokens = total
+        response = MagicMock()
+        response.choices = [MagicMock()]
+        response.choices[0].message.content = content
+        response.usage = usage
+        return response
+
+    @patch('core.services.litellm_client.completion')
+    def test_appends_usage_to_collector(self, mock_completion):
+        """Test that usage is appended when collector is provided."""
+        mock_completion.return_value = self._make_response()
+        from core.services.litellm_client import llm_completion
+
+        collector = []
+        llm_completion(model="gemini/gemini-2.5-flash", prompt="Hi", usage_collector=collector)
+
+        assert len(collector) == 1
+        assert collector[0]["prompt_tokens"] == 100
+        assert collector[0]["completion_tokens"] == 50
+        assert collector[0]["total_tokens"] == 150
+
+    @patch('core.services.litellm_client.completion')
+    def test_no_collection_when_collector_is_none(self, mock_completion):
+        """Test that no usage is collected when collector is None (default)."""
+        mock_completion.return_value = self._make_response()
+        from core.services.litellm_client import llm_completion
+
+        # Should not raise; no collector provided
+        result = llm_completion(model="gemini/gemini-2.5-flash", prompt="Hi")
+        assert result == "reply"
+
+    @patch('core.services.litellm_client.completion')
+    def test_skips_append_when_response_has_no_usage(self, mock_completion):
+        """Test that nothing is appended when the response carries no usage."""
+        response = MagicMock()
+        response.choices = [MagicMock()]
+        response.choices[0].message.content = "reply"
+        response.usage = None
+        mock_completion.return_value = response
+        from core.services.litellm_client import llm_completion
+
+        collector = []
+        llm_completion(model="gemini/gemini-2.5-flash", prompt="Hi", usage_collector=collector)
+
+        assert collector == []
+
+    @pytest.mark.asyncio
+    @patch('core.services.litellm_client.acompletion')
+    async def test_acompletion_appends_usage_to_collector(self, mock_acompletion):
+        """Test that llm_acompletion appends usage when collector is provided."""
+        mock_acompletion.return_value = self._make_response(prompt=200, completion=80, total=280)
+        from core.services.litellm_client import llm_acompletion
+
+        collector = []
+        await llm_acompletion(
+            model="gemini/gemini-2.5-flash", prompt="Hi", usage_collector=collector
+        )
+
+        assert len(collector) == 1
+        assert collector[0]["prompt_tokens"] == 200
+        assert collector[0]["completion_tokens"] == 80
+
+
+class TestStreamingUsageCollector:
+    """Test that streaming paths collect usage from the final chunk."""
+
+    def _make_content_chunk(self, text):
+        """Build a stream chunk carrying content."""
+        chunk = MagicMock()
+        chunk.choices = [MagicMock()]
+        chunk.choices[0].delta.content = text
+        chunk.usage = None
+        return chunk
+
+    def _make_usage_chunk(self, prompt=100, completion=50, total=150):
+        """Build the final stream chunk carrying usage (empty choices)."""
+        usage = MagicMock()
+        usage.prompt_tokens = prompt
+        usage.completion_tokens = completion
+        usage.total_tokens = total
+        chunk = MagicMock()
+        chunk.choices = []
+        chunk.usage = usage
+        return chunk
+
+    @patch('core.services.litellm_client.completion')
+    def test_collects_usage_from_final_stream_chunk(self, mock_completion):
+        """Test that usage from the last stream chunk is appended to collector."""
+        chunks = [
+            self._make_content_chunk("Hello "),
+            self._make_content_chunk("world"),
+            self._make_usage_chunk(prompt=120, completion=60, total=180),
+        ]
+        mock_completion.return_value = iter(chunks)
+        from core.services.litellm_client import llm_completion_stream
+
+        collector = []
+        text = "".join(llm_completion_stream(
+            model="gemini/gemini-2.5-flash", prompt="Hi", usage_collector=collector
+        ))
+
+        assert text == "Hello world"
+        assert len(collector) == 1
+        assert collector[0]["prompt_tokens"] == 120
+        assert collector[0]["completion_tokens"] == 60
+        assert collector[0]["total_tokens"] == 180
+
+    @patch('core.services.litellm_client.completion')
+    def test_no_collection_when_collector_is_none(self, mock_completion):
+        """Test streaming without collector does not set stream_options."""
+        chunks = [self._make_content_chunk("hi")]
+        mock_completion.return_value = iter(chunks)
+        from core.services.litellm_client import llm_completion_stream
+
+        list(llm_completion_stream(model="gemini/gemini-2.5-flash", prompt="Hi"))
+
+        call_kwargs = mock_completion.call_args[1]
+        assert "stream_options" not in call_kwargs
+
+    @patch('core.services.litellm_client.completion')
+    def test_sets_include_usage_in_stream_options(self, mock_completion):
+        """Test that include_usage=True is added to stream_options when collector provided."""
+        mock_completion.return_value = iter([self._make_content_chunk("hi")])
+        from core.services.litellm_client import llm_completion_stream
+
+        list(llm_completion_stream(
+            model="gemini/gemini-2.5-flash", prompt="Hi", usage_collector=[]
+        ))
+
+        call_kwargs = mock_completion.call_args[1]
+        assert call_kwargs["stream_options"]["include_usage"] is True
+
+    @patch('core.services.litellm_client.completion')
+    def test_merges_with_caller_provided_stream_options(self, mock_completion):
+        """Test that existing stream_options from **kwargs are preserved."""
+        mock_completion.return_value = iter([self._make_content_chunk("hi")])
+        from core.services.litellm_client import llm_completion_stream
+
+        list(llm_completion_stream(
+            model="gemini/gemini-2.5-flash",
+            prompt="Hi",
+            usage_collector=[],
+            stream_options={"custom_option": True},
+        ))
+
+        call_kwargs = mock_completion.call_args[1]
+        assert call_kwargs["stream_options"]["include_usage"] is True
+        assert call_kwargs["stream_options"]["custom_option"] is True
+
+    @pytest.mark.asyncio
+    @patch('core.services.litellm_client.acompletion')
+    async def test_async_stream_collects_usage_from_final_chunk(self, mock_acompletion):
+        """Test that llm_acompletion_stream collects usage from the final chunk."""
+        content_chunk = self._make_content_chunk("async hello")
+        usage_chunk = self._make_usage_chunk(prompt=300, completion=100, total=400)
+
+        async def _chunks():
+            yield content_chunk
+            yield usage_chunk
+
+        mock_acompletion.return_value = _chunks()
+        from core.services.litellm_client import llm_acompletion_stream
+
+        collector = []
+        text = ""
+        async for chunk in llm_acompletion_stream(
+            model="gemini/gemini-2.5-flash", prompt="Hi", usage_collector=collector
+        ):
+            text += chunk
+
+        assert text == "async hello"
+        assert len(collector) == 1
+        assert collector[0]["prompt_tokens"] == 300
+        assert collector[0]["completion_tokens"] == 100
+        assert collector[0]["total_tokens"] == 400
+
+    @pytest.mark.asyncio
+    @patch('core.services.litellm_client.acompletion')
+    async def test_async_stream_merges_stream_options(self, mock_acompletion):
+        """Test that async streaming merges stream_options rather than replacing."""
+        async def _chunks():
+            yield self._make_content_chunk("hi")
+
+        mock_acompletion.return_value = _chunks()
+        from core.services.litellm_client import llm_acompletion_stream
+
+        async for _ in llm_acompletion_stream(
+            model="gemini/gemini-2.5-flash",
+            prompt="Hi",
+            usage_collector=[],
+            stream_options={"custom_option": True},
+        ):
+            pass
+
+        call_kwargs = mock_acompletion.call_args[1]
+        assert call_kwargs["stream_options"]["include_usage"] is True
+        assert call_kwargs["stream_options"]["custom_option"] is True
 
 
 if __name__ == '__main__':

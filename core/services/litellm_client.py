@@ -58,6 +58,36 @@ logging.getLogger("litellm").setLevel(logging.WARNING)
 # =============================================================================
 
 
+def _extract_usage(response, model: str) -> Optional[dict]:
+    """Extract token usage from a LiteLLM response."""
+    usage = getattr(response, "usage", None)
+    if not usage:
+        return None
+    return {
+        "model": model,
+        "prompt_tokens": getattr(usage, "prompt_tokens", 0) or 0,
+        "completion_tokens": getattr(usage, "completion_tokens", 0) or 0,
+        "total_tokens": getattr(usage, "total_tokens", 0) or 0,
+    }
+
+
+def _collect_usage(usage_data: Optional[dict], collector: Optional[list]) -> None:
+    """Append usage data to collector if both are present."""
+    if collector is not None and usage_data is not None:
+        collector.append(usage_data)
+
+
+def aggregate_usage(usage_collector: list) -> dict:
+    """Sum token counts across multiple LLM calls for one message."""
+    prompt = sum(e.get("prompt_tokens", 0) for e in usage_collector if e)
+    completion = sum(e.get("completion_tokens", 0) for e in usage_collector if e)
+    return {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": prompt + completion,
+    }
+
+
 def _log_cache_metrics(response, model: str) -> None:
     """Log Gemini context cache hit metrics from a LiteLLM response."""
     try:
@@ -88,6 +118,8 @@ __all__ = [
     "llm_completion_stream",
     "llm_acompletion_stream",
     "llm_route_query",
+    # Usage tracking
+    "aggregate_usage",
     # Utilities (re-exported from llm_utils)
     "sanitize_error_message",
     "resolve_model_alias",
@@ -124,6 +156,7 @@ def llm_completion(
     max_retries: int = DEFAULT_MAX_RETRIES,
     cache_system_prompt: bool = False,
     cache_ttl: Optional[str] = None,
+    usage_collector: Optional[list] = None,
     **kwargs,
 ) -> str:
     """Make a synchronous LLM completion call via LiteLLM.
@@ -185,6 +218,7 @@ def llm_completion(
             response = completion(**call_kwargs)
 
             _log_cache_metrics(response, resolved_model)
+            _collect_usage(_extract_usage(response, resolved_model), usage_collector)
             return response.choices[0].message.content or ""
 
         except Exception as e:
@@ -222,6 +256,7 @@ async def llm_acompletion(
     max_retries: int = DEFAULT_MAX_RETRIES,
     cache_system_prompt: bool = False,
     cache_ttl: Optional[str] = None,
+    usage_collector: Optional[list] = None,
     **kwargs,
 ) -> str:
     """Make an asynchronous LLM completion call via LiteLLM.
@@ -283,6 +318,7 @@ async def llm_acompletion(
             response = await acompletion(**call_kwargs)
 
             _log_cache_metrics(response, resolved_model)
+            _collect_usage(_extract_usage(response, resolved_model), usage_collector)
             return response.choices[0].message.content or ""
 
         except Exception as e:
@@ -319,6 +355,7 @@ def llm_completion_stream(
     max_retries: int = DEFAULT_MAX_RETRIES,
     cache_system_prompt: bool = False,
     cache_ttl: Optional[str] = None,
+    usage_collector: Optional[list] = None,
     **kwargs,
 ) -> Generator[str, None, None]:
     """Make a synchronous streaming LLM completion call via LiteLLM.
@@ -376,9 +413,18 @@ def llm_completion_stream(
             )
             if thinking_param:
                 call_kwargs["thinking"] = thinking_param
+            if usage_collector is not None:
+                existing = call_kwargs.get("stream_options") or {}
+                call_kwargs["stream_options"] = {**existing, "include_usage": True}
             response = completion(**call_kwargs)
 
+            stream_usage = None
             for chunk in response:
+                # Capture usage from the final stream chunk
+                if usage_collector is not None:
+                    chunk_usage = getattr(chunk, "usage", None)
+                    if chunk_usage:
+                        stream_usage = chunk_usage
                 if not chunk.choices:
                     continue
                 delta = getattr(chunk.choices[0], 'delta', None)
@@ -387,6 +433,16 @@ def llm_completion_stream(
                 content = getattr(delta, 'content', None)
                 if content:
                     yield content
+
+            # Collect usage after stream completes
+            if usage_collector is not None and stream_usage:
+                usage_data = {
+                    "model": resolved_model,
+                    "prompt_tokens": getattr(stream_usage, "prompt_tokens", 0) or 0,
+                    "completion_tokens": getattr(stream_usage, "completion_tokens", 0) or 0,
+                    "total_tokens": getattr(stream_usage, "total_tokens", 0) or 0,
+                }
+                usage_collector.append(usage_data)
 
             # If we get here, streaming completed successfully
             return
@@ -424,6 +480,7 @@ async def llm_acompletion_stream(
     max_retries: int = DEFAULT_MAX_RETRIES,
     cache_system_prompt: bool = False,
     cache_ttl: Optional[str] = None,
+    usage_collector: Optional[list] = None,
     **kwargs,
 ) -> AsyncGenerator[str, None]:
     """Make an asynchronous streaming LLM completion call via LiteLLM.
@@ -481,9 +538,18 @@ async def llm_acompletion_stream(
             )
             if thinking_param:
                 call_kwargs["thinking"] = thinking_param
+            if usage_collector is not None:
+                existing = call_kwargs.get("stream_options") or {}
+                call_kwargs["stream_options"] = {**existing, "include_usage": True}
             response = await acompletion(**call_kwargs)
 
+            stream_usage = None
             async for chunk in response:
+                # Capture usage from the final stream chunk
+                if usage_collector is not None:
+                    chunk_usage = getattr(chunk, "usage", None)
+                    if chunk_usage:
+                        stream_usage = chunk_usage
                 if not chunk.choices:
                     continue
                 delta = getattr(chunk.choices[0], 'delta', None)
@@ -492,6 +558,16 @@ async def llm_acompletion_stream(
                 content = getattr(delta, 'content', None)
                 if content:
                     yield content
+
+            # Collect usage after stream completes
+            if usage_collector is not None and stream_usage:
+                usage_data = {
+                    "model": resolved_model,
+                    "prompt_tokens": getattr(stream_usage, "prompt_tokens", 0) or 0,
+                    "completion_tokens": getattr(stream_usage, "completion_tokens", 0) or 0,
+                    "total_tokens": getattr(stream_usage, "total_tokens", 0) or 0,
+                }
+                usage_collector.append(usage_data)
 
             # If we get here, streaming completed successfully
             return
@@ -525,6 +601,7 @@ async def llm_acompletion_stream(
 def llm_route_query(
     user_query: str,
     chat_history: Optional[List[Dict[str, str]]] = None,
+    usage_collector: Optional[list] = None,
 ) -> Tuple[str, str, str, str, bool]:
     """Route a query to the appropriate model based on complexity.
 
@@ -579,6 +656,7 @@ def llm_route_query(
             temperature=0.0,
             enable_thinking=False,
             thinking_budget=0,
+            usage_collector=usage_collector,
         )
 
         response_text = response.strip() if response else "complex|True|Defaulting|Defaulting"

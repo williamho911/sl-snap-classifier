@@ -263,6 +263,7 @@ class GeminiCacheManager:
         contents: str,
         temperature: float = 0.5,
         enable_thinking: bool = True,
+        usage_collector: Optional[list] = None,
     ) -> Generator[str, None, None]:
         """Stream content generation using an explicit cache.
 
@@ -295,9 +296,21 @@ class GeminiCacheManager:
             ),
         )
 
+        usage_metadata = None
         for chunk in response:
             if chunk.text:
                 yield chunk.text
+            um = getattr(chunk, "usage_metadata", None)
+            if um:
+                usage_metadata = um
+
+        if usage_collector is not None and usage_metadata:
+            usage_collector.append({
+                "model": model,
+                "prompt_tokens": getattr(usage_metadata, "prompt_token_count", 0) or 0,
+                "completion_tokens": getattr(usage_metadata, "candidates_token_count", 0) or 0,
+                "total_tokens": getattr(usage_metadata, "total_token_count", 0) or 0,
+            })
 
     def generate_content(
         self,
@@ -306,6 +319,7 @@ class GeminiCacheManager:
         contents: str,
         temperature: float = 0.5,
         enable_thinking: bool = True,
+        usage_collector: Optional[list] = None,
     ) -> str:
         """Generate content using an explicit cache (non-streaming).
 
@@ -337,6 +351,16 @@ class GeminiCacheManager:
                 thinking_config=thinking_config,
             ),
         )
+
+        if usage_collector is not None:
+            um = getattr(response, "usage_metadata", None)
+            if um:
+                usage_collector.append({
+                    "model": model,
+                    "prompt_tokens": getattr(um, "prompt_token_count", 0) or 0,
+                    "completion_tokens": getattr(um, "candidates_token_count", 0) or 0,
+                    "total_tokens": getattr(um, "total_token_count", 0) or 0,
+                })
 
         return response.text or ""
 

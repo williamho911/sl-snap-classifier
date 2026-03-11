@@ -301,6 +301,9 @@ def process_rag_with_celery(
                 # Stream the chat-only response
                 stream_manager.publish_message(query_id, 'answer_start', 'Generating response...')
 
+                from core.services.litellm_client import aggregate_usage
+                usage_collector = []
+
                 final_answer = ""
                 try:
                     for chunk in llm_completion_stream(
@@ -309,6 +312,7 @@ def process_rag_with_celery(
                         system_prompt=system_prompt,
                         chat_history=history,
                         enable_thinking=False,
+                        usage_collector=usage_collector,
                     ):
                         if is_query_cancelled(query_id):
                             print(f"🛑 [CELERY-{request_id}] Query {query_id} cancelled during chat-only streaming")
@@ -350,19 +354,22 @@ def process_rag_with_celery(
                         loop = asyncio.new_event_loop()
                         asyncio.set_event_loop(loop)
                         try:
+                            chat_only_metadata = {
+                                        'model': model,
+                                        'routed_model': active_model,
+                                        'processing_time': total_time,
+                                        'chat_only': True,
+                                        'message_type': 'text',
+                                    }
+                            if usage_collector:
+                                chat_only_metadata.update(aggregate_usage(usage_collector))
                             message_id = loop.run_until_complete(
                                 chat_service.add_message(
                                     chat_id=chat_id,
                                     role='assistant',
                                     content=final_answer,
                                     sequence=message_sequence,
-                                    metadata={
-                                        'model': model,
-                                        'routed_model': active_model,
-                                        'processing_time': total_time,
-                                        'chat_only': True,
-                                        'message_type': 'text'
-                                    }
+                                    metadata=chat_only_metadata,
                                 )
                             )
                             print(f"💾 [CELERY-{request_id}] Saved chat-only assistant message {message_id} to chat {chat_id}")
@@ -579,11 +586,12 @@ def process_single_chunk_parallel(self, chunk_data: List[Dict[str, Any]], chunk_
         from core.services.ai_processing_service import process_chunk_with_ai
 
         # Process chunk using actual AI function in sync context
+        usage_collector = []
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         try:
             result = loop.run_until_complete(
-                process_chunk_with_ai(chunk_data, chunk_idx, question, model, enable_dynamic_thinking)
+                process_chunk_with_ai(chunk_data, chunk_idx, question, model, enable_dynamic_thinking, usage_collector=usage_collector)
             )
         finally:
             loop.close()
@@ -619,7 +627,8 @@ def process_single_chunk_parallel(self, chunk_data: List[Dict[str, Any]], chunk_
             "record_count": len(chunk_data),
             "processing_time": processing_time,
             "worker_id": worker_id,
-            "task_id": task_id
+            "task_id": task_id,
+            "usage": usage_collector[0] if usage_collector else None,
         }
 
     except Exception as e:
@@ -662,7 +671,11 @@ def combine_chunk_results(self, chunk_results: List[Dict[str, Any]], query_id: s
 
         # Import stream manager
         from core.services.redis_stream_manager import RedisStreamManager
+        from core.services.litellm_client import aggregate_usage
         stream_manager = RedisStreamManager()
+
+        # Usage collector for synthesis call(s)
+        usage_collector = []
 
         # Check for cancellation at the start of combining
         if is_query_cancelled(query_id):
@@ -764,7 +777,7 @@ def combine_chunk_results(self, chunk_results: List[Dict[str, Any]], query_id: s
 
                 print(f"🔄 [CHORD-{request_id}] Starting synthesis streaming (model: {model}, styles: {answer_styles}, thinking: {enable_dynamic_thinking})...")
                 # Capture the accumulated answer from synthesis
-                final_answer = stream_synthesis_with_gemini(question, successful_results, query_id, stream_manager, model, answer_styles, enable_dynamic_thinking)
+                final_answer = stream_synthesis_with_gemini(question, successful_results, query_id, stream_manager, model, answer_styles, enable_dynamic_thinking, usage_collector=usage_collector)
                 print(f"✅ [CHORD-{request_id}] Synthesis streaming completed ({len(final_answer) if final_answer else 0} chars)")
 
             except Exception as e:
@@ -809,13 +822,10 @@ def combine_chunk_results(self, chunk_results: List[Dict[str, Any]], query_id: s
                 loop = asyncio.new_event_loop()
                 asyncio.set_event_loop(loop)
                 try:
-                    message_id = loop.run_until_complete(
-                        chat_service.add_message(
-                            chat_id=chat_id,
-                            role='assistant',
-                            content=final_answer,
-                            sequence=message_sequence,
-                            metadata={
+                    # Collect usage from chunk results + synthesis
+                    chunk_usage_list = [r.get("usage") for r in sorted_chunk_results if r and r.get("usage")]
+                    all_usage = chunk_usage_list + usage_collector
+                    rag_metadata = {
                                 'model': model,
                                 'processing_time': total_time,
                                 'chunks_processed': len(successful_results),
@@ -823,8 +833,17 @@ def combine_chunk_results(self, chunk_results: List[Dict[str, Any]], query_id: s
                                 'answer_styles': answer_styles,
                                 # Store related data (UIDs per chunk) for display
                                 'related_data': all_raw_data_items if all_raw_data_items else [],
-                                'message_type': 'final_answer_with_related_data' if all_raw_data_items else 'text'
-                            }
+                                'message_type': 'final_answer_with_related_data' if all_raw_data_items else 'text',
+                    }
+                    if all_usage:
+                        rag_metadata.update(aggregate_usage(all_usage))
+                    message_id = loop.run_until_complete(
+                        chat_service.add_message(
+                            chat_id=chat_id,
+                            role='assistant',
+                            content=final_answer,
+                            sequence=message_sequence,
+                            metadata=rag_metadata,
                         )
                     )
                     print(f"💾 [CHORD-{request_id}] Saved assistant message {message_id} to chat {chat_id} (seq={message_sequence}, related_data_chunks={len(all_raw_data_items) if all_raw_data_items else 0})")

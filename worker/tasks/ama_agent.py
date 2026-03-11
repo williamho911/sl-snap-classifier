@@ -189,6 +189,8 @@ def process_ama_agent(
             from core.services.litellm_client import llm_completion_stream
             from core.services.analytics.agent_service import _describe_active_filters
 
+            usage_collector = []
+
             stream_manager.publish_message(query_id, "analysis_complete", "Chat-only response")
             stream_manager.publish_message(query_id, "raw_data_complete", json.dumps([]))
             stream_manager.publish_message(query_id, "answer_start", "Generating response...")
@@ -216,6 +218,7 @@ def process_ama_agent(
                     system_prompt=chat_system_prompt,
                     temperature=0.7,
                     enable_thinking=enable_dynamic_thinking,
+                    usage_collector=usage_collector,
                 ):
                     final_answer += text_chunk
                     stream_manager.publish_message(
@@ -232,7 +235,10 @@ def process_ama_agent(
             raw_data_items = []
         else:
             # ── Phase 1: Agent runs tools ────────────────────────────────────
+            from core.services.litellm_client import aggregate_usage
             from core.services.analytics.agent_service import AnalyticsAgentService
+
+            usage_collector = []
 
             service = AnalyticsAgentService()
 
@@ -267,6 +273,15 @@ def process_ama_agent(
             agent_narrative = result.get("narrative", "")
             charts = result.get("charts", [])
             uids = result.get("uids", [])
+
+            # Collect agent reasoning token usage
+            agent_token_usage = result.get("agent_token_usage")
+            if agent_token_usage:
+                usage_collector.append(agent_token_usage)
+
+            # Collect tool-internal LLM usage (analyze_comments chunks)
+            tool_token_usage = result.get("tool_token_usage", [])
+            usage_collector.extend(tool_token_usage)
 
             # Safety net: if _parse_result fell through to fallback and the
             # narrative is actually raw JSON with nested narrative/charts,
@@ -454,6 +469,7 @@ def process_ama_agent(
                         prompt=synthesis_prompt,
                         temperature=0.5,
                         enable_thinking=enable_thinking,
+                        usage_collector=usage_collector,
                     ):
                         buffered += text_chunk
 
@@ -472,6 +488,7 @@ def process_ama_agent(
                     final_answer = stream_synthesis_with_gemini(
                         question, synthesis_segments, query_id, stream_manager,
                         model_alias, answer_styles, enable_dynamic_thinking,
+                        usage_collector=usage_collector,
                     )
                     print(f"✅ [AMA-AGENT-{request_id}] Synthesis done ({len(final_answer) if final_answer else 0} chars)")
 
@@ -509,19 +526,22 @@ def process_ama_agent(
                 from core.services.chat_service import ChatService
                 chat_service = ChatService()
 
+                agent_metadata = {
+                    "model": model,
+                    "processing_time": total_time,
+                    "charts": charts,
+                    "related_data": raw_data_items,
+                    "message_type": "final_answer_with_related_data" if raw_data_items else "ama_agent",
+                }
+                if usage_collector:
+                    agent_metadata.update(aggregate_usage(usage_collector))
                 message_id = _sync_run(
                     chat_service.add_message(
                         chat_id=chat_id,
                         role="assistant",
                         content=final_answer,
                         sequence=message_sequence,
-                        metadata={
-                            "model": model,
-                            "processing_time": total_time,
-                            "charts": charts,
-                            "related_data": raw_data_items,
-                            "message_type": "final_answer_with_related_data" if raw_data_items else "ama_agent",
-                        },
+                        metadata=agent_metadata,
                     )
                 )
                 print(f"💾 [AMA-AGENT-{request_id}] Saved message {message_id} to chat {chat_id}")
