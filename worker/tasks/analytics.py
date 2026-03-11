@@ -118,8 +118,19 @@ def process_analytics_with_celery(
         # ── Phase 2: Send raw_data_complete (unblocks frontend) ────────────
         raw_data_items = []
         if uids:
+            # Send a brief summary for the Related Data section, not the
+            # full narrative (which is already shown as the main answer).
+            brief = ""
+            if agent_narrative:
+                excerpt = agent_narrative[:500]
+                for end in ('.', '。', '\n\n'):
+                    last = excerpt.rfind(end)
+                    if last > 100:
+                        excerpt = excerpt[:last + 1]
+                        break
+                brief = excerpt.strip()
             raw_data_items.append({
-                "answer": agent_narrative if agent_narrative else "Analytics result",
+                "answer": brief or "Analytics result — expand to see related data",
                 "UIDs": uids,
             })
         stream_manager.publish_message(

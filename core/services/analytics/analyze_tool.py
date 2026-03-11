@@ -8,6 +8,7 @@ Sampling keeps latency low (~20-30s) while still capturing all major themes.
 
 import logging
 import random
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List, Optional
 
@@ -56,7 +57,6 @@ def _analyze_one_chunk(
     )
 
     try:
-        import time
         t0 = time.monotonic()
         logger.warning(f"[analyze] chunk {chunk_idx} starting LLM call")
         response = llm_completion(
@@ -230,7 +230,7 @@ class AnalyzeCommentsTool(Tool):
             if self._on_progress:
                 self._on_progress("Generating insights from analysis...")
 
-            # ── Phase 4: Combine ───────────────────────────────────────────
+            # ── Phase 4: Synthesize segments into a single summary ─────────
             combined = []
             for idx, result in enumerate(chunk_results):
                 if result and "Error in segment" not in result:
@@ -239,11 +239,48 @@ class AnalyzeCommentsTool(Tool):
             if not combined:
                 return f"Analyzed {sample_size} comments in {num_chunks} segments but all segments failed."
 
-            header = (
-                f"Deep analysis of {total_in_db:,} comments "
-                f"across {num_chunks} segments:\n\n"
-            )
-            return header + "\n\n".join(combined)
+            # For small numbers of segments, return raw concatenation
+            if len(combined) <= 3:
+                header = (
+                    f"Deep analysis of {total_in_db:,} comments "
+                    f"across {num_chunks} segments:\n\n"
+                )
+                return header + "\n\n".join(combined)
+
+            # For many segments, synthesize with a fast LLM call to reduce
+            # the token load on the agent's next step
+            try:
+                from core.services.litellm_client import llm_completion
+                from core.services.llm_utils import resolve_model_alias
+
+                raw_combined = "\n\n".join(combined)
+                synthesis_prompt = (
+                    f"You analyzed {total_in_db:,} customer comments across "
+                    f"{num_chunks} segments to answer: {question}\n\n"
+                    f"Below are the per-segment results. Synthesize them into a "
+                    f"single comprehensive answer. Preserve specific UIDs and "
+                    f"quotes. Do NOT lose any key themes or data points.\n\n"
+                    f"{raw_combined}"
+                )
+
+                t_synth = time.monotonic()
+                logger.warning(f"[analyze] synthesizing {len(combined)} segments...")
+                summary = llm_completion(
+                    model=resolve_model_alias(self._model_alias),
+                    prompt=synthesis_prompt,
+                    system_prompt="Synthesize the analysis segments into one cohesive, detailed answer. Keep all UIDs and specific examples.",
+                    temperature=0.5,
+                    enable_thinking=False,
+                )
+                logger.warning(f"[analyze] synthesis done in {time.monotonic() - t_synth:.1f}s ({len(summary)} chars)")
+                return summary or "\n\n".join(combined)
+            except Exception as synth_err:
+                logger.warning(f"[analyze] synthesis failed, returning raw: {synth_err}")
+                header = (
+                    f"Deep analysis of {total_in_db:,} comments "
+                    f"across {num_chunks} segments:\n\n"
+                )
+                return header + "\n\n".join(combined)
 
         except Exception as e:
             error_msg = str(e)

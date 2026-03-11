@@ -322,8 +322,20 @@ def process_ama_agent(
             # ── Phase 2: Send raw_data_complete (unblocks frontend) ──────────
             raw_data_items = []
             if uids:
+                # Send a brief summary for the Related Data section, not the
+                # full narrative (which is already shown as the main answer).
+                brief = ""
+                if agent_narrative:
+                    # Take first ~300 chars, cut at last sentence boundary
+                    excerpt = agent_narrative[:500]
+                    for end in ('.', '。', '\n\n'):
+                        last = excerpt.rfind(end)
+                        if last > 100:
+                            excerpt = excerpt[:last + 1]
+                            break
+                    brief = excerpt.strip()
                 item = {
-                    "answer": agent_narrative if agent_narrative else "Analysis result",
+                    "answer": brief or "Analysis result — expand to see related data",
                     "UIDs": uids,
                 }
                 # Include dataset names so frontend can look up UIDs correctly
@@ -350,49 +362,42 @@ def process_ama_agent(
             # Detect whether the agent embedded chart fences in its narrative
             has_chart_fences = "```chart" in agent_narrative
 
-            # Build the context for synthesis
-            synthesis_segments = [agent_narrative] if not has_chart_fences else []
-            if has_chart_fences:
-                # Replace chart fences with placeholders so synthesis LLM
-                # doesn't mangle the JSON, then restore after.
-                from core.services.ai_processing_service import (
-                    extract_and_replace_chart_fences,
-                    restore_chart_fences,
-                )
-                narrative_with_placeholders, fence_strings = (
-                    extract_and_replace_chart_fences(agent_narrative)
-                )
-                synthesis_segments = [narrative_with_placeholders]
-                if charts:
-                    chart_summary = "\n".join(
-                        f"Chart: {c.get('title', 'Untitled')} — "
-                        f"labels: {c.get('data', {}).get('labels', [])}, "
-                        f"values: {c.get('data', {}).get('data', [])}"
-                        for c in charts
-                    )
-                    synthesis_segments.append(f"Chart Data:\n{chart_summary}")
+            if not has_chart_fences:
+                # No charts — stream the agent narrative directly.
+                # The analyze tool already synthesized chunk results, and the
+                # agent produced a final_answer, so an extra synthesis LLM call
+                # is redundant and slow.
+                print(f"🔄 [AMA-AGENT-{request_id}] Streaming agent narrative directly "
+                      f"({len(agent_narrative)} chars, no chart fences — skipping synthesis)")
+                final_answer = agent_narrative
+                stream_manager.publish_message(query_id, "answer_chunk", final_answer)
             else:
-                if charts:
-                    chart_summary = "\n".join(
-                        f"Chart: {c.get('title', 'Untitled')} — "
-                        f"labels: {c.get('data', {}).get('labels', [])}, "
-                        f"values: {c.get('data', {}).get('data', [])}"
-                        for c in charts
-                    )
-                    synthesis_segments.append(f"Chart Data:\n{chart_summary}")
-
-            try:
-                if answer_styles is None:
-                    answer_styles = ["CMRS Guidelines"]
-
-                if has_chart_fences:
-                    # ── Buffered synthesis path: collect all output, then
-                    #    restore chart fences and re-stream with atomic chunks.
+                # Charts present — need buffered synthesis to place chart
+                # markers at contextually relevant positions.
+                try:
                     from core.services.ai_processing_service import (
+                        extract_and_replace_chart_fences,
+                        restore_chart_fences,
                         SYNTHESIS_PROMPT_TEMPLATE,
                         CMRS_GUIDELINES,
                     )
                     from core.services.litellm_client import llm_completion_stream
+
+                    narrative_with_placeholders, fence_strings = (
+                        extract_and_replace_chart_fences(agent_narrative)
+                    )
+                    synthesis_segments = [narrative_with_placeholders]
+                    if charts:
+                        chart_summary = "\n".join(
+                            f"Chart: {c.get('title', 'Untitled')} — "
+                            f"labels: {c.get('data', {}).get('labels', [])}, "
+                            f"values: {c.get('data', {}).get('data', [])}"
+                            for c in charts
+                        )
+                        synthesis_segments.append(f"Chart Data:\n{chart_summary}")
+
+                    if answer_styles is None:
+                        answer_styles = ["CMRS Guidelines"]
 
                     combined_analysis = "\n\n".join(
                         f"Segment {i+1}: {seg}"
@@ -403,8 +408,7 @@ def process_ama_agent(
                         .replace("{question}", question)
                         .replace("{combined_analysis}", combined_analysis)
                     )
-                    # Build a description of what each chart marker represents,
-                    # including its data so the LLM can match it to context.
+                    # Build a description of what each chart marker represents
                     chart_mapping_lines = []
                     for i, fence in enumerate(fence_strings):
                         title = "Unknown chart"
@@ -421,7 +425,6 @@ def process_ama_agent(
                                 labels = data.get("labels", [])
                                 values = data.get("data", [])
                                 if labels and values:
-                                    # Show labels with values, e.g. "Positive (52.3%): 1234"
                                     pairs = [f"{l}: {v}" for l, v in zip(labels[:6], values[:6])]
                                     labels_str = f" — data: {', '.join(pairs)}"
                                     if len(labels) > 6:
@@ -433,7 +436,6 @@ def process_ama_agent(
                         )
                     chart_mapping = "\n".join(chart_mapping_lines)
 
-                    # Instruct synthesis to place chart markers at relevant positions
                     synthesis_prompt += (
                         "\n\nIMPORTANT: The text contains chart markers that "
                         "represent inline visualisations. Here is what each "
@@ -462,7 +464,6 @@ def process_ama_agent(
                     print(f"🔄 [AMA-AGENT-{request_id}] Buffered synthesis (model: {model_alias}, "
                           f"{len(fence_strings)} chart fences)...")
 
-                    # Buffer the full synthesis output
                     buffered = ""
                     for text_chunk in llm_completion_stream(
                         model=model_alias,
@@ -473,13 +474,13 @@ def process_ama_agent(
                     ):
                         buffered += text_chunk
 
-                    # Restore chart fences and re-stream with atomic chunks
                     final_answer = restore_chart_fences(buffered, fence_strings)
                     _stream_text_with_atomic_fences(
                         final_answer, query_id, stream_manager,
                     )
                     print(f"✅ [AMA-AGENT-{request_id}] Buffered synthesis done "
                           f"({len(final_answer)} chars)")
+
                 else:
                     # ── Direct streaming path (no chart fences — zero overhead)
                     from core.services.ai_processing_service import stream_synthesis_with_gemini
