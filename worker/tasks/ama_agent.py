@@ -331,14 +331,19 @@ def process_ama_agent(
                 # full narrative (which is already shown as the main answer).
                 brief = ""
                 if agent_narrative:
-                    # Take first ~300 chars, cut at last sentence boundary
-                    excerpt = agent_narrative[:500]
-                    for end in ('.', '。', '\n\n'):
-                        last = excerpt.rfind(end)
-                        if last > 100:
-                            excerpt = excerpt[:last + 1]
-                            break
-                    brief = excerpt.strip()
+                    # Take first ~500 chars, cut at last clean sentence boundary
+                    excerpt = agent_narrative[:600]
+                    # Try to cut at sentence-ending punctuation followed by space/newline
+                    best_cut = -1
+                    for end in ('. ', '.\n', '。', '\n\n'):
+                        pos = excerpt.rfind(end)
+                        if pos > 100:
+                            best_cut = max(best_cut, pos + len(end))
+                    if best_cut > 100:
+                        brief = excerpt[:best_cut].strip()
+                    else:
+                        # No clean sentence boundary found — use generic label
+                        brief = ""
                 item = {
                     "answer": brief or "Analysis result — expand to see related data",
                     "UIDs": uids,
