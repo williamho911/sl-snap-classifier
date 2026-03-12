@@ -43,6 +43,9 @@ class Chat(Base, TimestampMixin):
     # Soft delete flag
     is_archived = Column(Boolean, default=False, nullable=False, index=True)
 
+    # Active query ID (non-null means chat is currently processing)
+    active_query_id = Column(String(36), nullable=True)
+
     # Relationship to messages
     messages = relationship(
         "ChatMessage",

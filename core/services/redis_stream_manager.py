@@ -166,16 +166,19 @@ class RedisStreamManager:
         try:
             # Publish to Redis stream
             stream_key = f"query_stream:{query_id}"
-            self.sync_redis_client.xadd(stream_key, message_data)
-            
+            msg_id = self.sync_redis_client.xadd(stream_key, message_data)
+            print(f"📨 [Redis] xadd OK: type={message_type}, stream={stream_key}, msg_id={msg_id}")
+
             # Also publish to pub/sub for real-time notifications
             channel = f"query_updates:{query_id}"
             self.sync_redis_client.publish(channel, json.dumps(message_data))
-            
+
             # Set expiration for stream (20 minutes)
             self.sync_redis_client.expire(stream_key, 1200)
         except Exception as e:
-            print(f"⚠️ Redis publish error: {e}")
+            print(f"⚠️ Redis publish error: type={message_type}, error={e}")
+            import traceback
+            traceback.print_exc()
     
     def get_stream_messages(self, query_id: str, last_id: str = "0"):
         """

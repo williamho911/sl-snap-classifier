@@ -19,9 +19,9 @@ from core.services.analytics.sql_tool import _build_cte_sql, _build_sync_databas
 
 logger = logging.getLogger(__name__)
 
-_CHUNK_SIZE = 200          # comments per chunk (smaller = faster LLM calls)
-_MAX_PARALLEL = 20         # concurrent LLM calls
-_COMMENT_MAX_CHARS = 200   # truncate each comment to keep LLM prompts small
+_CHUNK_SIZE = 800          # comments per chunk (fewer chunks = fewer LLM calls)
+_MAX_PARALLEL = 10         # concurrent LLM calls
+_COMMENT_MAX_CHARS = 250   # truncate each comment to keep LLM prompts small
 _SAMPLE_SIZE = 5_000       # max comments to analyze (stratified sample)
 _MAX_COMMENTS = 50_000     # hard cap for the DB fetch
 
@@ -190,7 +190,9 @@ class AnalyzeCommentsTool(Tool):
             if sampled:
                 logger.warning(f"[analyze] sampled {sample_size} from {total_in_db} (stratified by sentiment)")
             if self._on_progress:
+                logger.warning(f"[analyze] sending progress: Analyzing {total_in_db:,} comments...")
                 self._on_progress(f"Analyzing {total_in_db:,} comments...")
+                logger.warning(f"[analyze] progress sent OK")
 
             # Collect UIDs (cap at 200 to avoid unbounded growth)
             for uid, _, _ in rows:
@@ -229,12 +231,22 @@ class AnalyzeCommentsTool(Tool):
                     except Exception as e:
                         chunk_results[idx] = f"Error in segment {idx + 1}: {str(e)[:200]}"
                     if self._on_progress:
-                        self._on_progress(f"Analyzing comments... ({done_count}/{num_chunks} segments)")
+                        logger.warning(f"[analyze] sending progress: chunk {done_count}/{num_chunks}")
+                        try:
+                            self._on_progress(f"Analyzing comments... ({done_count}/{num_chunks} segments)")
+                            logger.warning(f"[analyze] progress sent OK: chunk {done_count}/{num_chunks}")
+                        except Exception as prog_err:
+                            logger.warning(f"[analyze] progress send FAILED: {prog_err}")
 
             logger.warning(f"[analyze] all chunks done in {time.monotonic() - t1:.1f}s total")
 
             if self._on_progress:
-                self._on_progress("Generating insights from analysis...")
+                logger.warning(f"[analyze] sending progress: Generating insights...")
+                try:
+                    self._on_progress("Generating insights from analysis...")
+                    logger.warning(f"[analyze] progress sent OK: insights")
+                except Exception as prog_err:
+                    logger.warning(f"[analyze] progress send FAILED: {prog_err}")
 
             # ── Phase 4: Synthesize segments into a single summary ─────────
             combined = []

@@ -36,6 +36,7 @@ class ChatWithMessagesResponse(BaseModel):
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
     is_archived: bool = False
+    active_query_id: Optional[str] = None
     messages: List[ChatMessageResponse]
     total_messages: int
     message_limit: int

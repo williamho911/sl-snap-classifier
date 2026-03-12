@@ -133,6 +133,9 @@ async def ask_question(
             )
             print(f"[AMA] Saved user message {user_message_id} (seq={message_sequence})")
 
+            # Mark chat as actively processing
+            await chat_service.set_active_query_id(chat_id, query_id)
+
             # Increment sequence for assistant message
             message_sequence += 1
             print(f"[AMA] 📤 Will pass to Celery: chat_id={chat_id}, message_sequence={message_sequence}, user_id={user_id}")
@@ -314,6 +317,18 @@ async def cancel_query(query_id: str):
         print(f"❌ Error cancelling query {query_id}: {e}")
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Failed to cancel query: {str(e)}")
+
+
+@ama_router.get("/status/{query_id}")
+async def get_query_status(query_id: str):
+    """Check if a query is still active/processing."""
+    _lazy_load_redis_components()
+    status = None
+    if REDIS_AVAILABLE and stream_manager:
+        status_data = await stream_manager.get_query_status(query_id)
+        if status_data:
+            status = status_data.get('status')
+    return {"status": status, "query_id": query_id}
 
 
 # Request model for UID lookup

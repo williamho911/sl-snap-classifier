@@ -309,6 +309,7 @@ class ChatService:
                     'created_at': chat.created_at.isoformat() if chat.created_at else None,
                     'updated_at': chat.updated_at.isoformat() if chat.updated_at else None,
                     'is_archived': chat.is_archived,
+                    'active_query_id': str(chat.active_query_id) if chat.active_query_id else None,
                     'messages': [
                         {
                             'id': str(msg.id),
@@ -429,6 +430,42 @@ class ChatService:
             except Exception as e:
                 await session.rollback()
                 print(f"[ChatService] Error updating chat title: {e}")
+                raise
+            finally:
+                await session.close()
+
+    async def set_active_query_id(self, chat_id: str, query_id: str) -> None:
+        """Set the active query ID for a chat (marks it as currently processing)."""
+        async with self._get_session() as session:
+            try:
+                await session.execute(
+                    update(Chat)
+                    .where(Chat.id == UUID(chat_id))
+                    .values(active_query_id=query_id, updated_at=datetime.utcnow())
+                )
+                await session.commit()
+                print(f"[ChatService] Set active_query_id={query_id} on chat {chat_id}")
+            except Exception as e:
+                await session.rollback()
+                print(f"[ChatService] Error setting active_query_id: {e}")
+                raise
+            finally:
+                await session.close()
+
+    async def clear_active_query_id(self, chat_id: str) -> None:
+        """Clear the active query ID for a chat (marks processing as complete)."""
+        async with self._get_session() as session:
+            try:
+                await session.execute(
+                    update(Chat)
+                    .where(Chat.id == UUID(chat_id))
+                    .values(active_query_id=None, updated_at=datetime.utcnow())
+                )
+                await session.commit()
+                print(f"[ChatService] Cleared active_query_id on chat {chat_id}")
+            except Exception as e:
+                await session.rollback()
+                print(f"[ChatService] Error clearing active_query_id: {e}")
                 raise
             finally:
                 await session.close()

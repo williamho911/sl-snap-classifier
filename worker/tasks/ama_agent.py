@@ -85,7 +85,7 @@ def _stream_text_with_atomic_fences(
 
 
 @celery_app.task(bind=True, name="process_ama_agent",
-                 soft_time_limit=300, time_limit=330)  # 5-min soft + 30s grace
+                 soft_time_limit=600, time_limit=630)  # 10-min soft + 30s grace
 def process_ama_agent(
     self,
     query_id: str,
@@ -254,7 +254,12 @@ def process_ama_agent(
                 if stream_manager.is_cancelled(query_id):
                     print(f"🛑 [AMA-AGENT-{request_id}] Cancelled during agent step")
                     raise KeyboardInterrupt("Query cancelled by user")
-                stream_manager.publish_message(query_id, "segment_progress", status_text)
+                try:
+                    print(f"📡 [AMA-AGENT-{request_id}] on_step publishing: {status_text[:80]}")
+                    stream_manager.publish_message(query_id, "segment_progress", status_text)
+                    print(f"✅ [AMA-AGENT-{request_id}] on_step published OK")
+                except Exception as e:
+                    print(f"❌ [AMA-AGENT-{request_id}] on_step publish FAILED: {e}")
 
             # Check if cancelled before starting agent
             if _check_cancelled():
@@ -535,6 +540,15 @@ def process_ama_agent(
                 print(f"⚠️ [AMA-AGENT-{request_id}] Failed to save chat message: {chat_error}")
                 traceback.print_exc()
 
+        # Clear active query on successful completion
+        if chat_id:
+            try:
+                from core.services.chat_service import ChatService, run_async
+                cs = ChatService()
+                run_async(cs.clear_active_query_id(chat_id))
+            except Exception:
+                pass
+
         return {
             "status": "completed",
             "total_time": total_time,
@@ -555,6 +569,13 @@ def process_ama_agent(
             stream_manager.publish_message(query_id, "complete", "Query cancelled")
         except Exception:
             pass
+        if chat_id:
+            try:
+                from core.services.chat_service import ChatService, run_async
+                cs = ChatService()
+                run_async(cs.clear_active_query_id(chat_id))
+            except Exception:
+                pass
         return {"status": "cancelled"}
 
     except SoftTimeLimitExceeded:
@@ -562,13 +583,20 @@ def process_ama_agent(
         try:
             from core.services.redis_stream_manager import RedisStreamManager
             stream_manager = RedisStreamManager()
-            timeout_msg = "The analysis took too long (5-minute limit). Please try a simpler question or narrow your filters."
+            timeout_msg = "The analysis took too long (10-minute limit). Please try a simpler question or narrow your filters."
             stream_manager.publish_message(query_id, "raw_data_complete", json.dumps([]))
             stream_manager.publish_message(query_id, "answer_start", "Timeout")
             stream_manager.publish_message(query_id, "answer_chunk", timeout_msg)
             stream_manager.publish_message(query_id, "complete", timeout_msg)
         except Exception:
             pass
+        if chat_id:
+            try:
+                from core.services.chat_service import ChatService, run_async
+                cs = ChatService()
+                run_async(cs.clear_active_query_id(chat_id))
+            except Exception:
+                pass
         return {"status": "timeout"}
 
     except Exception as e:
@@ -590,5 +618,13 @@ def process_ama_agent(
             )
         except Exception:
             pass
+
+        if chat_id:
+            try:
+                from core.services.chat_service import ChatService, run_async
+                cs = ChatService()
+                run_async(cs.clear_active_query_id(chat_id))
+            except Exception:
+                pass
 
         return {"status": "error", "error": str(e)}
