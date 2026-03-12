@@ -481,28 +481,13 @@ def process_ama_agent(
                     print(f"✅ [AMA-AGENT-{request_id}] Buffered synthesis done "
                           f"({len(final_answer)} chars)")
 
-                else:
-                    # ── Direct streaming path (no chart fences — zero overhead)
-                    from core.services.ai_processing_service import stream_synthesis_with_gemini
-
-                    print(f"🔄 [AMA-AGENT-{request_id}] Starting synthesis streaming (model: {model_alias})...")
-                    final_answer = stream_synthesis_with_gemini(
-                        question, synthesis_segments, query_id, stream_manager,
-                        model_alias, answer_styles, enable_dynamic_thinking,
-                        usage_collector=usage_collector,
-                    )
-                    print(f"✅ [AMA-AGENT-{request_id}] Synthesis done ({len(final_answer) if final_answer else 0} chars)")
-
-            except Exception as synth_err:
-                print(f"⚠️ [AMA-AGENT-{request_id}] Synthesis error: {synth_err}")
-                # Fallback: stream the agent's raw narrative
-                final_answer = agent_narrative
-                if has_chart_fences:
+                except Exception as synth_err:
+                    print(f"⚠️ [AMA-AGENT-{request_id}] Synthesis error: {synth_err}")
+                    # Fallback: stream the agent's raw narrative
+                    final_answer = agent_narrative
                     _stream_text_with_atomic_fences(
                         final_answer, query_id, stream_manager,
                     )
-                else:
-                    stream_manager.publish_message(query_id, "answer_chunk", final_answer)
 
         # ── Phase 5: Complete ────────────────────────────────────────────
         total_time = time.time() - start_time

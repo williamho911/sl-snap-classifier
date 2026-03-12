@@ -10,7 +10,7 @@ import logging
 import random
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from sqlalchemy import create_engine, text
 from smolagents import Tool
@@ -137,6 +137,7 @@ class AnalyzeCommentsTool(Tool):
         filters: Dict[str, Any],
         model_alias: str = "Fast",
         engine=None,
+        on_progress: Optional[Callable[[str], None]] = None,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -153,6 +154,7 @@ class AnalyzeCommentsTool(Tool):
         self._collected_uids: List[str] = []
         self._invocation_count = 0
         self.usage_collector: List[dict] = []
+        self._on_progress = on_progress
 
     def forward(self, question: str) -> str:
         """Run deep chunked analysis over a stratified sample of the dataset."""
@@ -187,6 +189,9 @@ class AnalyzeCommentsTool(Tool):
 
             if sampled:
                 logger.warning(f"[analyze] sampled {sample_size} from {total_in_db} (stratified by sentiment)")
+            if self._on_progress:
+                self._on_progress(f"Analyzing {total_in_db:,} comments...")
+
             # Collect UIDs (cap at 200 to avoid unbounded growth)
             for uid, _, _ in rows:
                 if uid is not None and len(self._collected_uids) < 200:
@@ -223,7 +228,8 @@ class AnalyzeCommentsTool(Tool):
                         chunk_results[idx] = future.result()
                     except Exception as e:
                         chunk_results[idx] = f"Error in segment {idx + 1}: {str(e)[:200]}"
-
+                    if self._on_progress:
+                        self._on_progress(f"Analyzing comments... ({done_count}/{num_chunks} segments)")
 
             logger.warning(f"[analyze] all chunks done in {time.monotonic() - t1:.1f}s total")
 
