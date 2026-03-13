@@ -614,7 +614,11 @@ def process_ama_agent(
             from core.services.redis_stream_manager import RedisStreamManager
             stream_manager = RedisStreamManager()
 
-            error_msg = f"Processing failed: {str(e)}"
+            error_msg = (
+                "The analysis took longer than expected and the connection was temporarily interrupted. "
+                "This can happen during peak usage or with large datasets. "
+                "Please try asking your question again."
+            )
             stream_manager.publish_message(query_id, "raw_data_complete", json.dumps([]))
             stream_manager.publish_message(query_id, "answer_start", "Error")
             stream_manager.publish_message(query_id, "answer_chunk", error_msg)
