@@ -218,7 +218,7 @@ class AnalyticsSQLTool(Tool):
             with self._engine.connect() as conn:
                 # Read-only transaction + timeout
                 conn.execute(text("SET TRANSACTION READ ONLY"))
-                conn.execute(text("SET statement_timeout = '30s'"))
+                conn.execute(text("SET statement_timeout = '15s'"))
 
                 result = conn.execute(text(full_sql), self._cte_params)
                 columns = list(result.keys())
