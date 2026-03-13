@@ -28,6 +28,8 @@ class RotatingKeyLiteLLMModel(LiteLLMModel):
 
         # Get initial key — will be refreshed per-call
         api_key = get_next_api_key(self._provider)
+        # 60s timeout prevents a single LLM call from blocking the entire agent
+        kwargs.setdefault("timeout", 60)
         super().__init__(model_id=model_id, api_key=api_key, **kwargs)
 
     def generate(self, messages, **kwargs):

@@ -168,6 +168,10 @@ def process_ama_agent(
             })
             stream_manager.publish_message(query_id, "routing_info", routing_info)
 
+        # Force Gemini 3 for all AMA agent queries regardless of user selection
+        model_alias = "Thinking"
+        print(f"🤖 [AMA-AGENT-{request_id}] Forced model: Thinking (gemini-3-flash-preview)")
+
         # Helper to check if the query was cancelled
         def _check_cancelled():
             if stream_manager.is_cancelled(query_id):
@@ -255,9 +259,7 @@ def process_ama_agent(
                     print(f"🛑 [AMA-AGENT-{request_id}] Cancelled during agent step")
                     raise KeyboardInterrupt("Query cancelled by user")
                 try:
-                    print(f"📡 [AMA-AGENT-{request_id}] on_step publishing: {status_text[:80]}")
                     stream_manager.publish_message(query_id, "segment_progress", status_text)
-                    print(f"✅ [AMA-AGENT-{request_id}] on_step published OK")
                 except Exception as e:
                     print(f"❌ [AMA-AGENT-{request_id}] on_step publish FAILED: {e}")
 
@@ -584,7 +586,7 @@ def process_ama_agent(
         return {"status": "cancelled"}
 
     except SoftTimeLimitExceeded:
-        print(f"⏰ [AMA-AGENT-{request_id}] Hit 5-minute timeout")
+        print(f"⏰ [AMA-AGENT-{request_id}] Hit 10-minute timeout")
         try:
             from core.services.redis_stream_manager import RedisStreamManager
             stream_manager = RedisStreamManager()
