@@ -633,7 +633,11 @@ class AnalyticsAgentService:
         except Exception as e:
             logger.exception("Agent failed")
             return {
-                "narrative": f"I encountered an error while analyzing the data: {str(e)}",
+                "narrative": (
+                    "The analysis took longer than expected and the connection was temporarily interrupted. "
+                    "This can happen during peak usage or with large datasets. "
+                    "Please try asking your question again."
+                ),
                 "charts": [],
                 "uids": [],
                 "error": True,
