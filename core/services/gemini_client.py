@@ -293,7 +293,7 @@ class GeminiClient:
                     response_text = llm_completion(
                         model=self.MODEL_NAME,
                         prompt=full_prompt,
-                        temperature=0.6,
+                        temperature=0.25,
                         response_format={"type": "json_object"},
                         enable_thinking=False,
                         thinking_budget=0,
