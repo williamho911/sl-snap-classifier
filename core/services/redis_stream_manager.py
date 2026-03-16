@@ -166,8 +166,7 @@ class RedisStreamManager:
         try:
             # Publish to Redis stream
             stream_key = f"query_stream:{query_id}"
-            msg_id = self.sync_redis_client.xadd(stream_key, message_data)
-            print(f"📨 [Redis] xadd OK: type={message_type}, stream={stream_key}, msg_id={msg_id}")
+            self.sync_redis_client.xadd(stream_key, message_data)
 
             # Also publish to pub/sub for real-time notifications
             channel = f"query_updates:{query_id}"
@@ -325,9 +324,6 @@ class RedisStreamManager:
             is_cancelled = result is not None and (
                 result == b"true" or result == "true"
             )
-
-            if is_cancelled:
-                print(f"🛑 [CANCEL] Query {query_id} is cancelled")
 
             return is_cancelled
 

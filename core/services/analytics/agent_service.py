@@ -7,7 +7,7 @@ execution, no sandbox needed) — all computation happens via SQL queries
 and tool invocations scoped to the client's dataset ACL.
 
 The agent has no fixed step limit — it runs until it produces a final answer
-or hits the 5-minute task timeout enforced by the Celery worker.
+or hits the 10-minute task timeout enforced by the Celery worker.
 """
 
 import json
@@ -28,6 +28,24 @@ from core.services.analytics.sql_tool import (
 from core.services.analytics.search_tool import SearchCommentsTool
 from core.services.analytics.analyze_tool import AnalyzeCommentsTool
 from core.services.analytics.think_tool import ThinkTool
+
+logger = logging.getLogger(__name__)
+
+# Suppress smolagents verbose output (full tool args, observations, ╭──╮ boxes)
+# but keep step summary lines (duration + token counts).
+class _SmolagentsFilter(logging.Filter):
+    """Allow only step-summary lines through (e.g. '[Step 3: Duration …]')."""
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        # Keep step summary lines and "New run" marker
+        if "[Step " in msg and "Duration" in msg:
+            return True
+        if "New run" in msg:
+            return True
+        return False
+
+_smol_logger = logging.getLogger("smolagents")
+_smol_logger.addFilter(_SmolagentsFilter())
 
 _TOOL_LABELS = {
     "think": "Thinking",
@@ -319,18 +337,20 @@ class AnalyticsAgentService:
             tools=tools,
             model=llm_model,
             instructions=instructions,
-            max_steps=100,  # High cap; 5-min Celery timeout is the real limit
+            max_steps=100,  # High cap; 10-min Celery timeout is the real limit
             step_callbacks=[_step_callback],
         )
 
         # Build prompt with history context if available
-        prompt = question
+        # Append urgency hint to the question for LLM only (not saved to DB)
+        fast_question = question + ". Give me a fast answer ASAP!"
+        prompt = fast_question
         if history:
             history_text = "\n".join(
                 f"{msg.get('role', 'user')}: {msg.get('content', '')}"
                 for msg in history[-5:]
             )
-            prompt = f"Recent conversation:\n{history_text}\n\nCurrent question: {question}"
+            prompt = f"Recent conversation:\n{history_text}\n\nCurrent question: {fast_question}"
 
         prompt += (
             "\n\nRemember: call final_answer() with a plain markdown string. "
@@ -556,6 +576,7 @@ class AnalyticsAgentService:
             pool_size=1,
             max_overflow=0,
             pool_pre_ping=True,
+            connect_args={"connect_timeout": 10},  # 10s connection timeout
         )
 
         sql_tool = AnalyticsSQLTool(filters=filters, engine=shared_engine)
@@ -612,7 +633,11 @@ class AnalyticsAgentService:
         except Exception as e:
             logger.exception("Agent failed")
             return {
-                "narrative": f"I encountered an error while analyzing the data: {str(e)}",
+                "narrative": (
+                    "The analysis took longer than expected and the connection was temporarily interrupted. "
+                    "This can happen during peak usage or with large datasets. "
+                    "Please try asking your question again."
+                ),
                 "charts": [],
                 "uids": [],
                 "error": True,
