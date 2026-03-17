@@ -334,7 +334,11 @@ class AnalyticsAgentService:
 
         prompt += (
             "\n\nRemember: call final_answer() with a plain markdown string. "
-            "Embed any charts inline as ```chart code fences."
+            "Embed any charts inline as ```chart code fences. "
+            "When generating a chart, the JSON inside the ```chart fence MUST have this exact structure: "
+            '{"title": "string", "type": "bar"|"pie", "data": {"labels": ["string", ...], "data": [number, ...], "colors": ["#hex", ...], "total": number}}. '
+            "When asked to change a chart type or modify a previous chart, reuse the EXACT same data values from the previous chart - "
+            "copy the labels, data array, colors, and total exactly as they were. Only change the 'type' field."
         )
 
         if on_step:
