@@ -100,7 +100,7 @@ def _run_async(coro):
 def _sync_get_job_status(task_id: str):
     """Sync DB query to get job status — safe to call from any context (no event loop needed)."""
     from sqlalchemy import create_engine, text as sa_text
-    sync_url = config.database_url  # already postgresql:// (sync)
+    sync_url = config.database_url.replace('postgresql+asyncpg://', 'postgresql://')
     engine = create_engine(sync_url)
     try:
         with engine.connect() as conn:
