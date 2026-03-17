@@ -493,15 +493,37 @@ async def get_job_status(job_id: str):
 
             if db_job:
                 # Found in database - return persisted status
+                # Check if pipeline job is paused (Redis flag)
+                effective_status = db_job.status
+                if db_job.status in ('STARTED', 'PROGRESS') and db_job.batch_manifest:
+                    try:
+                        from worker.tasks.classification_pipeline import _is_pipeline_paused
+                        if _is_pipeline_paused(job_id):
+                            effective_status = 'paused'
+                    except Exception:
+                        pass
+
                 response = {
                     "job_id": job_id,
-                    "status": db_job.status,
+                    "status": effective_status,
                     "is_batch_mode": db_job.is_batch_mode,
                     "source": "database",
                     "timestamp": pd.Timestamp.now().isoformat()
                 }
 
-                if db_job.status in ['PENDING']:
+                if effective_status == 'paused':
+                    response.update({
+                        "message": "Classification paused",
+                        "progress": db_job.progress_percentage,
+                        "progress_details": {
+                            "total_rows": db_job.total_rows,
+                            "processed_rows": db_job.processed_rows,
+                            "remaining_rows": max(0, (db_job.total_rows or 0) - (db_job.processed_rows or 0)),
+                            "progress_percentage": db_job.progress_percentage,
+                            "current_batch": db_job.current_batch
+                        },
+                    })
+                elif db_job.status in ['PENDING']:
                     response.update({
                         "message": "Job is waiting to be processed",
                         "progress": 0

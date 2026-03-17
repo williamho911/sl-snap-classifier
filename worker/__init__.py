@@ -35,6 +35,9 @@ celery_app.conf.task_routes = {
     "worker.tasks.ama_agent.process_ama_agent": "ama-queue",
     "poll_batch_classification": "classification-queue",
     "worker.tasks.classification.poll_batch_classification": "classification-queue",
+    "ingest_s3_file_pipeline": "classification-queue",
+    "classify_batch_pipeline": "classification-queue",
+    "monitor_classification_pipeline": "classification-queue",
 }
 
 # =============================================================================
@@ -215,3 +218,57 @@ from worker.tasks.ama import process_rag_with_celery, process_single_chunk_paral
 from worker.tasks.analytics import process_analytics_with_celery  # noqa: F401 — legacy
 from worker.tasks.ama_agent import process_ama_agent
 from worker.tasks.classification import poll_batch_classification  # noqa: F401 — batch API polling
+from worker.tasks.classification_pipeline import (  # noqa: F401 — resilient pipeline
+    ingest_s3_file_pipeline,
+    classify_batch_pipeline,
+    monitor_classification_pipeline,
+)
+
+
+# =============================================================================
+# WORKER STARTUP HOOK — Resume pipeline monitors after restart
+# =============================================================================
+from celery.signals import worker_ready
+
+@worker_ready.connect
+def _resume_pipeline_monitors_on_startup(sender=None, **kwargs):
+    """After worker restarts, check for in-progress pipeline jobs and restart monitors.
+
+    Without this, a worker restart kills all scheduled monitor tasks, leaving
+    in-progress jobs orphaned until manual intervention.
+    """
+    import logging
+    logger = logging.getLogger(__name__)
+    logger.info("[Pipeline Startup] Checking for in-progress pipeline jobs to resume...")
+
+    try:
+        from worker.tasks.classification_pipeline import (
+            _run_async, _get_active_job_id, _start_next_queued_job,
+            _acquire_classification_lock, _dispatch_classify_tasks,
+        )
+
+        active_job_id = _get_active_job_id()
+        if active_job_id:
+            # There's a lock holder — restart its monitor
+            from worker.tasks.classification_pipeline import _get_job_by_task_id
+            job = _run_async(_get_job_by_task_id(active_job_id))
+            if job and job.batch_manifest:
+                logger.info(
+                    f"[Pipeline Startup] Resuming monitor for active job {active_job_id} "
+                    f"(dataset={job.batch_manifest.get('dataset_name')})"
+                )
+                monitor_classification_pipeline.apply_async(
+                    kwargs={'job_id': active_job_id},
+                    countdown=5,
+                )
+            else:
+                # Lock points to a job with no manifest — stale, let acquire handle it
+                logger.info(f"[Pipeline Startup] Active lock for {active_job_id} but no manifest, trying next job")
+                _start_next_queued_job()
+        else:
+            # No lock — check if there's a queued job to start
+            _start_next_queued_job()
+    except Exception as e:
+        logger.error(f"[Pipeline Startup] Error resuming monitors: {e}")
+        import traceback
+        traceback.print_exc()

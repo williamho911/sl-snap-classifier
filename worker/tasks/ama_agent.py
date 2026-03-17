@@ -168,6 +168,10 @@ def process_ama_agent(
             })
             stream_manager.publish_message(query_id, "routing_info", routing_info)
 
+        # Force Gemini 3 for all AMA agent queries regardless of user selection
+        model_alias = "Thinking"
+        print(f"🤖 [AMA-AGENT-{request_id}] Forced model: Thinking (gemini-3-flash-preview)")
+
         # Helper to check if the query was cancelled
         def _check_cancelled():
             if stream_manager.is_cancelled(query_id):
@@ -255,9 +259,7 @@ def process_ama_agent(
                     print(f"🛑 [AMA-AGENT-{request_id}] Cancelled during agent step")
                     raise KeyboardInterrupt("Query cancelled by user")
                 try:
-                    print(f"📡 [AMA-AGENT-{request_id}] on_step publishing: {status_text[:80]}")
                     stream_manager.publish_message(query_id, "segment_progress", status_text)
-                    print(f"✅ [AMA-AGENT-{request_id}] on_step published OK")
                 except Exception as e:
                     print(f"❌ [AMA-AGENT-{request_id}] on_step publish FAILED: {e}")
 
@@ -331,14 +333,19 @@ def process_ama_agent(
                 # full narrative (which is already shown as the main answer).
                 brief = ""
                 if agent_narrative:
-                    # Take first ~300 chars, cut at last sentence boundary
-                    excerpt = agent_narrative[:500]
-                    for end in ('.', '。', '\n\n'):
-                        last = excerpt.rfind(end)
-                        if last > 100:
-                            excerpt = excerpt[:last + 1]
-                            break
-                    brief = excerpt.strip()
+                    # Take first ~500 chars, cut at last clean sentence boundary
+                    excerpt = agent_narrative[:600]
+                    # Try to cut at sentence-ending punctuation followed by space/newline
+                    best_cut = -1
+                    for end in ('. ', '.\n', '。', '\n\n'):
+                        pos = excerpt.rfind(end)
+                        if pos > 100:
+                            best_cut = max(best_cut, pos + len(end))
+                    if best_cut > 100:
+                        brief = excerpt[:best_cut].strip()
+                    else:
+                        # No clean sentence boundary found — use generic label
+                        brief = ""
                 item = {
                     "answer": brief or "Analysis result — expand to see related data",
                     "UIDs": uids,
@@ -593,7 +600,7 @@ def process_ama_agent(
         return {"status": "cancelled"}
 
     except SoftTimeLimitExceeded:
-        print(f"⏰ [AMA-AGENT-{request_id}] Hit 5-minute timeout")
+        print(f"⏰ [AMA-AGENT-{request_id}] Hit 10-minute timeout")
         try:
             from core.services.redis_stream_manager import RedisStreamManager
             stream_manager = RedisStreamManager()
@@ -621,7 +628,11 @@ def process_ama_agent(
             from core.services.redis_stream_manager import RedisStreamManager
             stream_manager = RedisStreamManager()
 
-            error_msg = f"Processing failed: {str(e)}"
+            error_msg = (
+                "The analysis took longer than expected and the connection was temporarily interrupted. "
+                "This can happen during peak usage or with large datasets. "
+                "Please try asking your question again."
+            )
             stream_manager.publish_message(query_id, "raw_data_complete", json.dumps([]))
             stream_manager.publish_message(query_id, "answer_start", "Error")
             stream_manager.publish_message(query_id, "answer_chunk", error_msg)

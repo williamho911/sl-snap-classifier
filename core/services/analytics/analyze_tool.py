@@ -19,11 +19,11 @@ from core.services.analytics.sql_tool import _build_cte_sql, _build_sync_databas
 
 logger = logging.getLogger(__name__)
 
-_CHUNK_SIZE = 800          # comments per chunk (fewer chunks = fewer LLM calls)
+_CHUNK_SIZE = 500          # comments per chunk — keeps each LLM call under ~15K tokens
 _MAX_PARALLEL = 10         # concurrent LLM calls
-_COMMENT_MAX_CHARS = 250   # truncate each comment to keep LLM prompts small
-_SAMPLE_SIZE = 5_000       # max comments to analyze (stratified sample)
-_MAX_COMMENTS = 50_000     # hard cap for the DB fetch
+_COMMENT_MAX_CHARS = 250   # first ~250 chars captures the key insight
+_SAMPLE_SIZE = 3_000       # stratified sample — representative but fast
+_MAX_COMMENTS = 5_000     # hard cap for the DB fetch
 
 _CHUNK_PROMPT = """\
 You are analyzing a segment of customer feedback data.
@@ -58,7 +58,6 @@ def _analyze_one_chunk(
 
     try:
         t0 = time.monotonic()
-        logger.warning(f"[analyze] chunk {chunk_idx} starting LLM call")
         response = llm_completion(
             model=resolve_model_alias(model),
             prompt=prompt_text,
@@ -66,9 +65,10 @@ def _analyze_one_chunk(
             temperature=0.7,
             enable_thinking=False,
             usage_collector=usage_collector,
+            timeout=60,
         )
         elapsed = time.monotonic() - t0
-        logger.warning(f"[analyze] chunk {chunk_idx} done in {elapsed:.1f}s")
+        logger.info(f"[analyze] chunk {chunk_idx} done in {elapsed:.1f}s")
         return response or f"No response for segment {chunk_idx + 1}"
     except Exception as e:
         logger.warning(f"Chunk {chunk_idx} analysis error: {e}")
@@ -180,7 +180,7 @@ class AnalyzeCommentsTool(Tool):
                 return "No comments found in the filtered dataset."
 
             total_in_db = len(rows)
-            logger.warning(f"[analyze] fetched {total_in_db} comments in {time.monotonic() - t0:.1f}s")
+            logger.info(f"[analyze] fetched {total_in_db} comments in {time.monotonic() - t0:.1f}s")
 
             # ── Phase 1b: Stratified sample ────────────────────────────────
             rows = _stratified_sample(rows, _SAMPLE_SIZE)
@@ -188,11 +188,9 @@ class AnalyzeCommentsTool(Tool):
             sampled = sample_size < total_in_db
 
             if sampled:
-                logger.warning(f"[analyze] sampled {sample_size} from {total_in_db} (stratified by sentiment)")
+                logger.info(f"[analyze] sampled {sample_size} from {total_in_db} (stratified by sentiment)")
             if self._on_progress:
-                logger.warning(f"[analyze] sending progress: Analyzing {total_in_db:,} comments...")
-                self._on_progress(f"Analyzing {total_in_db:,} comments...")
-                logger.warning(f"[analyze] progress sent OK")
+                self._on_progress("Analyzing comments...")
 
             # Collect UIDs (cap at 200 to avoid unbounded growth)
             for uid, _, _ in rows:
@@ -210,7 +208,7 @@ class AnalyzeCommentsTool(Tool):
                 chunks.append("\n".join(csv_lines))
 
             num_chunks = len(chunks)
-            logger.warning(f"[analyze] {sample_size} comments → {num_chunks} chunks of {_CHUNK_SIZE}, max {_MAX_PARALLEL} parallel")
+            logger.info(f"[analyze] {sample_size} comments -> {num_chunks} chunks of {_CHUNK_SIZE}")
 
             # ── Phase 3: Parallel LLM analysis ─────────────────────────────
             t1 = time.monotonic()
@@ -231,20 +229,16 @@ class AnalyzeCommentsTool(Tool):
                     except Exception as e:
                         chunk_results[idx] = f"Error in segment {idx + 1}: {str(e)[:200]}"
                     if self._on_progress:
-                        logger.warning(f"[analyze] sending progress: chunk {done_count}/{num_chunks}")
                         try:
                             self._on_progress(f"Analyzing comments... ({done_count}/{num_chunks} segments)")
-                            logger.warning(f"[analyze] progress sent OK: chunk {done_count}/{num_chunks}")
                         except Exception as prog_err:
                             logger.warning(f"[analyze] progress send FAILED: {prog_err}")
 
-            logger.warning(f"[analyze] all chunks done in {time.monotonic() - t1:.1f}s total")
+            logger.info(f"[analyze] all chunks done in {time.monotonic() - t1:.1f}s")
 
             if self._on_progress:
-                logger.warning(f"[analyze] sending progress: Generating insights...")
                 try:
                     self._on_progress("Generating insights from analysis...")
-                    logger.warning(f"[analyze] progress sent OK: insights")
                 except Exception as prog_err:
                     logger.warning(f"[analyze] progress send FAILED: {prog_err}")
 
@@ -282,15 +276,16 @@ class AnalyzeCommentsTool(Tool):
                 )
 
                 t_synth = time.monotonic()
-                logger.warning(f"[analyze] synthesizing {len(combined)} segments...")
+                logger.info(f"[analyze] synthesizing {len(combined)} segments...")
                 summary = llm_completion(
                     model=resolve_model_alias(self._model_alias),
                     prompt=synthesis_prompt,
                     system_prompt="Synthesize the analysis segments into one cohesive, detailed answer. Keep all UIDs and specific examples.",
                     temperature=0.5,
                     enable_thinking=False,
+                    timeout=90,
                 )
-                logger.warning(f"[analyze] synthesis done in {time.monotonic() - t_synth:.1f}s ({len(summary)} chars)")
+                logger.info(f"[analyze] synthesis done in {time.monotonic() - t_synth:.1f}s ({len(summary)} chars)")
                 return summary or "\n\n".join(combined)
             except Exception as synth_err:
                 logger.warning(f"[analyze] synthesis failed, returning raw: {synth_err}")

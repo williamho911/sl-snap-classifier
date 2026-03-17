@@ -93,7 +93,7 @@ class SearchCommentsTool(Tool):
         try:
             with self._engine.connect() as conn:
                 conn.execute(text("SET TRANSACTION READ ONLY"))
-                conn.execute(text("SET statement_timeout = '30s'"))
+                conn.execute(text("SET statement_timeout = '15s'"))
 
                 # Phase 1: combined full-text (simple config for multilingual)
                 # + ILIKE to catch Chinese and partial matches in one pass

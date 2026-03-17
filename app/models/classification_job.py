@@ -70,6 +70,10 @@ class ClassificationJob(Base, TimestampMixin):
     is_batch_mode = Column(Boolean, default=False, nullable=False, server_default="false")
     gemini_batch_job_name = Column(Text, nullable=True)
 
+    # Pipeline fields (resilient two-phase architecture)
+    batch_manifest = Column(JSON, nullable=True)
+    completed_batches = Column(Integer, default=0, nullable=False, server_default="0")
+
     __mapper_args__ = {"eager_defaults": True}
 
     def __repr__(self):
