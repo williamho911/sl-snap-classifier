@@ -519,6 +519,16 @@ def process_ama_agent(
         stream_manager.publish_message(query_id, "complete", "Processing completed")
 
         # ── Save to chat history ─────────────────────────────────────────
+        # Extract charts from final_answer if the charts list is empty
+        # (happens when charts are embedded as fences in the narrative)
+        if not charts and final_answer and "```chart" in final_answer:
+            import re as _re
+            for m in _re.finditer(r"```chart\s*\n(.*?)\n\s*```", final_answer, _re.DOTALL):
+                try:
+                    charts.append(json.loads(m.group(1).strip()))
+                except (json.JSONDecodeError, TypeError):
+                    pass
+
         if chat_id and message_sequence and final_answer:
             try:
                 from core.services.chat_service import ChatService
@@ -532,8 +542,11 @@ def process_ama_agent(
                     "message_type": "final_answer_with_related_data" if raw_data_items else "ama_agent",
                 }
                 if usage_collector:
-                    from core.services.litellm_client import aggregate_usage
-                    agent_metadata.update(aggregate_usage(usage_collector))
+                    try:
+                        from core.services.litellm_client import aggregate_usage
+                        agent_metadata.update(aggregate_usage(usage_collector))
+                    except ImportError:
+                        pass
                 message_id = _sync_run(
                     chat_service.add_message(
                         chat_id=chat_id,
