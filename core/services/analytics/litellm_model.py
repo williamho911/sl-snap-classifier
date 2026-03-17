@@ -6,10 +6,11 @@ key rotation and model alias resolution infrastructure.
 """
 
 import logging
+import time
 
 from smolagents import LiteLLMModel
 
-from core.services.llm_utils import get_next_api_key, resolve_model_alias
+from core.services.llm_utils import get_next_api_key, resolve_model_alias, is_rate_limit_error
 
 logger = logging.getLogger(__name__)
 
@@ -18,12 +19,15 @@ class RotatingKeyLiteLLMModel(LiteLLMModel):
     """LiteLLMModel that uses our key rotation and model alias resolution.
 
     On each generate() call, fetches a fresh API key via round-robin rotation
-    so that load is distributed across configured keys.
+    so that load is distributed across configured keys.  If a call fails with
+    a 429 / rate-limit error, it retries with the next rotated key (up to
+    max_retries attempts) with exponential backoff.
     """
 
-    def __init__(self, model_alias: str = "Fast", **kwargs):
+    def __init__(self, model_alias: str = "Fast", max_retries: int = 3, **kwargs):
         model_id = resolve_model_alias(model_alias)
         self._provider = model_id.split("/")[0] if "/" in model_id else "gemini"
+        self._max_retries = max_retries
         logger.info(f"Analytics model: alias={model_alias} resolved={model_id} provider={self._provider}")
 
         # Get initial key — will be refreshed per-call
@@ -33,8 +37,23 @@ class RotatingKeyLiteLLMModel(LiteLLMModel):
         super().__init__(model_id=model_id, api_key=api_key, **kwargs)
 
     def generate(self, messages, **kwargs):
-        # Rotate key before each call
-        fresh_key = get_next_api_key(self._provider)
-        if fresh_key:
-            self.api_key = fresh_key
-        return super().generate(messages, **kwargs)
+        last_error = None
+        for attempt in range(self._max_retries + 1):
+            # Rotate key before each attempt
+            fresh_key = get_next_api_key(self._provider)
+            if fresh_key:
+                self.api_key = fresh_key
+            try:
+                return super().generate(messages, **kwargs)
+            except Exception as e:
+                last_error = e
+                if is_rate_limit_error(e) and attempt < self._max_retries:
+                    delay = (attempt + 1) * 5  # 5s, 10s, 15s
+                    logger.warning(
+                        f"Rate limit hit (attempt {attempt + 1}/{self._max_retries + 1}), "
+                        f"retrying with next key in {delay}s: {e}"
+                    )
+                    time.sleep(delay)
+                    continue
+                raise
+        raise last_error

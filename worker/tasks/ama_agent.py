@@ -168,9 +168,7 @@ def process_ama_agent(
             })
             stream_manager.publish_message(query_id, "routing_info", routing_info)
 
-        # Force Gemini 3 for all AMA agent queries regardless of user selection
-        model_alias = "Thinking"
-        print(f"🤖 [AMA-AGENT-{request_id}] Forced model: Thinking (gemini-3-flash-preview)")
+        print(f"🤖 [AMA-AGENT-{request_id}] Using model: {model_alias}")
 
         # Helper to check if the query was cancelled
         def _check_cancelled():
