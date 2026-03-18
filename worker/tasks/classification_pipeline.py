@@ -46,8 +46,8 @@ logger = logging.getLogger(__name__)
 # ── Constants ────────────────────────────────────────────────────────────────
 INGEST_BATCH_SIZE = 500       # rows per DB insert during ingest
 CLASSIFY_BATCH_SIZE = 250     # rows per Gemini call during classify
-MONITOR_INTERVAL = 30         # seconds between monitor checks
-STALL_THRESHOLD = 3           # consecutive zero-progress checks before re-dispatch
+MONITOR_INTERVAL = 60         # seconds between monitor checks
+STALL_THRESHOLD = 5           # consecutive zero-progress checks before re-dispatch (~5 min)
 MAX_STALL_REDISPATCHES = 5    # max re-dispatches before marking job FAILURE
 LOCK_TTL = 3600               # single-job lock TTL (1 hour, refreshed by monitor)
 CLASSIFY_STAGGER = 10         # seconds between dispatched classify tasks
