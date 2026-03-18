@@ -263,3 +263,16 @@ async def get_dataset_charts(
             total_rows=0,
             error=str(e)
         )
+
+
+@datasets_router.get("/list")
+async def list_datasets(
+    search: Optional[str] = Query(None, description="Search datasets by name"),
+    dataset_repository: DatasetRepository = Depends(Factory().get_dataset_repository),
+):
+    """List active datasets, optionally filtered by search term."""
+    datasets = await dataset_repository.search_datasets(search=search, limit=100)
+    return [
+        {"id": str(d.id), "name": d.name, "identifier": d.identifier}
+        for d in datasets
+    ]

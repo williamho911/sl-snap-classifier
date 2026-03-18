@@ -38,6 +38,7 @@ celery_app.conf.task_routes = {
     "ingest_s3_file_pipeline": "classification-queue",
     "classify_batch_pipeline": "classification-queue",
     "monitor_classification_pipeline": "classification-queue",
+    "check_orphaned_jobs": "classification-queue",
 }
 
 # =============================================================================
@@ -81,9 +82,11 @@ celery_app.conf.update(
     broker_connection_max_retries=10,
 
     # Visibility timeout: how long a task is invisible after being picked up
-    # Must be longer than your longest task! (3 hours for classification)
+    # Must be longer than your longest task but not so long that dead-worker
+    # tasks are stuck for hours.  Tasks have a hard time limit of 2h, so 2.5h
+    # gives enough headroom while recovering faster from crashes.
     broker_transport_options={
-        'visibility_timeout': 10800,  # 3 hours in seconds
+        'visibility_timeout': 9000,  # 2.5 hours in seconds
     },
 )
 
@@ -222,13 +225,63 @@ from worker.tasks.classification_pipeline import (  # noqa: F401 — resilient p
     ingest_s3_file_pipeline,
     classify_batch_pipeline,
     monitor_classification_pipeline,
+    check_orphaned_jobs,
 )
 
 
 # =============================================================================
-# WORKER STARTUP HOOK — Resume pipeline monitors after restart
+# WORKER STARTUP HOOK — Recover stale tasks & resume pipeline monitors
 # =============================================================================
 from celery.signals import worker_ready
+
+@worker_ready.connect
+def _recover_stale_tasks_on_startup(sender=None, **kwargs):
+    """Recover unacked tasks from dead workers on startup.
+
+    When a worker dies while holding tasks (acks_late=True), those tasks sit
+    in Redis 'unacked' hash until visibility_timeout (3h) expires. This hook
+    force-requeues them immediately so new workers can pick them up.
+    """
+    import logging
+    logger = logging.getLogger(__name__)
+
+    try:
+        import json
+        import redis as redis_lib
+        r = redis_lib.Redis.from_url(config.celery_broker_url)
+
+        unacked_count = r.hlen('unacked')
+        if unacked_count > 0:
+            logger.warning(
+                f"[Startup Recovery] Found {unacked_count} unacked tasks from dead workers — requeuing..."
+            )
+            requeued = 0
+            for delivery_tag in r.hkeys('unacked'):
+                raw = r.hget('unacked', delivery_tag)
+                if not raw:
+                    continue
+                task_data = json.loads(raw)
+                # task_data is [message_dict, exchange, routing_key]
+                if isinstance(task_data, list) and len(task_data) >= 3:
+                    message = task_data[0]  # Full message dict with body/headers/properties
+                    queue_name = task_data[2] or 'classification-queue'
+                    # Re-publish the original message back to the queue
+                    r.lpush(queue_name, json.dumps(message))
+                    requeued += 1
+                    task_name = message.get('headers', {}).get('task', '?') if isinstance(message, dict) else '?'
+                    logger.info(f"[Startup Recovery] Requeued task: {task_name} -> {queue_name}")
+
+            # Clear the unacked state
+            r.delete('unacked')
+            r.delete('unacked_index')
+            logger.info(f"[Startup Recovery] Requeued {requeued}/{unacked_count} stale tasks")
+        else:
+            logger.info("[Startup Recovery] No stale unacked tasks found")
+    except Exception as e:
+        logger.error(f"[Startup Recovery] Error recovering stale tasks: {e}")
+        import traceback
+        traceback.print_exc()
+
 
 @worker_ready.connect
 def _resume_pipeline_monitors_on_startup(sender=None, **kwargs):
@@ -272,3 +325,10 @@ def _resume_pipeline_monitors_on_startup(sender=None, **kwargs):
         logger.error(f"[Pipeline Startup] Error resuming monitors: {e}")
         import traceback
         traceback.print_exc()
+
+    # Start the periodic orphan job checker
+    try:
+        check_orphaned_jobs.apply_async(countdown=30)
+        logger.info("[Pipeline Startup] Orphan job checker scheduled")
+    except Exception as e:
+        logger.error(f"[Pipeline Startup] Failed to schedule orphan checker: {e}")
