@@ -1,4 +1,4 @@
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 from uuid import UUID
 from sqlalchemy import select, func, delete as sa_delete
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -139,3 +139,20 @@ class DatasetRepository(BaseRepository[Dataset]):
             'categories': sorted(categories),
             'products': sorted(products),
         }
+
+    async def search_datasets(self, search: Optional[str] = None, limit: int = 100) -> List[Dataset]:
+        """Search datasets by name, returning active datasets ordered by creation date."""
+        query = select(Dataset).filter(Dataset.deleted_at.is_(None))
+        if search:
+            query = query.filter(Dataset.name.ilike(f"%{search}%"))
+        query = query.order_by(Dataset.created_at.desc()).limit(limit)
+        result = await self.session.execute(query)
+        return list(result.scalars().all())
+
+    async def get_max_row_number(self, dataset_id: UUID) -> int:
+        """Get the maximum row_number for a dataset's comments."""
+        query = select(func.coalesce(func.max(Comment.row_number), 0)).where(
+            Comment.dataset_id == dataset_id
+        )
+        result = await self.session.execute(query)
+        return result.scalar() or 0

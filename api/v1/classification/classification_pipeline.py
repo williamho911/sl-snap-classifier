@@ -50,6 +50,7 @@ async def queue_pipeline(
     sentiment_options: str = Form(None),
     category_options: str = Form(None),
     product_options: str = Form(None),
+    target_dataset_id: str = Form(None),
 ):
     """Queue an S3 file for the resilient two-phase pipeline.
 
@@ -119,6 +120,8 @@ async def queue_pipeline(
             task_kwargs['model_name'] = model_name
         if filter_options:
             task_kwargs['filter_options'] = filter_options
+        if target_dataset_id:
+            task_kwargs['target_dataset_id'] = target_dataset_id
 
         task = ingest_s3_file_pipeline.apply_async(kwargs=task_kwargs)
 

@@ -48,8 +48,10 @@ INGEST_BATCH_SIZE = 500       # rows per DB insert during ingest
 CLASSIFY_BATCH_SIZE = 250     # rows per Gemini call during classify
 MONITOR_INTERVAL = 30         # seconds between monitor checks
 STALL_THRESHOLD = 3           # consecutive zero-progress checks before re-dispatch
+MAX_STALL_REDISPATCHES = 5    # max re-dispatches before marking job FAILURE
 LOCK_TTL = 3600               # single-job lock TTL (1 hour, refreshed by monitor)
 CLASSIFY_STAGGER = 10         # seconds between dispatched classify tasks
+ORPHAN_CHECK_INTERVAL = 300   # seconds between orphan queue checks (5 min)
 
 REDIS_KEY_ACTIVE_JOB = "active_classification_job"
 REDIS_KEY_PAUSED_PREFIX = "paused:classification:"
@@ -460,7 +462,7 @@ async def _get_validation_summary(dataset_id):
 
 
 async def _find_next_queued_job() -> Optional[ClassificationJob]:
-    """Find oldest STARTED/PROGRESS job with a batch_manifest (ready for classification)."""
+    """Find oldest non-paused STARTED/PROGRESS job with a batch_manifest (ready for classification)."""
     engine, factory = _create_db_session()
     try:
         async with factory() as session:
@@ -471,9 +473,14 @@ async def _find_next_queued_job() -> Optional[ClassificationJob]:
                         ClassificationJob.status == JobStatus.PROGRESS.value,
                     ),
                     ClassificationJob.batch_manifest.isnot(None),
-                ).order_by(ClassificationJob.created_at).limit(1)
+                ).order_by(ClassificationJob.created_at).limit(20)
             )
-            return result.scalar_one_or_none()
+            jobs = result.scalars().all()
+            for job in jobs:
+                if not _is_pipeline_paused(job.celery_task_id):
+                    return job
+                logger.info(f"[Pipeline] Skipping paused job {job.celery_task_id}")
+            return None
     finally:
         await engine.dispose()
 
@@ -584,11 +591,6 @@ def _start_next_queued_job():
 
     job_id = next_job.celery_task_id
 
-    # Don't auto-start a paused job — user must explicitly resume it
-    if _is_pipeline_paused(job_id):
-        logger.info(f"[Pipeline] Next job {job_id} is paused, skipping")
-        return
-
     if not _acquire_classification_lock(job_id):
         logger.info(f"[Pipeline] Lock held by another job, cannot start {job_id}")
         return
@@ -685,6 +687,7 @@ def ingest_s3_file_pipeline(
     tenant_slug: str = "",
     model_name: Optional[str] = None,
     filter_options: Optional[Dict[str, Any]] = None,
+    target_dataset_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Phase 1: Download S3 file, standardize columns, bulk INSERT raw rows to DB.
 
@@ -709,31 +712,57 @@ def ingest_s3_file_pipeline(
 
         logger.info(f"[Pipeline Ingest] Metadata: brand={brand_name}, country={country}, rows={total_rows}")
 
-        # 3. Create dataset record
-        final_dataset_name = dataset_name or f"{brand_name} {country} Classification Data"
-        dataset_description = f"Classification data for {brand_name} in {country} from {s3_file_key}"
+        # 3. Create or look up dataset record
+        row_offset = 0
 
         dataset = None
-        try:
-            async def _create_dataset():
-                engine, factory = _create_db_session()
-                try:
-                    async with factory() as session:
-                        repo = DatasetRepository(Dataset, session)
-                        return await repo.create_or_get_dataset(
-                            identifier=s3_file_key,
-                            name=final_dataset_name,
-                            description=dataset_description,
-                            filter_options=filter_options,
-                        )
-                finally:
-                    await engine.dispose()
+        if target_dataset_id:
+            # APPEND MODE — look up existing dataset, get row offset
+            try:
+                async def _get_target_dataset():
+                    engine, factory = _create_db_session()
+                    try:
+                        async with factory() as session:
+                            ds = await session.get(Dataset, UUID(target_dataset_id))
+                            if not ds:
+                                raise ValueError(f"Target dataset {target_dataset_id} not found")
+                            repo = DatasetRepository(Dataset, session)
+                            max_row = await repo.get_max_row_number(UUID(target_dataset_id))
+                            return ds, max_row
+                    finally:
+                        await engine.dispose()
 
-            dataset = _run_async(_create_dataset())
-            logger.info(f"[Pipeline Ingest] Dataset: {dataset.identifier} (ID: {dataset.id})")
-        except Exception as e:
-            logger.error(f"[Pipeline Ingest] Dataset creation failed: {e}")
-            raise
+                dataset, row_offset = _run_async(_get_target_dataset())
+                final_dataset_name = dataset.name
+                logger.info(f"[Pipeline Ingest] APPEND MODE: dataset={final_dataset_name} (ID: {dataset.id}), row_offset={row_offset}")
+            except Exception as e:
+                logger.error(f"[Pipeline Ingest] Target dataset lookup failed: {e}")
+                raise
+        else:
+            # CREATE MODE — existing behavior
+            final_dataset_name = dataset_name or f"{brand_name} {country} Classification Data"
+            dataset_description = f"Classification data for {brand_name} in {country} from {s3_file_key}"
+
+            try:
+                async def _create_dataset():
+                    engine, factory = _create_db_session()
+                    try:
+                        async with factory() as session:
+                            repo = DatasetRepository(Dataset, session)
+                            return await repo.create_or_get_dataset(
+                                identifier=s3_file_key,
+                                name=final_dataset_name,
+                                description=dataset_description,
+                                filter_options=filter_options,
+                            )
+                    finally:
+                        await engine.dispose()
+
+                dataset = _run_async(_create_dataset())
+                logger.info(f"[Pipeline Ingest] Dataset: {dataset.identifier} (ID: {dataset.id})")
+            except Exception as e:
+                logger.error(f"[Pipeline Ingest] Dataset creation failed: {e}")
+                raise
 
         # 4. Build classification prompts (stored in manifest, used by Phase 2)
         gemini_client = GeminiClient(model_name=model_name) if model_name else GeminiClient()
@@ -751,6 +780,8 @@ def ingest_s3_file_pipeline(
             all_brands.update(info.get('brands', set()))
 
             start_row = info.get('start_row', 1)
+            if target_dataset_id:
+                start_row += row_offset
 
             try:
                 async def _save_raw_batch(df=standardised, ds_id=dataset.id, sr=start_row):
@@ -988,13 +1019,18 @@ def classify_batch_pipeline(self, job_id: str) -> Dict[str, Any]:
             logger.warning(f"[Pipeline Classify] OpenSearch push error: {e}")
 
         # 12. Update job progress atomically
+        #     Use file's total_rows (not full dataset count) so progress reflects this job only
         try:
+            file_total = manifest.get('total_rows', 0)
             classified_count = _run_async(_count_classified_rows(dataset_id))
+            # In append mode, classified_count includes previously classified rows;
+            # cap processed_rows at this file's total so progress doesn't exceed 100%
+            processed_for_job = min(classified_count, file_total) if file_total > 0 else classified_count
             _run_async(_update_job_progress(
                 job_id,
-                processed_rows=classified_count,
+                processed_rows=processed_for_job,
                 completed_batches=(job.completed_batches or 0) + 1,
-                total_rows=manifest.get('total_rows', 0),
+                total_rows=file_total,
             ))
         except Exception as e:
             logger.warning(f"[Pipeline Classify] Progress update error: {e}")
@@ -1092,8 +1128,10 @@ def monitor_classification_pipeline(self, job_id: str) -> Dict[str, Any]:
             results = {
                 'status': 'SUCCESS',
                 'total_rows': total_rows,
-                'total_processed_rows': classified,
-                'total_saved_comments': classified,
+                'total_rows_classified': total_rows,
+                'total_processed_rows': total_rows,
+                'total_saved_comments': total_rows,
+                'total_dataset_rows': classified,  # Actual total in dataset (may be higher in append mode)
                 'batches_processed': job.completed_batches or 0,
                 'brand_name': manifest.get('brand_name'),
                 'country': manifest.get('country'),
@@ -1137,9 +1175,34 @@ def monitor_classification_pipeline(self, job_id: str) -> Dict[str, Any]:
             stall_count = 0
 
         if stall_count >= STALL_THRESHOLD:
+            # Track how many times we've re-dispatched due to stalls
+            redispatch_key = f"pipeline_redispatch_count:{job_id}"
+            redispatch_count = int(r.get(redispatch_key) or 0) + 1
+            r.set(redispatch_key, str(redispatch_count), ex=7200)  # 2h expiry
+
+            if redispatch_count > MAX_STALL_REDISPATCHES:
+                logger.error(
+                    f"[Pipeline Monitor] Job {job_id} permanently stalled after "
+                    f"{redispatch_count} re-dispatches. Marking as FAILURE."
+                )
+                r.delete(stall_key)
+                r.delete(redispatch_key)
+                r.delete(last_classified_key)
+                try:
+                    _run_async(_mark_job_failed(
+                        job_id,
+                        f"Job stalled: no progress after {redispatch_count} re-dispatch attempts "
+                        f"({classified}/{total_rows} rows classified)"
+                    ))
+                except Exception:
+                    pass
+                _release_classification_lock(job_id)
+                _start_next_queued_job()
+                return {'status': 'failed', 'reason': 'permanently_stalled'}
+
             logger.warning(
                 f"[Pipeline Monitor] Stall detected for job {job_id} "
-                f"({stall_count} consecutive checks with no progress). Re-dispatching."
+                f"({stall_count} consecutive checks, re-dispatch #{redispatch_count}/{MAX_STALL_REDISPATCHES}). Re-dispatching."
             )
             r.delete(stall_key)
             _dispatch_classify_tasks(job_id, manifest)
@@ -1163,3 +1226,60 @@ def monitor_classification_pipeline(self, job_id: str) -> Dict[str, Any]:
         except Exception:
             pass
         return {'status': 'error', 'message': str(e)}
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# TASK 4: ORPHAN QUEUE CHECK (periodic self-rescheduling watchdog)
+# ═════════════════════════════════════════════════════════════════════════════
+
+@celery_app.task(bind=True, name="check_orphaned_jobs")
+def check_orphaned_jobs(self) -> Dict[str, Any]:
+    """Periodic check for orphaned queued jobs that have no active monitor.
+
+    Handles the case where:
+    - The lock expired naturally (TTL) but no one called _start_next_queued_job
+    - A worker crashed between releasing a lock and starting the next job
+    - ECS restart left jobs in STARTED state with no monitor running
+
+    Self-reschedules every ORPHAN_CHECK_INTERVAL seconds.
+    """
+    try:
+        active = _get_active_job_id()
+
+        if active:
+            # Lock is held — verify the holder is still being monitored
+            # by checking if the lock TTL is being refreshed (not stale)
+            r = _get_redis_client()
+            ttl = r.ttl(REDIS_KEY_ACTIVE_JOB)
+            if ttl >= 0 and ttl < LOCK_TTL // 3:
+                # Lock TTL is low — monitor might be dead.
+                # _acquire_classification_lock will handle stale lock detection,
+                # but only if someone calls it. Force a check:
+                logger.warning(
+                    f"[Orphan Check] Active lock for {active} has low TTL ({ttl}s). "
+                    f"Checking if job is stale..."
+                )
+                holder_job = _sync_get_job_status(active)
+                TERMINAL = {JobStatus.SUCCESS.value, JobStatus.FAILURE.value, JobStatus.REVOKED.value}
+                if holder_job is None or holder_job.get('status') in TERMINAL:
+                    logger.warning(f"[Orphan Check] Stale lock for {active} — releasing")
+                    r.delete(REDIS_KEY_ACTIVE_JOB)
+                    _start_next_queued_job()
+            else:
+                logger.debug(f"[Orphan Check] Lock held by {active}, TTL={ttl}s — OK")
+        else:
+            # No lock held — check if there are queued jobs waiting
+            _start_next_queued_job()
+
+    except Exception as e:
+        logger.error(f"[Orphan Check] Error: {e}")
+        import traceback
+        traceback.print_exc()
+
+    # Self-reschedule
+    try:
+        check_orphaned_jobs.apply_async(countdown=ORPHAN_CHECK_INTERVAL)
+    except Exception:
+        pass
+
+    return {'status': 'checked'}
