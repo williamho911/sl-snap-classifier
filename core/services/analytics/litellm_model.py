@@ -37,7 +37,6 @@ class RotatingKeyLiteLLMModel(LiteLLMModel):
         super().__init__(model_id=model_id, api_key=api_key, **kwargs)
 
     def generate(self, messages, **kwargs):
-        last_error = None
         for attempt in range(self._max_retries + 1):
             # Rotate key before each attempt
             fresh_key = get_next_api_key(self._provider)
@@ -46,7 +45,6 @@ class RotatingKeyLiteLLMModel(LiteLLMModel):
             try:
                 return super().generate(messages, **kwargs)
             except Exception as e:
-                last_error = e
                 if is_rate_limit_error(e) and attempt < self._max_retries:
                     delay = (attempt + 1) * 5  # 5s, 10s, 15s
                     logger.warning(
@@ -56,4 +54,3 @@ class RotatingKeyLiteLLMModel(LiteLLMModel):
                     time.sleep(delay)
                     continue
                 raise
-        raise last_error
