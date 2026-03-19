@@ -250,6 +250,14 @@ def _recover_stale_tasks_on_startup(sender=None, **kwargs):
         import redis as redis_lib
         r = redis_lib.Redis.from_url(config.celery_broker_url)
 
+        # Acquire an exclusive lock so only one worker performs recovery.
+        # Without this, concurrent workers during rolling deploys would each
+        # lpush the same tasks, causing duplicate execution.
+        lock_acquired = r.set("startup_recovery_lock", "1", ex=60, nx=True)
+        if not lock_acquired:
+            logger.info("[Startup Recovery] Another worker is already handling recovery — skipping")
+            return
+
         unacked_count = r.hlen('unacked')
         if unacked_count > 0:
             logger.warning(
@@ -326,9 +334,16 @@ def _resume_pipeline_monitors_on_startup(sender=None, **kwargs):
         import traceback
         traceback.print_exc()
 
-    # Start the periodic orphan job checker
+    # Start the periodic orphan job checker — use Redis NX so only one chain
+    # runs globally, regardless of how many workers start up.
     try:
-        check_orphaned_jobs.apply_async(countdown=30)
-        logger.info("[Pipeline Startup] Orphan job checker scheduled")
+        import redis as redis_lib
+        r = redis_lib.Redis.from_url(config.celery_broker_url)
+        acquired = r.set("orphan_checker_scheduled", "1", ex=300, nx=True)
+        if acquired:
+            check_orphaned_jobs.apply_async(countdown=30)
+            logger.info("[Pipeline Startup] Orphan job checker scheduled")
+        else:
+            logger.info("[Pipeline Startup] Orphan job checker already running — skipping")
     except Exception as e:
         logger.error(f"[Pipeline Startup] Failed to schedule orphan checker: {e}")

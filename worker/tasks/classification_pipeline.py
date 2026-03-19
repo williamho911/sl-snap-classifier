@@ -1276,9 +1276,17 @@ def check_orphaned_jobs(self) -> Dict[str, Any]:
         import traceback
         traceback.print_exc()
 
-    # Self-reschedule
+    # Self-reschedule — use Redis NX to ensure only one chain runs globally
     try:
-        check_orphaned_jobs.apply_async(countdown=ORPHAN_CHECK_INTERVAL)
+        r = _get_redis_client()
+        acquired = r.set(
+            "orphan_checker_scheduled", "1",
+            ex=ORPHAN_CHECK_INTERVAL, nx=True,
+        )
+        if acquired:
+            check_orphaned_jobs.apply_async(countdown=ORPHAN_CHECK_INTERVAL)
+        else:
+            logger.debug("[Orphan Check] Another checker chain is already scheduled — skipping")
     except Exception:
         pass
 
