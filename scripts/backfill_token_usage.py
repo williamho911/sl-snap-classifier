@@ -2,8 +2,9 @@
 """
 Backfill token usage for existing chat messages.
 
-Estimates prompt_tokens and completion_tokens for assistant messages that have no
-token usage data in message_metadata, using litellm.token_counter (no API calls).
+Migrates prompt_tokens/completion_tokens → input_tokens/output_tokens.
+If old keys exist, copies values and removes old keys.
+Otherwise, estimates with litellm.token_counter (no API calls).
 
 Usage:
     python scripts/backfill_token_usage.py                         # Dry run
@@ -80,7 +81,7 @@ async def count_target_messages(session: AsyncSession) -> int:
         WHERE role = 'assistant'
           AND content IS NOT NULL
           AND (message_metadata IS NULL
-               OR message_metadata->>'prompt_tokens' IS NULL)
+               OR message_metadata->>'input_tokens' IS NULL)
     """))
     return result.scalar() or 0
 
@@ -99,7 +100,7 @@ async def fetch_batch(session: AsyncSession, offset: int, limit: int) -> list:
         WHERE cm.role = 'assistant'
           AND cm.content IS NOT NULL
           AND (cm.message_metadata IS NULL
-               OR cm.message_metadata->>'prompt_tokens' IS NULL)
+               OR cm.message_metadata->>'input_tokens' IS NULL)
         ORDER BY cm.created_at
         OFFSET :offset LIMIT :limit
     """), {"offset": offset, "limit": limit})
@@ -120,20 +121,20 @@ async def fetch_prior_messages(session: AsyncSession, chat_id, sequence: int) ->
 
 
 def compute_tokens(model: str, prior_rows: list, content: str) -> tuple[int, int]:
-    """Compute prompt and completion tokens using litellm.token_counter."""
+    """Compute input and output tokens using litellm.token_counter."""
     prior_messages = [{"role": row[0], "content": row[1]} for row in prior_rows]
 
     try:
-        prompt_tokens = token_counter(model=model, messages=prior_messages) if prior_messages else 0
+        input_tokens = token_counter(model=model, messages=prior_messages) if prior_messages else 0
     except Exception:
-        prompt_tokens = token_counter(model=DEFAULT_MODEL, messages=prior_messages) if prior_messages else 0
+        input_tokens = token_counter(model=DEFAULT_MODEL, messages=prior_messages) if prior_messages else 0
 
     try:
-        completion_tokens = token_counter(model=model, messages=[{"role": "assistant", "content": content}])
+        output_tokens = token_counter(model=model, messages=[{"role": "assistant", "content": content}])
     except Exception:
-        completion_tokens = token_counter(model=DEFAULT_MODEL, messages=[{"role": "assistant", "content": content}])
+        output_tokens = token_counter(model=DEFAULT_MODEL, messages=[{"role": "assistant", "content": content}])
 
-    return prompt_tokens, completion_tokens
+    return input_tokens, output_tokens
 
 
 async def backfill(apply: bool = False, batch_size: int = DEFAULT_BATCH_SIZE, limit: Optional[int] = None):
@@ -183,22 +184,32 @@ async def backfill(apply: bool = False, batch_size: int = DEFAULT_BATCH_SIZE, li
                     else:
                         metadata = message_metadata or {}
 
-                    model = resolve_model(metadata, chat_model)
-                    prior_rows = await fetch_prior_messages(session, chat_id, sequence)
-                    prompt_tokens, completion_tokens = compute_tokens(model, prior_rows, content)
-                    total_tokens = prompt_tokens + completion_tokens
+                    # If old keys exist, copy their values; otherwise estimate
+                    if "prompt_tokens" in metadata and "completion_tokens" in metadata:
+                        input_tokens = metadata["prompt_tokens"]
+                        output_tokens = metadata["completion_tokens"]
+                    else:
+                        model = resolve_model(metadata, chat_model)
+                        prior_rows = await fetch_prior_messages(session, chat_id, sequence)
+                        input_tokens, output_tokens = compute_tokens(model, prior_rows, content)
+
+                    total_tokens = input_tokens + output_tokens
 
                     new_metadata = metadata | {
-                        "prompt_tokens": prompt_tokens,
-                        "completion_tokens": completion_tokens,
+                        "input_tokens": input_tokens,
+                        "output_tokens": output_tokens,
                         "total_tokens": total_tokens,
-                        "token_estimate": True,
+                        "token_estimate": "prompt_tokens" not in metadata,
                     }
+
+                    # Remove old keys
+                    new_metadata.pop("prompt_tokens", None)
+                    new_metadata.pop("completion_tokens", None)
 
                     if sample_shown < 5:
                         print(
-                            f"  Sample: id={msg_id}, model={model}, "
-                            f"prompt={prompt_tokens}, completion={completion_tokens}, "
+                            f"  Sample: id={msg_id}, "
+                            f"input={input_tokens}, output={output_tokens}, "
                             f"total={total_tokens}"
                         )
                         sample_shown += 1

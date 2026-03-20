@@ -573,19 +573,19 @@ class TestAggregateUsage:
     """Test cases for aggregate_usage helper."""
 
     def test_sums_prompt_and_completion_tokens(self):
-        """Test that aggregate_usage sums token counts across entries."""
+        """Test that aggregate_usage sums token counts across entries and returns input/output keys."""
         from core.services.litellm_client import aggregate_usage
 
         result = aggregate_usage([
             {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
             {"prompt_tokens": 200, "completion_tokens": 80, "total_tokens": 280},
         ])
-        assert result["prompt_tokens"] == 300
-        assert result["completion_tokens"] == 130
+        assert result["input_tokens"] == 300
+        assert result["output_tokens"] == 130
         assert result["total_tokens"] == 430
 
     def test_total_tokens_equals_sum_of_parts(self):
-        """Test that total_tokens is always prompt + completion, not a pass-through."""
+        """Test that total_tokens is always input + output, not a pass-through."""
         from core.services.litellm_client import aggregate_usage
 
         result = aggregate_usage([
@@ -602,15 +602,15 @@ class TestAggregateUsage:
             None,
             {"prompt_tokens": 200, "completion_tokens": 80, "total_tokens": 280},
         ])
-        assert result["prompt_tokens"] == 300
-        assert result["completion_tokens"] == 130
+        assert result["input_tokens"] == 300
+        assert result["output_tokens"] == 130
 
     def test_empty_collector_returns_zeros(self):
         """Test that an empty collector returns zero counts."""
         from core.services.litellm_client import aggregate_usage
 
         result = aggregate_usage([])
-        assert result == {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        assert result == {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
 
     def test_single_entry(self):
         """Test aggregation with a single entry passes through correctly."""
@@ -619,8 +619,8 @@ class TestAggregateUsage:
         result = aggregate_usage([
             {"prompt_tokens": 500, "completion_tokens": 200, "total_tokens": 700},
         ])
-        assert result["prompt_tokens"] == 500
-        assert result["completion_tokens"] == 200
+        assert result["input_tokens"] == 500
+        assert result["output_tokens"] == 200
         assert result["total_tokens"] == 700
 
 

@@ -17,6 +17,7 @@ import traceback
 from typing import Any, Dict, List, Optional
 
 from celery.exceptions import SoftTimeLimitExceeded
+from core.constants import DEFAULT_TENANT_SLUG
 from worker import celery_app
 
 logger = logging.getLogger(__name__)
@@ -100,6 +101,7 @@ def process_ama_agent(
     chat_id: Optional[str] = None,
     message_sequence: Optional[int] = None,
     user_id: Optional[str] = None,
+    tenant_slug: Optional[str] = DEFAULT_TENANT_SLUG,
 ):
     """
     Celery task that runs the AMA agent to answer questions using
@@ -118,10 +120,9 @@ def process_ama_agent(
     # Guard against mutable default arguments
     filters = filters or {}
     history = history or []
-
     print(f"🤖 [AMA-AGENT-{request_id}] Starting for query {query_id}")
     print(f"🤖 [AMA-AGENT-{request_id}] Question: {question}")
-    print(f"🤖 [AMA-AGENT-{request_id}] Model: {model}, Charts: {charts_enabled}, Filters: {list(filters.keys())}")
+    print(f"🤖 [AMA-AGENT-{request_id}] Tenant: {tenant_slug}, Model: {model}, Charts: {charts_enabled}, Filters: {list(filters.keys())}")
 
     try:
         from core.services.redis_stream_manager import RedisStreamManager
@@ -514,7 +515,18 @@ def process_ama_agent(
         # Buffer delay to ensure all SSE answer chunks are delivered before
         # the stream closes — matches the pattern in analytics.py.
         time.sleep(3.0)
-        stream_manager.publish_message(query_id, "complete", "Processing completed")
+
+        # Build complete payload with token usage
+        complete_payload = {"message": "Processing completed", "tenant_slug": tenant_slug}
+        if usage_collector:
+            from core.services.litellm_client import aggregate_usage
+            total_usage = aggregate_usage(usage_collector)
+            complete_payload["usage"] = {
+                "input_tokens": total_usage["input_tokens"],
+                "output_tokens": total_usage["output_tokens"],
+                "total_tokens": total_usage["total_tokens"],
+            }
+        stream_manager.publish_message(query_id, "complete", json.dumps(complete_payload))
 
         # ── Save to chat history ─────────────────────────────────────────
         # Extract charts from final_answer if the charts list is empty
@@ -534,6 +546,7 @@ def process_ama_agent(
 
                 agent_metadata = {
                     "model": model,
+                    "tenant_slug": tenant_slug,
                     "processing_time": total_time,
                     "charts": charts,
                     "related_data": raw_data_items,

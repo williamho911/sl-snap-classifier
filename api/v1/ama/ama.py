@@ -22,8 +22,8 @@ ama_router = APIRouter()
 REDIS_AVAILABLE = False
 stream_manager = None
 
-# Default tenant slug for backward compatibility
-DEFAULT_TENANT_SLUG = "default"
+# Import shared constant (avoid duplicating magic strings)
+from core.constants import DEFAULT_TENANT_SLUG
 
 def _lazy_load_redis_components():
     """Lazy load Redis components when first needed - mirrors cmrs-poc functionality"""
@@ -162,6 +162,7 @@ async def ask_question(
             chat_id=chat_id,
             message_sequence=message_sequence,
             user_id=user_id,
+            tenant_slug=tenant_slug,
         )
         print(f"[AMA] 🤖 Routed to AMA agent (charts_enabled={charts_enabled})")
 

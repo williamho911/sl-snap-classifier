@@ -78,13 +78,17 @@ def _collect_usage(usage_data: Optional[dict], collector: Optional[list]) -> Non
 
 
 def aggregate_usage(usage_collector: list) -> dict:
-    """Sum token counts across multiple LLM calls for one message."""
-    prompt = sum(e.get("prompt_tokens", 0) for e in usage_collector if e)
-    completion = sum(e.get("completion_tokens", 0) for e in usage_collector if e)
+    """Sum token counts across multiple LLM calls for one message.
+
+    Reads prompt_tokens/completion_tokens from LiteLLM responses but returns
+    the canonical input_tokens/output_tokens keys used in DB storage.
+    """
+    input_total = sum(e.get("prompt_tokens", 0) for e in usage_collector if e)
+    output_total = sum(e.get("completion_tokens", 0) for e in usage_collector if e)
     return {
-        "prompt_tokens": prompt,
-        "completion_tokens": completion,
-        "total_tokens": prompt + completion,
+        "input_tokens": input_total,
+        "output_tokens": output_total,
+        "total_tokens": input_total + output_total,
     }
 
 

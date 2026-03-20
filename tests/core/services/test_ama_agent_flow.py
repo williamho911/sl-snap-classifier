@@ -1058,6 +1058,133 @@ class TestProcessAmaAgent:
                        if c[0][1] == "chart_data"]
         assert len(chart_calls) == 0
 
+    @patch("worker.tasks.ama_agent.time")
+    @patch("worker.tasks.ama_agent.asyncio")
+    @patch("core.services.analytics.agent_service.AnalyticsAgentService")
+    @patch("core.services.ai_processing_service.stream_synthesis_with_gemini")
+    @patch("core.services.redis_stream_manager.RedisStreamManager")
+    def test_complete_payload_includes_token_usage(self, MockRedis, mock_synth, MockService, mock_asyncio, mock_time):
+        """Complete SSE event must include aggregated token usage from agent + tools."""
+        mock_time.time.side_effect = [100.0, 130.0, 130.0]
+        mock_time.sleep = MagicMock()
+
+        mock_loop = MagicMock()
+        mock_asyncio.new_event_loop.return_value = mock_loop
+        mock_loop.run_until_complete.return_value = None
+        mock_loop.run_until_complete.side_effect = [None, None, None]
+
+        stream_mgr = MockRedis.return_value
+        stream_mgr.is_cancelled.return_value = False
+        service_inst = MockService.return_value
+        service_inst.run_agent.return_value = {
+            "narrative": "Found 42 mentions.",
+            "charts": [],
+            "uids": [],
+            "agent_token_usage": {
+                "prompt_tokens": 1000,
+                "completion_tokens": 200,
+                "total_tokens": 1200,
+            },
+            "tool_token_usage": [
+                {"prompt_tokens": 500, "completion_tokens": 100, "total_tokens": 600},
+                {"prompt_tokens": 300, "completion_tokens": 50, "total_tokens": 350},
+            ],
+        }
+        mock_synth.return_value = "Synthesized answer."
+
+        run = self._get_task()
+
+        result = run(
+            query_id="q-usage",
+            question="How many mentions?",
+            filters=SAMPLE_FILTERS,
+            model="Fast",
+        )
+
+        assert result["status"] == "completed"
+
+        # Find the complete event and parse its JSON payload
+        complete_calls = [c for c in stream_mgr.publish_message.call_args_list
+                          if c[0][1] == "complete"]
+        assert len(complete_calls) == 1
+        payload = json.loads(complete_calls[0][0][2])
+
+        assert "usage" in payload
+        usage = payload["usage"]
+        # agent (1000+200) + tool1 (500+100) + tool2 (300+50)
+        assert usage["prompt_tokens"] == 1800
+        assert usage["completion_tokens"] == 350
+        assert usage["total_tokens"] == 2150
+
+    @patch("worker.tasks.ama_agent.time")
+    @patch("worker.tasks.ama_agent.asyncio")
+    @patch("core.services.analytics.agent_service.AnalyticsAgentService")
+    @patch("core.services.ai_processing_service.stream_synthesis_with_gemini")
+    @patch("core.services.redis_stream_manager.RedisStreamManager")
+    def test_complete_payload_includes_tenant_slug(self, MockRedis, mock_synth, MockService, mock_asyncio, mock_time):
+        """Complete SSE event must include tenant_slug for credit resolution."""
+        mock_time.time.side_effect = [100.0, 130.0, 130.0]
+        mock_time.sleep = MagicMock()
+
+        mock_loop = MagicMock()
+        mock_asyncio.new_event_loop.return_value = mock_loop
+        mock_loop.run_until_complete.return_value = None
+        mock_loop.run_until_complete.side_effect = [None, None, None]
+
+        stream_mgr = MockRedis.return_value
+        stream_mgr.is_cancelled.return_value = False
+        service_inst = MockService.return_value
+        service_inst.run_agent.return_value = {
+            "narrative": "test", "charts": [], "uids": [],
+        }
+        mock_synth.return_value = "answer"
+
+        run = self._get_task()
+
+        run(
+            query_id="q-tenant",
+            question="test",
+            filters=SAMPLE_FILTERS,
+            tenant_slug="acme-corp",
+        )
+
+        complete_calls = [c for c in stream_mgr.publish_message.call_args_list
+                          if c[0][1] == "complete"]
+        payload = json.loads(complete_calls[0][0][2])
+        assert payload["tenant_slug"] == "acme-corp"
+
+    @patch("worker.tasks.ama_agent.time")
+    @patch("worker.tasks.ama_agent.asyncio")
+    @patch("core.services.analytics.agent_service.AnalyticsAgentService")
+    @patch("core.services.ai_processing_service.stream_synthesis_with_gemini")
+    @patch("core.services.redis_stream_manager.RedisStreamManager")
+    def test_complete_payload_no_usage_when_collector_empty(self, MockRedis, mock_synth, MockService, mock_asyncio, mock_time):
+        """When no token usage is collected, complete payload should omit usage field."""
+        mock_time.time.side_effect = [100.0, 130.0, 130.0]
+        mock_time.sleep = MagicMock()
+
+        mock_loop = MagicMock()
+        mock_asyncio.new_event_loop.return_value = mock_loop
+        mock_loop.run_until_complete.return_value = None
+        mock_loop.run_until_complete.side_effect = [None, None, None]
+
+        stream_mgr = MockRedis.return_value
+        stream_mgr.is_cancelled.return_value = False
+        service_inst = MockService.return_value
+        service_inst.run_agent.return_value = {
+            "narrative": "test", "charts": [], "uids": [],
+        }
+        mock_synth.return_value = "answer"
+
+        run = self._get_task()
+
+        run(query_id="q-no-usage", question="test", filters=SAMPLE_FILTERS)
+
+        complete_calls = [c for c in stream_mgr.publish_message.call_args_list
+                          if c[0][1] == "complete"]
+        payload = json.loads(complete_calls[0][0][2])
+        assert "usage" not in payload
+
 
 # ============================================================================
 # 6b. Celery Task Edge Cases
