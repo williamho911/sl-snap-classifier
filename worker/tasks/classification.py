@@ -1617,6 +1617,7 @@ async def _update_progress_v2(
     processed_rows: int,
     total_rows: int,
     total_saved_comments: int = 0,
+    token_usage: dict = None,
 ):
     engine, factory = _create_db_session_v2()
     try:
@@ -1625,6 +1626,7 @@ async def _update_progress_v2(
             return await repo.update_progress(
                 celery_task_id, current_batch, processed_rows,
                 total_rows, total_saved_comments,
+                token_usage=token_usage,
             )
     finally:
         await engine.dispose()
@@ -2199,6 +2201,7 @@ def classify_s3_file_task_v2(
 
                 # Classify with rate-limit cooldown retry
                 results_df = None
+                batch_usage_collector = []
                 cancel_check = lambda: _is_classification_cancelled(celery_task_id)
                 for rate_limit_retry in range(config.RATE_LIMIT_MAX_RETRIES):
                     try:
@@ -2206,6 +2209,7 @@ def classify_s3_file_task_v2(
                             df=standardised,
                             classifications=classifications_to_run,
                             is_cancelled=cancel_check,
+                            usage_collector=batch_usage_collector,
                         )
                         break
                     except ClassificationCancelledError:
@@ -2287,10 +2291,22 @@ def classify_s3_file_task_v2(
                         'status': f'Completed batch {batch_num}',
                     },
                 )
+                # Remap usage keys for classification naming convention
+                batch_token_usage = None
+                if batch_usage_collector:
+                    from core.services.litellm_client import aggregate_usage
+                    raw = aggregate_usage(batch_usage_collector)
+                    batch_token_usage = {
+                        "input_tokens": raw["prompt_tokens"],
+                        "output_tokens": raw["completion_tokens"],
+                        "total_tokens": raw["total_tokens"],
+                    }
+
                 try:
                     _run_async_v2(_update_progress_v2(
                         celery_task_id, batch_num,
                         total_processed, total_rows, total_saved,
+                        token_usage=batch_token_usage,
                     ))
                 except Exception:
                     pass

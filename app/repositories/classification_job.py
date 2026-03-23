@@ -87,14 +87,15 @@ class ClassificationJobRepository(BaseRepository[ClassificationJob]):
         current_batch: int,
         processed_rows: int,
         total_rows: int,
-        total_saved_comments: int = 0
+        total_saved_comments: int = 0,
+        token_usage: dict = None,
     ) -> Optional[ClassificationJob]:
         """Update job progress."""
         job = await self.find_by_celery_task_id(celery_task_id)
         if not job:
             return None
 
-        job.update_progress(current_batch, processed_rows, total_rows)
+        job.update_progress(current_batch, processed_rows, total_rows, token_usage=token_usage)
         job.total_saved_comments = total_saved_comments
         await self.session.commit()
         return job

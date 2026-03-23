@@ -70,6 +70,9 @@ class ClassificationJob(Base, TimestampMixin):
     is_batch_mode = Column(Boolean, default=False, nullable=False, server_default="false")
     gemini_batch_job_name = Column(Text, nullable=True)
 
+    # Token usage tracking (accumulated per-batch)
+    token_usage = Column(JSON, nullable=True)
+
     # Pipeline fields (resilient two-phase architecture)
     batch_manifest = Column(JSON, nullable=True)
     completed_batches = Column(Integer, default=0, nullable=False, server_default="0")
@@ -84,13 +87,22 @@ class ClassificationJob(Base, TimestampMixin):
         self.status = JobStatus.STARTED.value
         self.started_at = utcnow()
 
-    def update_progress(self, current_batch: int, processed_rows: int, total_rows: int):
+    def update_progress(self, current_batch: int, processed_rows: int, total_rows: int,
+                        token_usage: dict = None):
         """Update job progress."""
         self.status = JobStatus.PROGRESS.value
         self.current_batch = current_batch
         self.processed_rows = processed_rows
         self.total_rows = total_rows
         self.progress_percentage = int((processed_rows / total_rows * 100)) if total_rows > 0 else 0
+
+        if token_usage:
+            existing = self.token_usage or {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+            self.token_usage = {
+                "input_tokens": existing["input_tokens"] + token_usage["input_tokens"],
+                "output_tokens": existing["output_tokens"] + token_usage["output_tokens"],
+                "total_tokens": existing["total_tokens"] + token_usage["total_tokens"],
+            }
 
     def mark_completed(self, results: dict):
         """Mark job as completed successfully."""
@@ -110,6 +122,10 @@ class ClassificationJob(Base, TimestampMixin):
         # Calculate processing time
         if self.started_at:
             self.processing_time_seconds = int((self.completed_at - self.started_at).total_seconds())
+
+        # Copy accumulated token usage into results for convenience
+        if self.token_usage:
+            results['token_usage'] = self.token_usage
 
         # Extract validation summary
         if 'validation_summary' in results:
