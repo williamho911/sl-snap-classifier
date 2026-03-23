@@ -90,6 +90,7 @@ def process_analytics_with_celery(
         from core.services.analytics.agent_service import AnalyticsAgentService
 
         service = AnalyticsAgentService()
+        usage_collector = []
 
         def on_step(status_text: str):
             stream_manager.publish_message(query_id, "segment_progress", status_text)
@@ -102,6 +103,10 @@ def process_analytics_with_celery(
             answer_styles=answer_styles,
             on_step=on_step,
         )
+
+        agent_token_usage = result.get("agent_token_usage")
+        if agent_token_usage:
+            usage_collector.append(agent_token_usage)
 
         agent_narrative = result.get("narrative", "")
         charts = result.get("charts", [])
@@ -164,6 +169,7 @@ def process_analytics_with_celery(
             final_answer = stream_synthesis_with_gemini(
                 question, synthesis_segments, query_id, stream_manager,
                 model_alias, answer_styles, enable_dynamic_thinking,
+                usage_collector=usage_collector,
             )
             print(f"✅ [ANALYTICS-{request_id}] Synthesis done ({len(final_answer) if final_answer else 0} chars)")
         except Exception as synth_err:
@@ -195,7 +201,16 @@ def process_analytics_with_celery(
 
         # Buffer delay to ensure all answer chunks are delivered
         time.sleep(3.0)
-        stream_manager.publish_message(query_id, "complete", "Analytics processing completed")
+        complete_payload = {"message": "Analytics processing completed"}
+        if usage_collector:
+            from core.services.litellm_client import aggregate_usage
+            total_usage = aggregate_usage(usage_collector)
+            complete_payload["usage"] = {
+                "input_tokens": total_usage["input_tokens"],
+                "output_tokens": total_usage["output_tokens"],
+                "total_tokens": total_usage["total_tokens"],
+            }
+        stream_manager.publish_message(query_id, "complete", json.dumps(complete_payload))
 
         # ── Save to chat history ───────────────────────────────────────────
         if chat_id and message_sequence and final_answer:
@@ -218,6 +233,7 @@ def process_analytics_with_celery(
                                 "charts": charts,
                                 "related_data": raw_data_items,
                                 "message_type": "final_answer_with_related_data" if raw_data_items else "analytics",
+                                **(aggregate_usage(usage_collector) if usage_collector else {}),
                             },
                         )
                     )

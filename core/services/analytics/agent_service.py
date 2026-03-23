@@ -364,15 +364,30 @@ class AnalyticsAgentService:
         if on_step:
             on_step("Starting analysis...")
 
-        result = agent.run(prompt)
-        parsed = self._parse_result(result)
-        # Extract agent reasoning token usage from AgentRunResult
+        result = agent.run(prompt, return_full_result=True)
+        parsed = self._parse_result(result.output if hasattr(result, 'output') else result)
+        # Extract agent reasoning token usage from RunResult
         if hasattr(result, 'token_usage') and result.token_usage:
             parsed["agent_token_usage"] = {
                 "prompt_tokens": result.token_usage.input_tokens,
                 "completion_tokens": result.token_usage.output_tokens,
                 "total_tokens": result.token_usage.total_tokens,
             }
+        elif hasattr(result, 'steps') and result.steps:
+            # Fallback: smolagents sets token_usage=None if ANY step is missing usage.
+            # Sum up tokens from steps that DO have data.
+            input_t = output_t = 0
+            for step in result.steps:
+                tu = step.get("token_usage") if isinstance(step, dict) else getattr(step, "token_usage", None)
+                if tu:
+                    input_t += tu.get("input_tokens", 0) if isinstance(tu, dict) else getattr(tu, "input_tokens", 0)
+                    output_t += tu.get("output_tokens", 0) if isinstance(tu, dict) else getattr(tu, "output_tokens", 0)
+            if input_t or output_t:
+                parsed["agent_token_usage"] = {
+                    "prompt_tokens": input_t,
+                    "completion_tokens": output_t,
+                    "total_tokens": input_t + output_t,
+                }
         return parsed
 
     def run_analytics(
