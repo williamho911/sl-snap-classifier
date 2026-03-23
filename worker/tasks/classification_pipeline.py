@@ -649,6 +649,14 @@ def _dispatch_classify_tasks(job_id: str, manifest: dict):
         except Exception as e:
             logger.warning(f"[Pipeline] Debug count failed: {e}")
 
+        # All rows already classified — mark job complete, release lock, start next
+        try:
+            _run_async(_mark_job_completed(job_id, {'status': 'SUCCESS', 'total_rows': 0}))
+        except Exception as e:
+            logger.warning(f"[Pipeline] Failed to mark job completed: {e}")
+        _release_classification_lock(job_id)
+        logger.info(f"[Pipeline] Job {job_id} completed (no unclassified rows). Lock released.")
+        _start_next_queued_job()
         return
 
     num_tasks = max(1, (remaining + CLASSIFY_BATCH_SIZE - 1) // CLASSIFY_BATCH_SIZE)
