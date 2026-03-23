@@ -238,6 +238,7 @@ class GeminiClient:
         llm_batch_size: int = 25,
         max_uid_retries: int = 2,
         is_cancelled: Optional[Callable[[], bool]] = None,
+        usage_collector: Optional[list] = None,
     ) -> pd.DataFrame:
         """Classify all rows using all classification types with maximum parallelism.
 
@@ -297,6 +298,7 @@ class GeminiClient:
                         response_format={"type": "json_object"},
                         enable_thinking=False,
                         thinking_budget=0,
+                        usage_collector=usage_collector,
                     )
                     elapsed = time.time() - t0
                     logger.info(
