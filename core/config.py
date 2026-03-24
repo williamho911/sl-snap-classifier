@@ -105,6 +105,10 @@ class Config(BaseConfig):
     OPENAI_API_KEY: str = ""
     ANTHROPIC_API_KEY: str = ""
 
+    # PostHog LLM Analytics
+    POSTHOG_API_KEY: str = ""
+    POSTHOG_HOST: str = "https://eu.i.posthog.com"
+
     # Gemini Context Caching
     GEMINI_CONTEXT_CACHING_ENABLED: bool = True
     GEMINI_CACHE_TTL: str = "3600s"  # 1 hour

@@ -10,6 +10,7 @@ This module contains the public completion functions. Internal utilities
 
 import asyncio
 import logging
+import os
 import random
 import time
 from typing import AsyncGenerator, Dict, Generator, List, Optional, Tuple
@@ -51,6 +52,16 @@ litellm.set_verbose = False
 # Silence LiteLLM's internal logger (only show warnings and errors)
 logging.getLogger("LiteLLM").setLevel(logging.WARNING)
 logging.getLogger("litellm").setLevel(logging.WARNING)
+
+# PostHog LLM Analytics — tracks token usage, model performance, and costs
+if config.POSTHOG_API_KEY:
+    os.environ["POSTHOG_API_KEY"] = config.POSTHOG_API_KEY
+    os.environ["POSTHOG_HOST"] = config.POSTHOG_HOST
+    litellm.success_callback = ["posthog"]
+    litellm.failure_callback = ["posthog"]
+    logger.info("PostHog LLM analytics enabled")
+else:
+    logger.info("PostHog LLM analytics disabled (no POSTHOG_API_KEY)")
 
 
 # =============================================================================
