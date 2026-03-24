@@ -1135,10 +1135,10 @@ def monitor_classification_pipeline(self, job_id: str) -> Dict[str, Any]:
 
             results = {
                 'status': 'SUCCESS',
-                'total_rows': total_rows,
-                'total_rows_classified': total_rows,
-                'total_processed_rows': total_rows,
-                'total_saved_comments': total_rows,
+                'total_rows': total_rows or classified,
+                'total_rows_classified': classified,
+                'total_processed_rows': classified,
+                'total_saved_comments': classified,
                 'total_dataset_rows': classified,  # Actual total in dataset (may be higher in append mode)
                 'batches_processed': job.completed_batches or 0,
                 'brand_name': manifest.get('brand_name'),
