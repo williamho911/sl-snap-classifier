@@ -1414,6 +1414,14 @@ def _process_single_batch_v2(
         if text_col in df.columns:
             df[text_col] = df[text_col].fillna(DEFAULTS.get(text_col, '')).astype(str)
 
+    # 2c. Sanitise comment_id — coerce to string early so pandas doesn't
+    #     misparse hex-like IDs (e.g. "68e6f7a1...") as scientific notation floats.
+    #     _parse_comment_id() in CommentRepository handles string→int conversion.
+    if 'comment_id' in df.columns:
+        df['comment_id'] = df['comment_id'].apply(
+            lambda v: str(v) if pd.notna(v) and v != '' else None
+        )
+
     # 3. Assign UIDs (always overwrite)
     n = len(df)
     df['uid'] = [f"UID{uid_offset + i + 1:05d}" for i in range(n)]

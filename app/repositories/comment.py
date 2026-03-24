@@ -1,5 +1,6 @@
 from typing import List, Optional, Union
 from uuid import UUID
+import math
 import pandas as pd
 import json
 from datetime import datetime, timedelta
@@ -394,8 +395,10 @@ class CommentRepository(BaseRepository[Comment]):
         if isinstance(value, int):
             return value
 
-        # If float, convert to int
+        # If float, convert to int (guard against inf/NaN)
         if isinstance(value, float):
+            if not math.isfinite(value):
+                return None
             return int(value)
 
         # Try to convert string to int
@@ -404,10 +407,12 @@ class CommentRepository(BaseRepository[Comment]):
             str_value = str(value).strip()
             if not str_value:
                 return None
-            # Try to parse as int
-            return int(float(str_value))
-        except (ValueError, TypeError):
-            # If it's not a valid number (e.g., "UID00001"), return None
+            parsed = float(str_value)
+            if not math.isfinite(parsed):
+                return None
+            return int(parsed)
+        except (ValueError, TypeError, OverflowError):
+            # If it's not a valid number (e.g., "UID00001", hex IDs), return None
             # The uid field will store the string identifier instead
             return None
 
