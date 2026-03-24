@@ -18,6 +18,7 @@ from typing import AsyncGenerator, Dict, Generator, List, Optional, Tuple
 import litellm
 from litellm import acompletion, completion
 
+from core.config import config
 from core.services.llm_utils import (
     # Constants
     DEFAULT_MAX_RETRIES,
