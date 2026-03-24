@@ -402,6 +402,7 @@ async def queue_s3_classification(
 
         # Validate model_name if provided
         ALLOWED_MODELS = {
+            "cmrs-classifier",
             "gemini/gemini-2.5-flash",
             "gemini/gemini-2.5-flash-lite",
             "gemini/gemini-3-flash-preview",

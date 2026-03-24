@@ -75,6 +75,7 @@ async def queue_pipeline(
 
         # Validate model_name
         ALLOWED_MODELS = {
+            "cmrs-classifier",
             "gemini/gemini-2.5-flash",
             "gemini/gemini-2.5-flash-lite",
             "gemini/gemini-3-flash-preview",

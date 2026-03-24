@@ -248,6 +248,27 @@ def get_default_model_for_provider(provider: str) -> str:
     return defaults.get(provider, "gemini/gemini-2.5-flash")
 
 
+TUNED_MODEL_ID = "cmrs-classifier"
+TUNED_MODEL_LITELLM = "vertex_ai_beta/gemini-2.5-flash"
+
+
+def is_tuned_model(model_or_alias: str) -> bool:
+    """Check if a model identifier refers to the Vertex AI fine-tuned model."""
+    return model_or_alias in (TUNED_MODEL_ID, "CMRS 2.5 Flash Classifier")
+
+
+def get_tuned_model_kwargs() -> dict:
+    """Get extra kwargs needed for calling the fine-tuned model via LiteLLM.
+
+    Returns:
+        Dict with api_base for the Vertex AI tuned model endpoint.
+    """
+    import os
+    os.environ.setdefault("VERTEXAI_PROJECT", config.VERTEXAI_PROJECT)
+    os.environ.setdefault("VERTEXAI_LOCATION", config.VERTEXAI_LOCATION)
+    return {"api_base": config.tuned_model_api_base}
+
+
 def get_first_available_model(models: List[str]) -> Optional[str]:
     """Get the first model from a list whose provider is available.
 
@@ -258,6 +279,9 @@ def get_first_available_model(models: List[str]) -> Optional[str]:
         First available model ID, or None if no providers available
     """
     for model in models:
+        # Tuned model uses ADC, not API keys — always available
+        if is_tuned_model(model):
+            return model
         provider = get_provider_from_model(model)
         if config.is_provider_available(provider):
             return model
@@ -316,6 +340,10 @@ def resolve_model_alias(model_or_alias: str) -> str:
     Returns:
         LiteLLM-compatible model ID (with proper provider prefix)
     """
+    # Handle tuned model early — uses Vertex AI ADC, not API keys
+    if is_tuned_model(model_or_alias):
+        return TUNED_MODEL_LITELLM
+
     # Check if it's a display name alias in our config (e.g., "Basic" -> list of models)
     if model_or_alias in config.MODEL_ALIASES:
         models = config.MODEL_ALIASES[model_or_alias]
@@ -323,6 +351,9 @@ def resolve_model_alias(model_or_alias: str) -> str:
         if isinstance(models, list):
             available = get_first_available_model(models)
             if available:
+                # Tuned model resolved from alias list
+                if is_tuned_model(available):
+                    return TUNED_MODEL_LITELLM
                 if available != models[0]:
                     logger.info(f"Using fallback model {available} for alias '{model_or_alias}'")
                 return available

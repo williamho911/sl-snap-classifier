@@ -35,7 +35,7 @@ class GeminiClient:
     built-in key rotation support.
     """
 
-    def __init__(self, model_name: str = "gemini/gemini-2.5-flash"):
+    def __init__(self, model_name: str = "cmrs-classifier"):
         """Initialize the client.
 
         Args:

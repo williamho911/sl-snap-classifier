@@ -13,7 +13,7 @@ class EnvironmentType(str, Enum):
 
 
 class BaseConfig(BaseSettings):
-    model_config = {"case_sensitive": True, "env_file": ".env", "env_file_encoding": "utf-8"}
+    model_config = {"case_sensitive": True, "env_file": ".env", "env_file_encoding": "utf-8", "extra": "ignore"}
 
 
 class Config(BaseConfig):
@@ -111,11 +111,17 @@ class Config(BaseConfig):
     GEMINI_EXPLICIT_CACHING_ENABLED: bool = True
     GEMINI_CACHE_DISPLAY_NAME_PREFIX: str = "cmrs"
 
+    # Vertex AI tuned model configuration
+    VERTEXAI_PROJECT: str = "snapbycmrs"
+    VERTEXAI_LOCATION: str = "us-central1"
+    TUNED_MODEL_ENDPOINT: str = "projects/871696812812/locations/us-central1/endpoints/1381303813591269376"
+
     # Model aliases map (display names -> prioritized model list)
     # Each alias maps to a list of equivalent models in priority order (first available wins)
     # LiteLLM format: "provider/model-name" or just "model-name" for OpenAI
     MODEL_ALIASES: dict = {
         "Auto Routing": ["auto"],  # Special: handled by routing logic
+        "CMRS 2.5 Flash Classifier": ["cmrs-classifier"],  # Special: Vertex AI fine-tuned model
         # "Advanced Thinking (preview)": [
         #     "gemini/gemini-2.5-pro-preview-05-06",
         #     "openrouter/google/gemini-2.5-pro-preview-05-06",
@@ -137,6 +143,12 @@ class Config(BaseConfig):
             "openrouter/google/gemini-2.5-flash",  # flash-lite not on openrouter, use flash
         ],
     }
+
+    @computed_field
+    @property
+    def tuned_model_api_base(self) -> str:
+        """Full API base URL for the Vertex AI fine-tuned model endpoint."""
+        return f"https://{self.VERTEXAI_LOCATION}-aiplatform.googleapis.com/v1beta1/{self.TUNED_MODEL_ENDPOINT}"
 
     @computed_field
     @property

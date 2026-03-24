@@ -32,6 +32,9 @@ from core.services.llm_utils import (
     get_provider_from_model,
     resolve_model_alias,
     get_available_models,
+    # Tuned model support
+    is_tuned_model,
+    get_tuned_model_kwargs,
     # Message building
     build_messages,
     build_extra_body,
@@ -187,6 +190,8 @@ def llm_completion(
     """
     ensure_initialized()
 
+    # Check if this is the fine-tuned model before resolving (need original name)
+    _is_tuned = is_tuned_model(model)
     resolved_model = resolve_model_alias(model)
 
     if resolved_model == "auto":
@@ -205,7 +210,8 @@ def llm_completion(
 
     for attempt in range(max_retries + 1):
         # Get API key for this attempt (rotates on each retry)
-        api_key = get_next_api_key(provider)
+        # Tuned model uses Vertex AI ADC — no API key needed
+        api_key = None if _is_tuned else get_next_api_key(provider)
 
         try:
             call_kwargs = dict(
@@ -217,6 +223,9 @@ def llm_completion(
                 api_key=api_key,
                 **kwargs,
             )
+            # Inject api_base for fine-tuned Vertex AI model
+            if _is_tuned:
+                call_kwargs.update(get_tuned_model_kwargs())
             if thinking_param:
                 call_kwargs["thinking"] = thinking_param
             response = completion(**call_kwargs)
@@ -287,6 +296,7 @@ async def llm_acompletion(
     """
     ensure_initialized()
 
+    _is_tuned = is_tuned_model(model)
     resolved_model = resolve_model_alias(model)
 
     if resolved_model == "auto":
@@ -304,8 +314,7 @@ async def llm_acompletion(
     last_error = None
 
     for attempt in range(max_retries + 1):
-        # Get API key for this attempt (rotates on each retry)
-        api_key = get_next_api_key(provider)
+        api_key = None if _is_tuned else get_next_api_key(provider)
 
         try:
             call_kwargs = dict(
@@ -317,6 +326,8 @@ async def llm_acompletion(
                 api_key=api_key,
                 **kwargs,
             )
+            if _is_tuned:
+                call_kwargs.update(get_tuned_model_kwargs())
             if thinking_param:
                 call_kwargs["thinking"] = thinking_param
             response = await acompletion(**call_kwargs)
@@ -385,6 +396,7 @@ def llm_completion_stream(
     """
     ensure_initialized()
 
+    _is_tuned = is_tuned_model(model)
     resolved_model = resolve_model_alias(model)
 
     if resolved_model == "auto":
@@ -402,8 +414,7 @@ def llm_completion_stream(
     last_error = None
 
     for attempt in range(max_retries + 1):
-        # Get API key for this attempt (rotates on each retry)
-        api_key = get_next_api_key(provider)
+        api_key = None if _is_tuned else get_next_api_key(provider)
 
         try:
             call_kwargs = dict(
@@ -415,6 +426,8 @@ def llm_completion_stream(
                 api_key=api_key,
                 **kwargs,
             )
+            if _is_tuned:
+                call_kwargs.update(get_tuned_model_kwargs())
             if thinking_param:
                 call_kwargs["thinking"] = thinking_param
             if usage_collector is not None:
@@ -510,6 +523,7 @@ async def llm_acompletion_stream(
     """
     ensure_initialized()
 
+    _is_tuned = is_tuned_model(model)
     resolved_model = resolve_model_alias(model)
 
     if resolved_model == "auto":
@@ -527,8 +541,7 @@ async def llm_acompletion_stream(
     last_error = None
 
     for attempt in range(max_retries + 1):
-        # Get API key for this attempt (rotates on each retry)
-        api_key = get_next_api_key(provider)
+        api_key = None if _is_tuned else get_next_api_key(provider)
 
         try:
             call_kwargs = dict(
@@ -540,6 +553,8 @@ async def llm_acompletion_stream(
                 api_key=api_key,
                 **kwargs,
             )
+            if _is_tuned:
+                call_kwargs.update(get_tuned_model_kwargs())
             if thinking_param:
                 call_kwargs["thinking"] = thinking_param
             if usage_collector is not None:
