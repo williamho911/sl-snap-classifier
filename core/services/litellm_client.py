@@ -57,7 +57,7 @@ logging.getLogger("litellm").setLevel(logging.WARNING)
 # PostHog LLM Analytics — tracks token usage, model performance, and costs
 if config.POSTHOG_API_KEY:
     os.environ["POSTHOG_API_KEY"] = config.POSTHOG_API_KEY
-    os.environ["POSTHOG_HOST"] = config.POSTHOG_HOST
+    os.environ["POSTHOG_API_URL"] = config.POSTHOG_HOST
     litellm.success_callback = ["posthog"]
     litellm.failure_callback = ["posthog"]
     logger.info("PostHog LLM analytics enabled")
