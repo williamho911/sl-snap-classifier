@@ -129,6 +129,8 @@ class S3Client:
                 temp_file_path,
                 engine='openpyxl',
                 sheet_name=sheet_name,
+                dtype=str,  # Read all columns as strings to prevent pandas
+                            # misreading hex-like IDs as scientific notation floats
             )
 
             # Handle case where sheet_name=None returns a dict of DataFrames
