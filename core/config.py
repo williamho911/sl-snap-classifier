@@ -13,7 +13,7 @@ class EnvironmentType(str, Enum):
 
 
 class BaseConfig(BaseSettings):
-    model_config = {"case_sensitive": True, "env_file": ".env", "env_file_encoding": "utf-8", "extra": "ignore"}
+    model_config = {"case_sensitive": True, "env_file": ".env", "env_file_encoding": "utf-8", "extra": "forbid"}
 
 
 class Config(BaseConfig):
@@ -101,6 +101,7 @@ class Config(BaseConfig):
     # LLM Provider Configuration (via LiteLLM)
     # =============================================================================
     GEMINI_API_KEY: str = ""
+    OOZOU_GEMINI_API_KEY: str = ""
     OPENROUTER_API_KEY: str = ""
     OPENAI_API_KEY: str = ""
     ANTHROPIC_API_KEY: str = ""
@@ -110,6 +111,9 @@ class Config(BaseConfig):
     GEMINI_CACHE_TTL: str = "3600s"  # 1 hour
     GEMINI_EXPLICIT_CACHING_ENABLED: bool = True
     GEMINI_CACHE_DISPLAY_NAME_PREFIX: str = "cmrs"
+
+    # Default classification model
+    DEFAULT_CLASSIFICATION_MODEL: str = "cmrs-classifier"
 
     # Vertex AI tuned model configuration
     VERTEXAI_PROJECT: str = "snapbycmrs"

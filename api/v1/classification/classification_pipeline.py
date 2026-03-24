@@ -14,6 +14,7 @@ from fastapi import APIRouter, HTTPException, Form
 
 from core.services.s3_client import S3Client
 from core.fastapi.dependencies.s3_client import get_s3_client
+from core.constants import CLASSIFICATION_ALLOWED_MODELS
 from app.models.classification_job import JobStatus
 
 logger = logging.getLogger(__name__)
@@ -74,16 +75,10 @@ async def queue_pipeline(
                 raise HTTPException(status_code=400, detail=f"Invalid column_mapping JSON: {str(e)}")
 
         # Validate model_name
-        ALLOWED_MODELS = {
-            "cmrs-classifier",
-            "gemini/gemini-2.5-flash",
-            "gemini/gemini-2.5-flash-lite",
-            "gemini/gemini-3-flash-preview",
-        }
-        if model_name and model_name not in ALLOWED_MODELS:
+        if model_name and model_name not in CLASSIFICATION_ALLOWED_MODELS:
             raise HTTPException(
                 status_code=400,
-                detail=f"Invalid model_name: {model_name}. Allowed: {', '.join(sorted(ALLOWED_MODELS))}",
+                detail=f"Invalid model_name: {model_name}. Allowed: {', '.join(sorted(CLASSIFICATION_ALLOWED_MODELS))}",
             )
 
         # Build filter_options

@@ -179,6 +179,10 @@ def setup_litellm_keys():
     if config.anthropic_api_keys:
         os.environ["ANTHROPIC_API_KEY"] = config.anthropic_api_keys[0]
 
+    # Vertex AI env vars needed by LiteLLM for the fine-tuned model
+    os.environ.setdefault("VERTEXAI_PROJECT", config.VERTEXAI_PROJECT)
+    os.environ.setdefault("VERTEXAI_LOCATION", config.VERTEXAI_LOCATION)
+
     available = config.get_available_providers()
     logger.info(f"LiteLLM initialized with providers: {', '.join(available)}")
 
@@ -249,12 +253,18 @@ def get_default_model_for_provider(provider: str) -> str:
 
 
 TUNED_MODEL_ID = "cmrs-classifier"
+# LiteLLM model ID for provider routing only — the actual tuned endpoint
+# is selected via api_base override in get_tuned_model_kwargs()
 TUNED_MODEL_LITELLM = "vertex_ai_beta/gemini-2.5-flash"
 
 
 def is_tuned_model(model_or_alias: str) -> bool:
     """Check if a model identifier refers to the Vertex AI fine-tuned model."""
-    return model_or_alias in (TUNED_MODEL_ID, "CMRS 2.5 Flash Classifier")
+    if model_or_alias == TUNED_MODEL_ID:
+        return True
+    # Check if this alias maps to the tuned model in MODEL_ALIASES
+    models = config.MODEL_ALIASES.get(model_or_alias, [])
+    return isinstance(models, list) and TUNED_MODEL_ID in models
 
 
 def get_tuned_model_kwargs() -> dict:
@@ -263,9 +273,6 @@ def get_tuned_model_kwargs() -> dict:
     Returns:
         Dict with api_base for the Vertex AI tuned model endpoint.
     """
-    import os
-    os.environ.setdefault("VERTEXAI_PROJECT", config.VERTEXAI_PROJECT)
-    os.environ.setdefault("VERTEXAI_LOCATION", config.VERTEXAI_LOCATION)
     return {"api_base": config.tuned_model_api_base}
 
 

@@ -13,6 +13,7 @@ from io import BytesIO, StringIO
 from core.services.gemini_client import GeminiClient
 from core.services.s3_client import S3Client
 from core.fastapi.dependencies.s3_client import get_s3_client
+from core.constants import CLASSIFICATION_ALLOWED_MODELS
 from core.factory.factory import Factory
 from core.database import get_session
 from app.repositories.comment import CommentRepository
@@ -401,16 +402,10 @@ async def queue_s3_classification(
                 raise HTTPException(status_code=400, detail=f"Invalid column_mapping JSON: {str(e)}")
 
         # Validate model_name if provided
-        ALLOWED_MODELS = {
-            "cmrs-classifier",
-            "gemini/gemini-2.5-flash",
-            "gemini/gemini-2.5-flash-lite",
-            "gemini/gemini-3-flash-preview",
-        }
-        if model_name and model_name not in ALLOWED_MODELS:
+        if model_name and model_name not in CLASSIFICATION_ALLOWED_MODELS:
             raise HTTPException(
                 status_code=400,
-                detail=f"Invalid model_name: {model_name}. Allowed: {', '.join(sorted(ALLOWED_MODELS))}",
+                detail=f"Invalid model_name: {model_name}. Allowed: {', '.join(sorted(CLASSIFICATION_ALLOWED_MODELS))}",
             )
 
         # Build filter_options from template config names if provided

@@ -35,13 +35,13 @@ class GeminiClient:
     built-in key rotation support.
     """
 
-    def __init__(self, model_name: str = "cmrs-classifier"):
+    def __init__(self, model_name: str = None):
         """Initialize the client.
 
         Args:
             model_name: LiteLLM model ID to use for classification
         """
-        self.MODEL_NAME = model_name
+        self.MODEL_NAME = model_name or config.DEFAULT_CLASSIFICATION_MODEL
 
         # Quotas for Gemini 2.5 Flash based on service tiers
         # Source: https://ai.google.dev/gemini-api/docs/rate-limits
