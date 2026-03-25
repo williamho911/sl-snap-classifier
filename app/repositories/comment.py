@@ -1,15 +1,191 @@
-from typing import List, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 from uuid import UUID
 import math
+import logging
 import pandas as pd
 import json
 from datetime import datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import select, inspect as sa_inspect
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.types import BigInteger, Integer, SmallInteger, String, Text, Boolean, DateTime, JSON
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 
 from core.repository import BaseRepository
 from app.models.comment import Comment
+
+logger = logging.getLogger(__name__)
+
+# PostgreSQL type limits
+_INT16_MIN, _INT16_MAX = -(2**15), (2**15) - 1
+_INT32_MIN, _INT32_MAX = -(2**31), (2**31) - 1
+_INT64_MIN, _INT64_MAX = -(2**63), (2**63) - 1
+
+
+def _safe_int(value, min_val: int, max_val: int) -> Optional[int]:
+    """Safely coerce a value to an integer within [min_val, max_val], or return None."""
+    try:
+        if value is None or value == '':
+            return None
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        if pd.isna(value):
+            return None
+        # bool before int — Python bool is a subclass of int
+        if isinstance(value, bool):
+            return None
+
+        if isinstance(value, (int, float)):
+            int_val = int(value)
+            return int_val if min_val <= int_val <= max_val else None
+
+        str_value = str(value).strip()
+        if not str_value:
+            return None
+
+        # Try int first to avoid float precision loss on large numeric strings
+        try:
+            int_val = int(str_value)
+            return int_val if min_val <= int_val <= max_val else None
+        except ValueError:
+            pass
+
+        parsed = float(str_value)
+        if not math.isfinite(parsed):
+            return None
+        int_val = int(parsed)
+        return int_val if min_val <= int_val <= max_val else None
+    except (ValueError, TypeError, OverflowError, ArithmeticError):
+        return None
+
+
+def _safe_str(value, max_length: Optional[int] = None) -> Optional[str]:
+    """Safely coerce a value to a string, truncating if max_length is set."""
+    try:
+        if value is None:
+            return None
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        if pd.isna(value):
+            return None
+        s = str(value)
+        if max_length is not None and len(s) > max_length:
+            s = s[:max_length]
+        return s
+    except (ValueError, TypeError):
+        return None
+
+
+def _safe_bool(value) -> Optional[bool]:
+    """Safely coerce a value to a boolean, handling string representations correctly."""
+    try:
+        if value is None:
+            return None
+        if pd.isna(value):
+            return None
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return bool(value)
+        if isinstance(value, str):
+            lowered = value.strip().lower()
+            if lowered in ('true', '1', 'yes'):
+                return True
+            if lowered in ('false', '0', 'no', ''):
+                return False
+            return None  # Unrecognised string — don't guess
+        return bool(value)
+    except (ValueError, TypeError):
+        return None
+
+
+def _safe_datetime(value) -> Optional[datetime]:
+    """Safely coerce a value to a datetime."""
+    try:
+        if value is None:
+            return None
+        if pd.isna(value):
+            return None
+        if isinstance(value, datetime):
+            return value
+        if isinstance(value, pd.Timestamp):
+            return value.to_pydatetime()
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return None
+            return pd.to_datetime(stripped).to_pydatetime()
+        return None
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def _build_column_type_map(model_class) -> Dict[str, Any]:
+    """
+    Build a mapping of column_name -> SQLAlchemy TypeEngine instance for a model.
+    """
+    mapper = sa_inspect(model_class)
+    return {col.key: col.type for col in mapper.columns}
+
+
+# Cache column types once at module level to avoid per-field introspection
+_COMMENT_COLUMN_TYPES: Optional[Dict[str, Any]] = None
+
+
+def _get_comment_column_types() -> Dict[str, Any]:
+    global _COMMENT_COLUMN_TYPES
+    if _COMMENT_COLUMN_TYPES is None:
+        _COMMENT_COLUMN_TYPES = _build_column_type_map(Comment)
+    return _COMMENT_COLUMN_TYPES
+
+
+def sanitize_for_postgres(column_name: str, value):
+    """
+    Sanitize a value so it is safe to insert into the given Comment column.
+
+    Inspects the SQLAlchemy column type and coerces/clamps/truncates accordingly.
+    Returns None for any value that cannot be safely stored.
+    """
+    try:
+        col_types = _get_comment_column_types()
+        col_type = col_types.get(column_name)
+        if col_type is None:
+            return value  # Unknown column, pass through
+
+        # Integer types (check SmallInteger/BigInteger before Integer — they are subclasses)
+        if isinstance(col_type, BigInteger):
+            return _safe_int(value, _INT64_MIN, _INT64_MAX)
+        if isinstance(col_type, SmallInteger):
+            return _safe_int(value, _INT16_MIN, _INT16_MAX)
+        if isinstance(col_type, Integer):
+            return _safe_int(value, _INT32_MIN, _INT32_MAX)
+
+        # String with length limit
+        if isinstance(col_type, String) and not isinstance(col_type, Text):
+            return _safe_str(value, max_length=col_type.length)
+
+        # Unbounded text
+        if isinstance(col_type, Text):
+            return _safe_str(value)
+
+        # Boolean
+        if isinstance(col_type, Boolean):
+            return _safe_bool(value)
+
+        # DateTime
+        if isinstance(col_type, DateTime):
+            return _safe_datetime(value)
+
+        # JSON / UUID — pass through
+        if isinstance(col_type, (JSON, PG_UUID)):
+            return value
+
+        return value
+    except Exception as exc:
+        logger.warning(
+            "sanitize_for_postgres failed for column=%s value=%r: %s", column_name, value, exc
+        )
+        return None
 
 
 class CommentRepository(BaseRepository[Comment]):
@@ -35,63 +211,101 @@ class CommentRepository(BaseRepository[Comment]):
             List of created Comment objects (includes both valid and invalid records)
         """
         comments = []
+        parse_skipped = 0
 
         for idx, (_, row) in enumerate(df_batch.iterrows()):
-            # Validate the row and collect errors
-            validation_errors = self._validate_row(row)
+            try:
+                # Validate the row and collect errors
+                validation_errors = self._validate_row(row)
 
-            # Parse JSON fields safely
-            category_classification = self._parse_json_field(row.get('category_classification'))
-            product_classification = self._parse_json_field(row.get('product_classification'))
-            sentiment_classification = self._parse_json_field(row.get('sentiment_classification'))
+                # Parse JSON fields safely
+                category_classification = self._parse_json_field(row.get('category_classification'))
+                product_classification = self._parse_json_field(row.get('product_classification'))
+                sentiment_classification = self._parse_json_field(row.get('sentiment_classification'))
 
-            # Ensure main_sentiment is always populated from sentiment_scores if missing
-            sentiment_classification = self._ensure_main_sentiment(sentiment_classification)
+                # Ensure main_sentiment is always populated from sentiment_scores if missing
+                sentiment_classification = self._ensure_main_sentiment(sentiment_classification)
 
-            # Handle datetime conversion with error tracking
-            comment_date, date_error = self._parse_datetime_with_error(row.get('comment_date'))
-            if date_error:
-                validation_errors.append(date_error)
+                # Handle datetime conversion with error tracking
+                comment_date, date_error = self._parse_datetime_with_error(row.get('comment_date'))
+                if date_error:
+                    validation_errors.append(date_error)
 
-            # Set error flags based on all validation errors
-            has_error = len(validation_errors) > 0
-            error_message = "; ".join(validation_errors) if validation_errors else None
+                # Set error flags based on all validation errors
+                has_error = len(validation_errors) > 0
+                error_message = "; ".join(validation_errors) if validation_errors else None
 
-            # Parse brand_name (can be comma-separated like "SC,DBS" or single value "SC")
-            brand_name = self._parse_brand_name(row.get('brand_name'))
+                # Parse brand_name (can be comma-separated like "SC,DBS" or single value "SC")
+                brand_name = self._parse_brand_name(row.get('brand_name'))
 
-            comment = Comment(
-                original_post_title=str(row.get('original_post_title', '')) if pd.notna(row.get('original_post_title')) else None,
-                original_sentiment=str(row.get('original_sentiment', '')) if pd.notna(row.get('original_sentiment')) else None,
-                comment_message=str(row.get('comment_message', '')) if pd.notna(row.get('comment_message')) else None,
-                commenter_name=str(row.get('commenter_name', '')) if pd.notna(row.get('commenter_name')) else None,
-                comment_date=comment_date,
-                comment_id=self._parse_comment_id(row.get('comment_id')),
-                country=str(row.get('country', '')) if pd.notna(row.get('country')) else None,
-                brand_name=brand_name,
-                category_classification=category_classification,
-                chunk=str(row.get('chunk', '')) if pd.notna(row.get('chunk')) else None,
-                product_classification=product_classification,
-                sentiment_classification=sentiment_classification,
-                dataset_id=dataset_id,
-                uid=str(row.get('uid', '')) if pd.notna(row.get('uid')) else None,
-                row_number=start_row_number + idx,
-                has_error=has_error,
-                error_message=error_message
-            )
+                # Sanitize every field against its PostgreSQL column type
+                comment = Comment(
+                    original_post_title=sanitize_for_postgres('original_post_title', row.get('original_post_title')),
+                    original_sentiment=sanitize_for_postgres('original_sentiment', row.get('original_sentiment')),
+                    comment_message=sanitize_for_postgres('comment_message', row.get('comment_message')),
+                    commenter_name=sanitize_for_postgres('commenter_name', row.get('commenter_name')),
+                    comment_date=comment_date,  # Already parsed by _parse_datetime_with_error
+                    comment_id=sanitize_for_postgres('comment_id', row.get('comment_id')),
+                    country=sanitize_for_postgres('country', row.get('country')),
+                    brand_name=brand_name,  # Already parsed by _parse_brand_name (JSON)
+                    category_classification=category_classification,  # Already parsed (JSON)
+                    chunk=sanitize_for_postgres('chunk', row.get('chunk')),
+                    product_classification=product_classification,  # Already parsed (JSON)
+                    sentiment_classification=sentiment_classification,  # Already parsed (JSON)
+                    dataset_id=dataset_id,
+                    uid=sanitize_for_postgres('uid', row.get('uid')),
+                    row_number=sanitize_for_postgres('row_number', start_row_number + idx),
+                    has_error=has_error,
+                    error_message=sanitize_for_postgres('error_message', error_message)
+                )
 
-            comments.append(comment)
+                comments.append(comment)
+
+            except Exception as e:
+                row_num = start_row_number + idx
+                uid = row.get('uid', 'unknown')
+                logger.warning("Parse error at row %d (uid=%s): %s", row_num, uid, e)
+                parse_skipped += 1
+                continue
+
+        if parse_skipped > 0:
+            logger.info("Parsing complete: %d parsed, %d skipped", len(comments), parse_skipped)
+
+        if not comments:
+            return []
 
         # Use the session from parent class or provided session
         db_session = session if session is not None else self.session
 
-        # Bulk create all comments
-        db_session.add_all(comments)
-        await db_session.commit()
+        # Try bulk insert first; if it fails, fall back to one-by-one
+        try:
+            db_session.add_all(comments)
+            await db_session.commit()
+        except Exception as bulk_err:
+            logger.warning("Bulk insert failed (%s), falling back to row-by-row insert", bulk_err)
+            await db_session.rollback()
 
-        # Refresh all objects to get their IDs
-        for comment in comments:
-            await db_session.refresh(comment)
+            saved_comments = []
+            insert_skipped = 0
+            for comment in comments:
+                try:
+                    db_session.add(comment)
+                    await db_session.commit()
+                    await db_session.refresh(comment)
+                    saved_comments.append(comment)
+                except Exception as row_err:
+                    await db_session.rollback()
+                    logger.warning(
+                        "Insert error at row %s (uid=%s): %s",
+                        comment.row_number, comment.uid, row_err
+                    )
+                    insert_skipped += 1
+
+            logger.info(
+                "Row-by-row insert complete: %d saved, %d insert errors, %d parse errors",
+                len(saved_comments), insert_skipped, parse_skipped
+            )
+            return saved_comments
 
         return comments
 
@@ -377,44 +591,6 @@ class CommentRepository(BaseRepository[Comment]):
         brands = [brand for brand in brands if brand]
 
         return brands if brands else None
-
-    def _parse_comment_id(self, value) -> Optional[int]:
-        """
-        Parse comment_id field, handling both numeric and non-numeric values.
-
-        Args:
-            value: Comment ID value from DataFrame (can be int, float, string, or None)
-
-        Returns:
-            Integer comment_id or None if not a valid integer
-        """
-        if pd.isna(value) or value is None or value == '':
-            return None
-
-        # If already an integer, return it
-        if isinstance(value, int):
-            return value
-
-        # If float, convert to int (guard against inf/NaN)
-        if isinstance(value, float):
-            if not math.isfinite(value):
-                return None
-            return int(value)
-
-        # Try to convert string to int
-        try:
-            # Handle string values
-            str_value = str(value).strip()
-            if not str_value:
-                return None
-            parsed = float(str_value)
-            if not math.isfinite(parsed):
-                return None
-            return int(parsed)
-        except (ValueError, TypeError, OverflowError):
-            # If it's not a valid number (e.g., "UID00001", hex IDs), return None
-            # The uid field will store the string identifier instead
-            return None
 
     def _parse_datetime(self, value) -> Optional[datetime]:
         """Parse datetime field with error handling."""
