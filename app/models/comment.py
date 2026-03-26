@@ -1,7 +1,7 @@
 from uuid import uuid4
 from datetime import datetime
 
-from sqlalchemy import BigInteger, Boolean, Column, String, DateTime, Text, JSON, ForeignKey
+from sqlalchemy import BigInteger, Boolean, Column, Index, String, DateTime, Text, JSON, ForeignKey
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
 
@@ -43,6 +43,16 @@ class Comment(Base, TimestampMixin):
     # Validation/Error tracking
     has_error = Column(Boolean, default=False, nullable=False)
     error_message = Column(Text, nullable=True)
+
+    __table_args__ = (
+        # Composite index for the CTE filter (every agent query starts with this)
+        Index('ix_comments_dataset_id_has_error', 'dataset_id', 'has_error'),
+        # B-tree indexes for common query patterns
+        Index('ix_comments_comment_date', 'comment_date'),
+        Index('ix_comments_uid', 'uid'),
+        # GIN indexes for JSONB columns are created via raw SQL in the migration
+        # (SQLAlchemy ORM doesn't natively support GIN index declarations)
+    )
 
     __mapper_args__ = {"eager_defaults": True}
 
