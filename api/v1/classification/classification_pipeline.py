@@ -36,6 +36,24 @@ def _sync_get_job(job_id: str):
     return _run_async(_get_job_by_task_id(job_id))
 
 
+def _sync_reset_job_status(job_id: str):
+    """Sync wrapper: reset job status to STARTED (creates its own event loop)."""
+    from worker.tasks.classification_pipeline import _run_async, _create_db_session
+    from app.repositories.classification_job import ClassificationJobRepository
+    from app.models.classification_job import ClassificationJob
+
+    async def _do_reset():
+        engine, factory = _create_db_session()
+        try:
+            async with factory() as session:
+                repo = ClassificationJobRepository(ClassificationJob, session)
+                await repo.update_status(job_id, JobStatus.STARTED.value, error_message=None)
+        finally:
+            await engine.dispose()
+
+    _run_async(_do_reset())
+
+
 @classification_pipeline_router.post("/queue-pipeline")
 async def queue_pipeline(
     s3_file_key: str = Form(...),
@@ -262,4 +280,52 @@ async def start_job(job_id: str):
             "job_id": job_id,
             "status": "queued",
             "message": f"Another job ({active}) is active. This job will start when it finishes.",
+        }
+
+
+@classification_pipeline_router.post("/job/{job_id}/retry")
+async def retry_failed_job(job_id: str):
+    """Retry a failed pipeline job — reset status and re-dispatch classification for remaining unclassified rows."""
+    from worker.tasks.classification_pipeline import (
+        _clear_pipeline_paused,
+        _acquire_classification_lock,
+        _get_active_job_id,
+        _dispatch_classify_tasks,
+        _get_redis_client,
+    )
+
+    job = await _in_thread(_sync_get_job, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if not job.batch_manifest:
+        raise HTTPException(status_code=400, detail="Job has no manifest — ingest may not have completed")
+    if job.status == JobStatus.SUCCESS.value:
+        raise HTTPException(status_code=409, detail="Job already completed successfully")
+
+    # Reset job status from FAILURE back to STARTED
+    await _in_thread(_sync_reset_job_status, job_id)
+
+    # Clear Redis stall counters and cancellation flags
+    r = _get_redis_client()
+    r.delete(f"pipeline_stall:{job_id}")
+    r.delete(f"pipeline_redispatch_count:{job_id}")
+    r.delete(f"pipeline_last_classified:{job_id}")
+    r.delete(f"cancelled:classification:{job_id}")
+
+    _clear_pipeline_paused(job_id)
+
+    if _acquire_classification_lock(job_id):
+        logger.info(f"Retrying failed pipeline job {job_id}")
+        await _in_thread(_dispatch_classify_tasks, job_id, job.batch_manifest)
+        return {
+            "job_id": job_id,
+            "status": "retrying",
+            "message": "Classification re-dispatched for remaining unclassified rows.",
+        }
+    else:
+        active = _get_active_job_id()
+        return {
+            "job_id": job_id,
+            "status": "queued",
+            "message": f"Another job ({active}) is active. Retry will start when it finishes.",
         }
