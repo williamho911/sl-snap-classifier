@@ -973,6 +973,7 @@ def classify_batch_pipeline(self, job_id: str) -> Dict[str, Any]:
                     df=df,
                     classifications=classifications_to_run,
                     is_cancelled=cancel_check,
+                    dataset_name=manifest.get('dataset_name'),
                 )
                 break
             except ClassificationCancelledError:
