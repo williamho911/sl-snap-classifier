@@ -238,6 +238,7 @@ class GeminiClient:
         llm_batch_size: int = 25,
         max_uid_retries: int = 2,
         is_cancelled: Optional[Callable[[], bool]] = None,
+        dataset_name: Optional[str] = None,
     ) -> pd.DataFrame:
         """Classify all rows using all classification types with maximum parallelism.
 
@@ -299,8 +300,9 @@ class GeminiClient:
                         thinking_budget=0,
                     )
                     elapsed = time.time() - t0
+                    ds_label = f" [{dataset_name}]" if dataset_name else ""
                     logger.info(
-                        f"[classify_dataframe] '{name}' {len(rows_df)} rows → "
+                        f"[classify_dataframe]{ds_label} '{name}' {len(rows_df)} rows → "
                         f"{elapsed:.1f}s (prompt={prompt_kb:.1f}KB)"
                     )
                     if not response_text or not response_text.strip():
