@@ -1213,14 +1213,37 @@ def monitor_classification_pipeline(self, job_id: str) -> Dict[str, Any]:
                 r.delete(stall_key)
                 r.delete(redispatch_key)
                 r.delete(last_classified_key)
+                stall_error = (
+                    f"Job stalled: no progress after {redispatch_count} re-dispatch attempts "
+                    f"({classified}/{total_rows or classified} rows classified). "
+                    f"You can re-dispatch to continue classifying the remaining rows."
+                )
                 try:
-                    _run_async(_mark_job_failed(
-                        job_id,
-                        f"Job stalled: no progress after {redispatch_count} re-dispatch attempts "
-                        f"({classified}/{total_rows} rows classified)"
-                    ))
+                    # Save partial results so the UI shows classified count
+                    async def _fail_with_partial_results():
+                        engine, factory = _create_db_session()
+                        try:
+                            async with factory() as session:
+                                repo = ClassificationJobRepository(ClassificationJob, session)
+                                j = await repo.find_by_celery_task_id(job_id)
+                                if j:
+                                    j.results = {
+                                        'status': 'PARTIAL',
+                                        'total_rows': total_rows or classified,
+                                        'total_rows_classified': classified,
+                                        'total_processed_rows': classified,
+                                    }
+                                    j.mark_failed(stall_error)
+                                    await session.commit()
+                        finally:
+                            await engine.dispose()
+                    _run_async(_fail_with_partial_results())
                 except Exception:
-                    pass
+                    # Fallback: at least mark as failed
+                    try:
+                        _run_async(_mark_job_failed(job_id, stall_error))
+                    except Exception:
+                        pass
                 _release_classification_lock(job_id)
                 _start_next_queued_job()
                 return {'status': 'failed', 'reason': 'permanently_stalled'}
