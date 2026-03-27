@@ -9,6 +9,7 @@ worker dies mid-classify, unclassified rows (sentiment_classification IS NULL)
 are simply re-dispatched by the monitor.
 """
 import json
+import math
 import time
 import traceback
 import logging
@@ -422,14 +423,29 @@ async def _update_classified_rows(classified_df: pd.DataFrame, dataset_id):
                 values = {}
                 for col in ['sentiment_classification', 'category_classification', 'product_classification']:
                     val = row.get(col)
-                    if val is not None:
-                        # Ensure it's stored as a dict/list (JSON), not a string
-                        if isinstance(val, str):
-                            try:
-                                val = json.loads(val)
-                            except (json.JSONDecodeError, TypeError):
-                                pass
-                        values[col] = val
+                    if val is None:
+                        continue
+                    # Reject bare NaN/Inf — not valid JSON
+                    if isinstance(val, float) and not math.isfinite(val):
+                        continue
+                    if isinstance(val, str):
+                        stripped = val.strip()
+                        if stripped in ('NaN', 'Infinity', '-Infinity', ''):
+                            continue
+                        try:
+                            val = json.loads(stripped)
+                        except (json.JSONDecodeError, TypeError):
+                            pass
+                    # Sanitize any NaN/Inf nested inside dicts/lists from Gemini
+                    if isinstance(val, (dict, list)):
+                        try:
+                            json.dumps(val, allow_nan=False)
+                        except (ValueError, TypeError):
+                            sanitized = json.dumps(val, default=str)
+                            for token in ('NaN', '-Infinity', 'Infinity'):
+                                sanitized = sanitized.replace(token, 'null')
+                            val = json.loads(sanitized)
+                    values[col] = val
 
                 if not values:
                     continue
