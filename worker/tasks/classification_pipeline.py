@@ -269,7 +269,8 @@ async def _update_job_manifest(celery_task_id: str, manifest: dict, total_rows: 
         await engine.dispose()
 
 
-async def _update_job_progress(celery_task_id: str, processed_rows: int, completed_batches: int, total_rows: int):
+async def _update_job_progress(celery_task_id: str, processed_rows: int, completed_batches: int,
+                               total_rows: int, token_usage: dict = None):
     engine, factory = _create_db_session()
     try:
         async with factory() as session:
@@ -283,6 +284,16 @@ async def _update_job_progress(celery_task_id: str, processed_rows: int, complet
             job.total_rows = total_rows
             job.progress_percentage = int((processed_rows / total_rows) * 100) if total_rows > 0 else 0
             job.total_saved_comments = processed_rows
+
+            # Accumulate token usage across batches
+            if token_usage:
+                existing = job.token_usage or {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+                job.token_usage = {
+                    "input_tokens": existing["input_tokens"] + token_usage.get("input_tokens", 0),
+                    "output_tokens": existing["output_tokens"] + token_usage.get("output_tokens", 0),
+                    "total_tokens": existing["total_tokens"] + token_usage.get("total_tokens", 0),
+                }
+
             await session.commit()
     finally:
         await engine.dispose()
@@ -966,6 +977,7 @@ def classify_batch_pipeline(self, job_id: str) -> Dict[str, Any]:
         cancel_check = lambda: _is_pipeline_cancelled(job_id) or _is_pipeline_paused(job_id)
 
         # 8. Classify with rate-limit retry
+        usage_collector = []
         results_df = None
         for retry in range(config.RATE_LIMIT_MAX_RETRIES):
             try:
@@ -974,6 +986,7 @@ def classify_batch_pipeline(self, job_id: str) -> Dict[str, Any]:
                     classifications=classifications_to_run,
                     is_cancelled=cancel_check,
                     dataset_name=manifest.get('dataset_name'),
+                    usage_collector=usage_collector,
                 )
                 break
             except ClassificationCancelledError:
@@ -1006,6 +1019,28 @@ def classify_batch_pipeline(self, job_id: str) -> Dict[str, Any]:
         # 10. UPDATE rows in DB
         updated = _run_async(_update_classified_rows(results_df, dataset_id))
         logger.info(f"[Pipeline Classify] Updated {updated} rows for job {job_id}")
+
+        # 10b. Aggregate and save token usage for this batch
+        batch_token_usage = None
+        if usage_collector:
+            from core.services.litellm_client import aggregate_usage
+            batch_token_usage = aggregate_usage(usage_collector)
+            logger.info(
+                f"[Pipeline Classify] Token usage for job {job_id}: "
+                f"input={batch_token_usage['input_tokens']}, "
+                f"output={batch_token_usage['output_tokens']}, "
+                f"total={batch_token_usage['total_tokens']}"
+            )
+
+        # 10c. Update job progress with token usage
+        try:
+            _run_async(_update_job_progress(
+                job_id, updated, job.completed_batches or 0,
+                manifest.get('total_rows', 0),
+                token_usage=batch_token_usage,
+            ))
+        except Exception:
+            pass
 
         # 11. Push to OpenSearch
         try:
@@ -1162,6 +1197,7 @@ def monitor_classification_pipeline(self, job_id: str) -> Dict[str, Any]:
                 'country': manifest.get('country'),
                 's3_file_key': manifest.get('s3_file_key'),
                 'validation_summary': validation_summary,
+                'token_usage': job.token_usage,
             }
 
             try:

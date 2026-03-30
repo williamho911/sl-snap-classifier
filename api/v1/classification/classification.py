@@ -742,6 +742,10 @@ async def get_job_results(job_id: str):
                 if db_job.validation_summary:
                     response['results']['validation_summary'] = db_job.validation_summary
 
+                # Add token usage if available
+                if db_job.token_usage:
+                    response['results']['token_usage'] = db_job.token_usage
+
                 return response
             break
 
