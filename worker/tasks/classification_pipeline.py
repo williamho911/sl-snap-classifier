@@ -981,9 +981,10 @@ def classify_batch_pipeline(self, job_id: str) -> Dict[str, Any]:
         cancel_check = lambda: _is_pipeline_cancelled(job_id) or _is_pipeline_paused(job_id)
 
         # 8. Classify with rate-limit retry
-        usage_collector = []
         results_df = None
+        usage_collector = []
         for retry in range(config.RATE_LIMIT_MAX_RETRIES):
+            usage_collector = []  # Reset on each attempt to avoid double-counting
             try:
                 results_df = gemini_client.classify_dataframe(
                     df=df,
@@ -1222,7 +1223,7 @@ def monitor_classification_pipeline(self, job_id: str) -> Dict[str, Any]:
                         "input_tokens": str(token_usage.get("input_tokens", 0)),
                         "output_tokens": str(token_usage.get("output_tokens", 0)),
                         "total_tokens": str(token_usage.get("total_tokens", 0)),
-                    })
+                    }, maxlen=1000)
                     logger.info(
                         f"[Pipeline Monitor] Published token deduction event for job {job_id}: "
                         f"input={token_usage.get('input_tokens', 0)}, "
