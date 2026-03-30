@@ -720,6 +720,8 @@ def ingest_s3_file_pipeline(
     batch_size: int = INGEST_BATCH_SIZE,
     column_mapping: Optional[Dict[str, str]] = None,
     tenant_slug: str = "",
+    tenant_id: str = "",
+    subscription_id: str = "",
     model_name: Optional[str] = None,
     filter_options: Optional[Dict[str, Any]] = None,
     target_dataset_id: Optional[str] = None,
@@ -860,6 +862,8 @@ def ingest_s3_file_pipeline(
             'brand_name': ', '.join(sorted(all_brands)) if all_brands else brand_name,
             'country': country,
             'tenant_slug': tenant_slug,
+            'tenant_id': tenant_id,
+            'subscription_id': subscription_id,
             'model_name': model_name,
             'classifications_to_run': {
                 k: v for k, v in classifications_to_run.items()
@@ -1204,6 +1208,28 @@ def monitor_classification_pipeline(self, job_id: str) -> Dict[str, Any]:
                 _run_async(_mark_job_completed(job_id, results))
             except Exception as e:
                 logger.error(f"[Pipeline Monitor] Failed to mark completed: {e}")
+
+            # Publish token deduction event to Redis Stream
+            try:
+                token_usage = job.token_usage or {}
+                if token_usage.get('input_tokens') or token_usage.get('output_tokens'):
+                    r = _get_redis_client()
+                    r.xadd("classification:token_deduction", {
+                        "job_id": job_id,
+                        "tenant_slug": manifest.get("tenant_slug", ""),
+                        "tenant_id": manifest.get("tenant_id", ""),
+                        "subscription_id": manifest.get("subscription_id", ""),
+                        "input_tokens": str(token_usage.get("input_tokens", 0)),
+                        "output_tokens": str(token_usage.get("output_tokens", 0)),
+                        "total_tokens": str(token_usage.get("total_tokens", 0)),
+                    })
+                    logger.info(
+                        f"[Pipeline Monitor] Published token deduction event for job {job_id}: "
+                        f"input={token_usage.get('input_tokens', 0)}, "
+                        f"output={token_usage.get('output_tokens', 0)}"
+                    )
+            except Exception as e:
+                logger.error(f"[Pipeline Monitor] Failed to publish token deduction event: {e}")
 
             _release_classification_lock(job_id)
             _start_next_queued_job()

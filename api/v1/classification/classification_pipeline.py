@@ -64,6 +64,8 @@ async def queue_pipeline(
     batch_size: int = Form(500),
     column_mapping: str = Form(None),
     tenant_slug: str = Form(...),
+    tenant_id: str = Form(""),
+    subscription_id: str = Form(""),
     model_name: str = Form(None),
     sentiment_options: str = Form(None),
     category_options: str = Form(None),
@@ -133,6 +135,8 @@ async def queue_pipeline(
             batch_size=batch_size,
             column_mapping=parsed_column_mapping,
             tenant_slug=tenant_slug,
+            tenant_id=tenant_id,
+            subscription_id=subscription_id,
         )
         if model_name:
             task_kwargs['model_name'] = model_name
