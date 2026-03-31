@@ -647,7 +647,7 @@ def llm_route_query(
     system_prompt = f"""Analyze the user query to determine complexity and data requirements.
 
     1. Complexity Level (select one):
-       - 'complex': Deep reasoning, synthesis, creative writing, high-stakes tasks.
+       - 'complex': Deep reasoning, synthesis, creative writing, high-stakes tasks, analysis requests, chart/graph creation, data visualization, trend identification, or comparative analysis.
        - 'medium': Standard retrieval, summarization, moderate formatting.
        - 'simple': Basic lookups, greetings, short queries.
 
